@@ -1,0 +1,37 @@
+[package]
+name = "gpui-list"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+
+[target.'cfg(windows)'.dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
+gpui_platform = { version = "=0.3.0", default-features = false }
+unicode-segmentation = "1"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = "thin"
