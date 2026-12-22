@@ -3,7 +3,7 @@
 # Leave the PC alone while it runs: about 10 minutes for each program.
 param(
     [string[]]$Spikes = @('gpui-list', 'winui-list'),
-    [string]$Out = "$PSScriptRoot/../docs/decisions/data",
+    [string]$Out = "$PSScriptRoot/../docs/decisions/0001-data",
     [int]$Runs = 10,
     [int]$ScrollSeconds = 20,
     [int]$IdleSeconds = 30
@@ -54,18 +54,36 @@ $null = [Fm.Power]::SetThreadExecutionState([uint32]($continuous -bor $systemReq
 # A locked screen draws nothing of ours, so its numbers would be worthless.
 function Assert-Unlocked { if (Get-Process LogonUI -ErrorAction SilentlyContinue) { throw 'the screen is locked' } }
 
+if ("$($defender.SmartAppControlState)" -in 'On', 'Eval', 'Evaluation') {
+    Write-Warning 'Smart App Control is on. It may block these programs, as nobody has signed them. Leave it on: a block is a result, and is written down as one.'
+}
+function Start-Spike($spike, $arguments) {
+    $options = @{ FilePath = $exes[$spike]; PassThru = $true; NoNewWindow = $true }
+    if ($arguments) { $options.ArgumentList = $arguments }
+    try { $app = Start-Process @options }
+    catch {
+        $reason = "Windows did not start ${spike}: $($_.Exception.Message) Smart App Control: $($defender.SmartAppControlState). Change no security setting for this."
+        $reason | Out-File "$Out/$spike-blocked.txt" -Encoding utf8
+        throw $reason
+    }
+    $null = $app.Handle # without this Windows PowerShell forgets the exit code
+    $app
+}
+
 try {
     foreach ($run in 1..$Runs) {
         # Alternate, so that a PC that warms up does not favour one program.
         foreach ($spike in $exes.Keys) {
             Assert-Unlocked
             $frames = "$scratch/$spike-$run.csv"
-            $app = Start-Process $exes[$spike] -ArgumentList '--autoscroll', $ScrollSeconds, '--frames', "`"$frames`"" -PassThru -NoNewWindow
+            $app = Start-Spike $spike @('--autoscroll', $ScrollSeconds, '--frames', "`"$frames`"")
             if (-not $app.WaitForExit(1000 * ($ScrollSeconds + 60))) { $app.Kill(); throw "$spike did not finish scrolling" }
+            if ($app.ExitCode -ne 0) { throw "$spike run ${run}: stopped with exit code $($app.ExitCode)" }
             $line = & $bench frames $frames --refresh-hz $hz
+            if ($LASTEXITCODE -notin 0, 1) { throw "$spike run ${run}: no usable frame log" }
             "run ${run}: $line" | Out-File "$Out/$spike-frames.txt" -Encoding utf8 -Append:($run -gt 1)
 
-            $app = Start-Process $exes[$spike] -PassThru -NoNewWindow
+            $app = Start-Spike $spike
             try {
                 Start-Sleep 5
                 & $bench watch --pid $app.Id --seconds $IdleSeconds --out "$Out/$spike-idle-$run.json" | Out-Null

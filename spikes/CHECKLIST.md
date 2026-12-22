@@ -10,6 +10,7 @@ Làm hai lượt: UniKey (Telex, bảng mã Unicode dựng sẵn) và bộ gõ T
 2. Xóa hết, gõ lại câu đó thật nhanh. Không được lặp hay mất chữ.
 3. Đưa con trỏ vào giữa chữ `Việt`, xóa `ệ`, gõ `eej`. Phải ra lại `Việt`.
 4. Gõ dở `Vie`, đổi bộ gõ, rồi gõ tiếp. Chữ đã gõ phải còn nguyên.
+5. Xóa hết, giữ phím Shift và gõ `VIEETJ`. Phải ra `VIỆT`, không ra `VIEỆT`.
 
 ## Kéo thả
 

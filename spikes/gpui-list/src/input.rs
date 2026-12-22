@@ -42,6 +42,7 @@ pub fn bind_keys(cx: &mut App) {
     let context = Some("TextInput");
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, context),
+        KeyBinding::new("shift-backspace", Backspace, context),
         KeyBinding::new("delete", Delete, context),
         KeyBinding::new("left", Left, context),
         KeyBinding::new("right", Right, context),
@@ -755,6 +756,29 @@ mod tests {
                 input.replace_text_in_range(None, "vie\u{323}\u{302}", window, cx);
                 input.backspace(&Backspace, window, cx);
                 assert_eq!(input.content, "vi");
+            })
+            .unwrap();
+    }
+
+    /// UniKey's Backspace arrives with Shift while the user holds it to type capitals.
+    #[gpui::test]
+    fn backspace_works_while_shift_is_held(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let window = cx.add_window(|window, cx| {
+            let input = TextInput::new("", cx);
+            window.focus(&input.focus_handle, cx);
+            input
+        });
+        window
+            .update(cx, |input, window, cx| {
+                input.replace_text_in_range(None, "VIE", window, cx);
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "shift-backspace");
+        window
+            .update(cx, |input, window, cx| {
+                input.replace_text_in_range(None, "\u{ca}", window, cx);
+                assert_eq!(input.content, "VI\u{ca}");
             })
             .unwrap();
     }
