@@ -1,0 +1,70 @@
+# Measures the list programs on a real PC and writes the numbers to $Out, without names of the
+# PC or its user. Reads the security settings and changes none.
+# Leave the PC alone while it runs: about 10 minutes for each program.
+param(
+    [string[]]$Spikes = @('gpui-list', 'winui-list'),
+    [string]$Out = "$PSScriptRoot/../docs/decisions/data",
+    [int]$Runs = 10,
+    [int]$ScrollSeconds = 20,
+    [int]$IdleSeconds = 30
+)
+$ErrorActionPreference = 'Stop'
+$bench = (Resolve-Path "$PSScriptRoot/../target/release/fm-bench.exe").Path
+$exes = [ordered]@{}
+foreach ($spike in $Spikes) { $exes[$spike] = (Resolve-Path "$PSScriptRoot/$spike/target/release/$spike.exe").Path }
+New-Item -ItemType Directory -Force $Out | Out-Null
+$Out = (Resolve-Path $Out).Path
+$scratch = Join-Path ([IO.Path]::GetTempPath()) "fm-measure-$PID"
+New-Item -ItemType Directory $scratch | Out-Null
+
+# A PC can have more than one graphics card; the one that drives a screen has a refresh rate.
+$cards = Get-CimInstance Win32_VideoController
+$hz = ($cards | Where-Object CurrentRefreshRate | Measure-Object CurrentRefreshRate -Maximum).Maximum
+if (-not $hz) { $hz = 60; Write-Warning 'refresh rate unknown, using 60 Hz' }
+$defender = Get-MpComputerStatus -ErrorAction SilentlyContinue
+$windows = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+$sizes = [ordered]@{}
+foreach ($spike in $exes.Keys) { $sizes[$spike] = (Get-Item $exes[$spike]).Length }
+[ordered]@{
+    cpu                 = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()
+    memory_gb           = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+    graphics            = @($cards | ForEach-Object Name)
+    refresh_hz          = $hz
+    windows_build       = "$($windows.CurrentBuild).$($windows.UBR)"
+    smart_app_control   = "$($defender.SmartAppControlState)"
+    real_time_defender  = "$($defender.RealTimeProtectionEnabled)"
+    commit              = (git -C $PSScriptRoot rev-parse HEAD)
+    exe_bytes           = $sizes
+} | ConvertTo-Json | Out-File "$Out/machine.json" -Encoding utf8
+
+$scanner = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+foreach ($spike in $exes.Keys) {
+    if (Test-Path $scanner) {
+        & $scanner -Scan -ScanType 3 -File $exes[$spike] -DisableRemediation | Out-File "$scratch/scan.txt"
+        "exit code $LASTEXITCODE (0 = nothing found)" | Out-File "$Out/$spike-defender.txt" -Encoding utf8
+    }
+}
+
+try {
+    foreach ($run in 1..$Runs) {
+        # Alternate, so that a PC that warms up does not favour one program.
+        foreach ($spike in $exes.Keys) {
+            $frames = "$scratch/$spike-$run.csv"
+            $app = Start-Process $exes[$spike] -ArgumentList '--autoscroll', $ScrollSeconds, '--frames', "`"$frames`"" -PassThru -NoNewWindow
+            if (-not $app.WaitForExit(1000 * ($ScrollSeconds + 60))) { $app.Kill(); throw "$spike did not finish scrolling" }
+            $line = & $bench frames $frames --refresh-hz $hz
+            "run ${run}: $line" | Out-File "$Out/$spike-frames.txt" -Encoding utf8 -Append:($run -gt 1)
+
+            $app = Start-Process $exes[$spike] -PassThru -NoNewWindow
+            try {
+                Start-Sleep 5
+                & $bench watch --pid $app.Id --seconds $IdleSeconds --out "$Out/$spike-idle-$run.json" | Out-Null
+                if ($LASTEXITCODE -eq 2) { throw "cannot measure $spike" }
+            }
+            finally { if (-not $app.HasExited) { $app.Kill() } }
+            Write-Host "$spike run $run of ${Runs}: $line"
+        }
+    }
+}
+finally { Remove-Item -Recurse $scratch }
+exit 0

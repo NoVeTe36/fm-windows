@@ -38,6 +38,9 @@ jobs:
         working-directory: .
       - run: ../ci/exercise.ps1 -Exe target/release/${{ matrix.spike }}.exe -Bench ../../target/release/fm-bench.exe -Out out
         shell: pwsh
+      # Proves the script for the real PC; these numbers are not used. Windows PowerShell, as there.
+      - run: ../measure.ps1 -Spikes ${{ matrix.spike }} -Out out/measure -Runs 1 -ScrollSeconds 3 -IdleSeconds 3; Get-Content out/measure/*
+        shell: powershell
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

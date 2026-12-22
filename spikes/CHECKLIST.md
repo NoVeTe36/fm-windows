@@ -1,6 +1,6 @@
 # Kiểm tra bằng tay
 
-Làm trên máy thật, với bản release. Ghi Đạt hoặc Trượt sau mỗi dòng, kèm chữ thật sự hiện ra nếu trượt.
+Làm trên máy thật, với bản release. Phần kéo thả chỉ dành cho `gpui-list`: thư viện `windows-ui` chưa có kéo thả file. Ghi Đạt hoặc Trượt sau mỗi dòng, kèm chữ thật sự hiện ra nếu trượt.
 
 ## Gõ tiếng Việt (nhấn Ctrl+F để vào ô lọc)
 
