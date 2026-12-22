@@ -46,10 +46,19 @@ foreach ($spike in $exes.Keys) {
     }
 }
 
+# Keeps the screen on while this script runs, as a video player does. No setting is changed.
+Add-Type -Namespace Fm -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);'
+$continuous, $systemRequired, $displayRequired = 0x80000000L, 1, 2
+$null = [Fm.Power]::SetThreadExecutionState([uint32]($continuous -bor $systemRequired -bor $displayRequired))
+
+# A locked screen draws nothing of ours, so its numbers would be worthless.
+function Assert-Unlocked { if (Get-Process LogonUI -ErrorAction SilentlyContinue) { throw 'the screen is locked' } }
+
 try {
     foreach ($run in 1..$Runs) {
         # Alternate, so that a PC that warms up does not favour one program.
         foreach ($spike in $exes.Keys) {
+            Assert-Unlocked
             $frames = "$scratch/$spike-$run.csv"
             $app = Start-Process $exes[$spike] -ArgumentList '--autoscroll', $ScrollSeconds, '--frames', "`"$frames`"" -PassThru -NoNewWindow
             if (-not $app.WaitForExit(1000 * ($ScrollSeconds + 60))) { $app.Kill(); throw "$spike did not finish scrolling" }
@@ -66,6 +75,10 @@ try {
             Write-Host "$spike run $run of ${Runs}: $line"
         }
     }
+    Assert-Unlocked
 }
-finally { Remove-Item -Recurse $scratch }
+finally {
+    $null = [Fm.Power]::SetThreadExecutionState([uint32]$continuous)
+    Remove-Item -Recurse $scratch
+}
 exit 0
