@@ -1,0 +1,11 @@
+{
+  "cpu": "11th Gen Intel(R) Core(TM) i5-11300H @ 3.10GHz",
+  "memory_gb": 32,
+  "graphics": ["NVIDIA GeForce GTX 1650", "Intel(R) Iris(R) Xe Graphics"],
+  "refresh_hz": 144,
+  "windows_build": "26300.10251",
+  "smart_app_control": "Off",
+  "real_time_defender": "True",
+  "commit": "56b05c23c2d6c6ed1994be1fe184ca4d7bc73dfa",
+  "exe_bytes": { "gpui-list": 13535744, "winui-list": 1516032 }
+}
