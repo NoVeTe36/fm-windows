@@ -1,0 +1,25 @@
+[package]
+name = "winui-list"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+
+[target.'cfg(windows)'.dependencies]
+# Experimental and not on crates.io; the crate of the same name there is unrelated.
+windows-ui = { git = "https://github.com/microsoft/windows-rs", rev = "6689897e4f3b0d4f4a2392f8009ac4a7f6ce3ce6" }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-ui = { git = "https://github.com/microsoft/windows-rs", rev = "6689897e4f3b0d4f4a2392f8009ac4a7f6ce3ce6", features = ["testing"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = "thin"

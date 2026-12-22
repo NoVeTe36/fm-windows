@@ -19,7 +19,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        spike: [gpui-list]
+        spike: [gpui-list, winui-list]
+    env:
+      # windows-rs is 1.5 GB of history; git unpacks it several times faster than cargo's own code.
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     defaults:
       run:
         working-directory: spikes/${{ matrix.spike }}

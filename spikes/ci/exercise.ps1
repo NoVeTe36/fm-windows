@@ -14,6 +14,13 @@ function Save-Screen($name) {
     $graphics.Dispose(); $image.Dispose()
 }
 
+# What a screen reader would find in the window.
+function Save-Names($name) {
+    $window.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition) |
+        Select-Object -First 60 | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName) | $($_.Current.Name)" } |
+        Out-File "$Out/$name.txt" -Encoding utf8
+}
+
 $scroll = Start-Process $Exe -ArgumentList '--autoscroll', '5', '--frames', "$Out/frames.csv" -PassThru -RedirectStandardError "$Out/scroll-stderr.txt"
 if (-not $scroll.WaitForExit(60000)) { $scroll.Kill(); throw 'autoscroll did not finish' }
 & $Bench frames "$Out/frames.csv" --refresh-hz 60 | Tee-Object "$Out/frames.txt"
@@ -31,21 +38,24 @@ try {
     # The first query switches accessibility on; the tree follows with a later frame.
     $null = $window.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition)
     Start-Sleep 2
-    $window.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition) |
-        Select-Object -First 60 | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName) | $($_.Current.Name)" } |
-        Out-File "$Out/accessibility.txt" -Encoding utf8
+    Save-Names 'accessibility'
 
     [System.Windows.Forms.SendKeys]::SendWait('^f')
     Start-Sleep 1
     [System.Windows.Forms.SendKeys]::SendWait('pdf')
     Start-Sleep 2
     Save-Screen 'filtered'
+    Save-Names 'filtered'
     [System.Windows.Forms.SendKeys]::SendWait('{DOWN}{END}')
     Start-Sleep 1
     Save-Screen 'end'
+    Save-Names 'end'
     if ($app.HasExited) { throw "the program stopped with exit code $($app.ExitCode)" }
 }
 finally {
     if (-not $app.HasExited) { $app.Kill() }
-    Get-Content "$Out/*stderr.txt", "$Out/accessibility.txt" -ErrorAction SilentlyContinue
+    foreach ($name in 'scroll-stderr', 'stderr', 'accessibility', 'filtered', 'end') {
+        "--- $name"
+        Get-Content "$Out/$name.txt" -ErrorAction SilentlyContinue
+    }
 }
