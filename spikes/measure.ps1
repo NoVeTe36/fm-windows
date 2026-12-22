@@ -18,8 +18,9 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) "fm-measure-$PID"
 New-Item -ItemType Directory $scratch | Out-Null
 
 # A PC can have more than one graphics card; the one that drives a screen has a refresh rate.
+# Windows reports 0 or 1 for "the default of the hardware", which would let any frame pass.
 $cards = Get-CimInstance Win32_VideoController
-$hz = ($cards | Where-Object CurrentRefreshRate | Measure-Object CurrentRefreshRate -Maximum).Maximum
+$hz = ($cards | Where-Object CurrentRefreshRate -gt 1 | Measure-Object CurrentRefreshRate -Maximum).Maximum
 if (-not $hz) { $hz = 60; Write-Warning 'refresh rate unknown, using 60 Hz' }
 $defender = Get-MpComputerStatus -ErrorAction SilentlyContinue
 $windows = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
