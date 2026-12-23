@@ -15,4 +15,4 @@ cargo test
 cargo deny check
 ```
 
-`spikes/` holds throwaway programs, each a Cargo project of its own.
+Decisions and the measurements behind them are in `docs/decisions/`.
