@@ -11,6 +11,8 @@ pub fn percentile(sorted: &[f64], p: f64) -> Option<f64> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
+    #[error("the first line is not `interval_ms`")]
+    NoHeader,
     #[error("the file holds no frame intervals")]
     Empty,
     #[error("line {line} is not a frame interval: {text:?}")]
@@ -36,6 +38,9 @@ impl FrameReport {
     pub fn from_csv(csv: &str, refresh_hz: f64) -> Result<Self, FrameError> {
         if !refresh_hz.is_finite() || refresh_hz <= 0.0 {
             return Err(FrameError::RefreshRate(refresh_hz));
+        }
+        if csv.lines().next().map(str::trim) != Some("interval_ms") {
+            return Err(FrameError::NoHeader);
         }
         let mut intervals = csv
             .lines()
@@ -102,6 +107,17 @@ mod tests {
     fn frequent_slow_frames_fail_on_p99() {
         let report = FrameReport::from_csv("interval_ms\n16.7\n30.0\n", 60.0).unwrap();
         assert!(!report.passed());
+    }
+
+    #[test]
+    fn a_file_without_the_header_is_refused() {
+        // Its first interval would be lost without a word.
+        for csv in ["", "16.7\n60\n", "time_ms\n16.7\n"] {
+            assert!(
+                matches!(FrameReport::from_csv(csv, 60.0), Err(FrameError::NoHeader)),
+                "{csv:?}"
+            );
+        }
     }
 
     #[test]

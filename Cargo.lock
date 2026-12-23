@@ -121,6 +121,9 @@ name = "fm-bench"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "fm-core",
+ "fm-engine",
+ "fm-win",
  "thiserror",
  "windows",
 ]

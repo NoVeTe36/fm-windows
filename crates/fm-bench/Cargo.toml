@@ -7,9 +7,12 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+fm-core.workspace = true
+fm-engine.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+fm-win.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",

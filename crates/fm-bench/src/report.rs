@@ -20,9 +20,20 @@ pub struct WatchReport {
     pub samples: usize,
     pub memory_median: u64,
     pub memory_max: u64,
+    pub cpu_mean: f64,
     pub cpu_median: f64,
     pub cpu_max: f64,
     pub sockets_max: u32,
+}
+
+/// The most an application may use to pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    /// Highest private working set, in units of 1024 * 1024 bytes.
+    pub memory_mb: f64,
+    /// Percent of one core, averaged over all samples.
+    pub cpu_percent: f64,
+    pub sockets: u32,
 }
 
 impl WatchReport {
@@ -37,10 +48,17 @@ impl WatchReport {
             samples: samples.len(),
             memory_median: *memory.get(middle)?,
             memory_max: *memory.last()?,
+            cpu_mean: cpu.iter().sum::<f64>() / samples.len() as f64,
             cpu_median: *cpu.get(middle)?,
             cpu_max: *cpu.last()?,
             sockets_max: samples.iter().map(|s| s.sockets).max()?,
         })
+    }
+
+    pub fn is_within(&self, limits: &Limits) -> bool {
+        self.memory_max as f64 <= limits.memory_mb * 1024.0 * 1024.0
+            && self.cpu_mean <= limits.cpu_percent
+            && self.sockets_max <= limits.sockets
     }
 
     pub fn to_json(&self) -> String {
@@ -49,6 +67,7 @@ impl WatchReport {
   "samples": {},
   "private_working_set_median_bytes": {},
   "private_working_set_max_bytes": {},
+  "cpu_mean_percent_of_one_core": {:.3},
   "cpu_median_percent_of_one_core": {:.3},
   "cpu_max_percent_of_one_core": {:.3},
   "sockets_max": {},
@@ -58,6 +77,7 @@ impl WatchReport {
             self.samples,
             self.memory_median,
             self.memory_max,
+            self.cpu_mean,
             self.cpu_median,
             self.cpu_max,
             self.sockets_max,
@@ -86,8 +106,39 @@ mod tests {
                 .unwrap();
         assert_eq!(report.samples, 3);
         assert_eq!((report.memory_median, report.memory_max), (20, 30));
-        assert_eq!((report.cpu_median, report.cpu_max), (2.0, 4.0));
+        assert_eq!(
+            (report.cpu_mean, report.cpu_median, report.cpu_max),
+            (2.0, 2.0, 4.0)
+        );
         assert_eq!(report.sockets_max, 1);
+    }
+
+    #[test]
+    fn each_limit_counts() {
+        let report = WatchReport::new(&[sample(10 << 20, 0.0, 0), sample(50 << 20, 2.0, 1)]);
+        let report = report.unwrap();
+        let limits = Limits {
+            memory_mb: 50.0,
+            cpu_percent: 1.0,
+            sockets: 1,
+        };
+        assert!(report.is_within(&limits));
+        for exceeded in [
+            Limits {
+                memory_mb: 49.9,
+                ..limits
+            },
+            Limits {
+                cpu_percent: 0.9,
+                ..limits
+            },
+            Limits {
+                sockets: 0,
+                ..limits
+            },
+        ] {
+            assert!(!report.is_within(&exceeded), "{exceeded:?}");
+        }
     }
 
     #[test]
