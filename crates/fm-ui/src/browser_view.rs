@@ -466,7 +466,7 @@ impl BrowserView {
                     .w(px(match self.columns {
                         Columns { kind: true, .. } => 220.0,
                         Columns { modified: true, .. } => 120.0,
-                        _ => 80.0,
+                        _ => 96.0,
                     }))
                     .flex_none()
                     .child(self.filter.clone()),
