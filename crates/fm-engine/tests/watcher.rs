@@ -122,8 +122,8 @@ fn a_place_that_cannot_be_watched_is_polled() {
     for _ in 0..4 {
         assert_eq!(next(&following), Signal::Poll);
     }
-    // 30, then 60, then 60 again.
-    assert!(start.elapsed() >= Duration::from_millis(200));
+    // At once, then after 30, 60 and 60 again.
+    assert!(start.elapsed() >= Duration::from_millis(150));
     assert!(watch.running().is_empty());
 }
 

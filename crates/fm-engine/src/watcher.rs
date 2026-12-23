@@ -24,7 +24,8 @@ pub enum Signal {
     /// From now on changes are noticed. What was read before may have missed some.
     Ready,
     Changed,
-    /// Nobody can tell whether something changed; it is time to have a look.
+    /// Nobody can tell whether something changed; it is time to have a look. Comes at once
+    /// where nothing can be watched, and then again and again.
     Poll,
     Lost(ListError),
 }
@@ -164,6 +165,7 @@ impl Follower {
         let volume = Volume::of_path(path);
         let pace = self.watcher.pace;
         let mut can_watch = true;
+        let mut is_first = true;
         let mut pause = pace.first_poll;
         loop {
             if can_watch && let Some(place) = self.place(&volume)? {
@@ -171,7 +173,12 @@ impl Follower {
                 can_watch = result != Err(WatchError::NotSupported);
                 if was_ready {
                     pause = pace.first_poll;
+                    is_first = false;
                 }
+            }
+            if std::mem::take(&mut is_first) {
+                // Someone may be waiting for the watch before they look.
+                self.send(Signal::Poll);
             }
             self.pause(pause)?;
             pause = (pause * 2).min(pace.last_poll);

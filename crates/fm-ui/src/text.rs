@@ -108,6 +108,8 @@ pub fn status(status: Status, counts: Counts) -> String {
         Status::Ready => String::new(),
         Status::Failed(_) if counts.total == 0 => return String::new(),
         Status::Failed(_) => "Đọc chưa hết, ".to_owned(),
+        Status::Outdated(ListError::Unreachable) => "Mất kết nối, danh sách cũ, ".to_owned(),
+        Status::Outdated(_) => "Không đọc lại được, danh sách cũ, ".to_owned(),
     };
     if counts.is_filtered {
         text.push_str(&format!("{} trong ", count(counts.shown as u64)));
@@ -212,5 +214,9 @@ mod tests {
         };
         assert_eq!(status(Status::Ready, whole), "5 mục");
         assert_eq!(status(Status::Loading, whole), "Đang đọc, 5 mục");
+        assert_eq!(
+            status(Status::Outdated(ListError::Unreachable), whole),
+            "Mất kết nối, danh sách cũ, 5 mục"
+        );
     }
 }

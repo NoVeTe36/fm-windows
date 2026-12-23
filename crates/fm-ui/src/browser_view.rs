@@ -91,6 +91,9 @@ pub struct BrowserView {
     filter: Entity<TextInput>,
     list_focus: FocusHandle,
     pub(crate) scroll: UniformListScrollHandle,
+    /// Where the rows on screen begin, and their names.
+    seen_from: usize,
+    seen: Vec<Vec<u16>>,
     typed: TypeAhead,
     /// A Backspace that goes back, unless a letter comes first.
     going_back: Option<Task<()>>,
@@ -121,6 +124,7 @@ impl BrowserView {
         cx.subscribe_in(&browser, window, |this, _, event, window, cx| match event {
             BrowserEvent::Moved => this.moved(window, cx),
             BrowserEvent::Reveal => this.reveal_selected(cx),
+            BrowserEvent::Refreshed => this.keep_place(cx),
         })
         .detach();
         cx.subscribe(&filter, |this, filter, _: &Changed, cx| {
@@ -138,6 +142,8 @@ impl BrowserView {
             filter,
             list_focus,
             scroll: UniformListScrollHandle::new(),
+            seen_from: 0,
+            seen: Vec::new(),
             typed: TypeAhead::default(),
             going_back: None,
         };
@@ -166,6 +172,36 @@ impl BrowserView {
         if let Some(position) = self.browser.read(cx).selected() {
             self.scroll
                 .scroll_to_item(position, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// Keeps the rows on screen where they are when others came or went above them.
+    fn keep_place(&mut self, cx: &mut Context<Self>) {
+        /// Rows tried, in case the first ones are gone. Each takes a look at all names.
+        const TRIES: usize = 8;
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let mut offset = handle.offset();
+        if offset.y >= px(0.0) {
+            // At the top one wants to see what is new there.
+            return;
+        }
+        let browser = self.browser.read(cx);
+        let found = self
+            .seen
+            .iter()
+            .take(TRIES)
+            .enumerate()
+            .find_map(|(ix, name)| {
+                let now = (0..browser.len()).find(|&position| {
+                    browser
+                        .entry(position)
+                        .is_some_and(|entry| entry.name() == name)
+                })?;
+                Some((self.seen_from + ix, now))
+            });
+        if let Some((before, now)) = found {
+            offset.y -= px((now as f32 - before as f32) * ROW_HEIGHT);
+            handle.set_offset(offset);
         }
     }
 
@@ -500,7 +536,9 @@ impl BrowserView {
         let len = browser.len();
         let message = match browser.status() {
             _ if len > 0 => None,
-            Status::Failed(error) => Some((text::list_error(error), theme.error)),
+            Status::Failed(error) | Status::Outdated(error) => {
+                Some((text::list_error(error), theme.error))
+            }
             Status::Ready if browser.is_filtered() => {
                 Some((text::NO_MATCH.to_owned(), theme.muted))
             }
@@ -511,6 +549,12 @@ impl BrowserView {
             "rows",
             len,
             cx.processor(move |this, range: Range<usize>, _, cx| {
+                let browser = this.browser.read(cx);
+                this.seen_from = range.start;
+                this.seen = range
+                    .clone()
+                    .filter_map(|position| Some(browser.entry(position)?.name().to_vec()))
+                    .collect();
                 range
                     .filter_map(|position| this.row(position, is_focused, cx))
                     .collect::<Vec<_>>()
@@ -796,8 +840,8 @@ mod tests {
     use std::time::Instant;
 
     use fm_core::Collation;
-    use fm_engine::{DateText, Lister, OpenError, Opener};
-    use fm_testkit::{Answer, FakeSource, folder};
+    use fm_engine::{Change, DateText, Lister, OpenError, Opener, Watcher};
+    use fm_testkit::{Answer, FakeSource, FakeWatch, folder};
     use gpui::{TestAppContext, VisualTestContext};
 
     use super::*;
@@ -822,6 +866,7 @@ mod tests {
 
     struct Test<'a> {
         source: Arc<FakeSource>,
+        watch: Arc<FakeWatch>,
         view: Entity<BrowserView>,
         cx: &'a mut VisualTestContext,
     }
@@ -836,8 +881,10 @@ mod tests {
                 Answer::names(&["Ảnh\\", "bảng.txt", "báo cáo.txt", "z"]),
             );
             source.set(r"C:\Ảnh", Answer::names(&["1.jpg"]));
+            let watch = Arc::new(FakeWatch::default());
             let services = Services {
                 lister: Lister::new(source.clone()),
+                watcher: Watcher::new(watch.clone()),
                 names: Arc::new(Plain),
                 opener: Arc::new(Plain),
                 dates: Arc::new(Plain),
@@ -845,7 +892,12 @@ mod tests {
             let (view, cx) = cx.add_window_view(|window, cx| {
                 BrowserView::new(services, folder(r"C:\"), window, cx)
             });
-            let mut test = Self { source, view, cx };
+            let mut test = Self {
+                source,
+                watch,
+                view,
+                cx,
+            };
             test.ready();
             test
         }
@@ -1064,5 +1116,58 @@ mod tests {
         test.keys("up down pageup pagedown home end enter a");
         assert_eq!(test.names(), [""; 0]);
         assert_eq!(test.selected(), None);
+    }
+
+    #[gpui::test]
+    fn rows_stay_in_place_when_files_appear_above(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let mut names: Vec<_> = (0..1000).map(|ix| format!("f{ix:04}")).collect();
+        let answer = |names: &[String]| {
+            let names: Vec<_> = names.iter().map(String::as_str).collect();
+            Answer::names(&names)
+        };
+        test.source.set(r"C:\", answer(&names));
+        test.keys("f5");
+        // Half a row down, to see that the offset stays as well.
+        let offset = |test: &mut Test<'_>| {
+            test.read(|view, _| view.scroll.0.borrow().base_handle.offset().y / px(ROW_HEIGHT))
+        };
+        test.read(|view, _| {
+            let handle = view.scroll.0.borrow().base_handle.clone();
+            handle.set_offset(gpui::point(px(0.0), px(-500.5 * ROW_HEIGHT)));
+        });
+        test.view.update(test.cx, |_, cx| cx.notify());
+        test.ready();
+        assert_eq!(
+            test.read(|view, _| view.seen.first().cloned()),
+            Some("f0500".encode_utf16().collect())
+        );
+
+        names.splice(0..0, ["a", "b", "c"].map(str::to_owned));
+        names.retain(|name| name != "f0500");
+        test.source.set(r"C:\", answer(&names));
+        test.watch.report(r"C:\", Change::Changed);
+        let start = Instant::now();
+        while test.names().len() != 1002 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+            test.ready();
+        }
+        // The first row is gone, so the second keeps its place.
+        assert!(
+            (offset(&mut test) + 502.5).abs() < 0.01,
+            "{}",
+            offset(&mut test)
+        );
+
+        // At the top one stays at the top, to see what is new there.
+        test.read(|view, _| {
+            let handle = view.scroll.0.borrow().base_handle.clone();
+            handle.set_offset(gpui::point(px(0.0), px(0.0)));
+        });
+        names.insert(0, "0".to_owned());
+        test.source.set(r"C:\", answer(&names));
+        test.keys("f5");
+        assert!(offset(&mut test).abs() < 0.01);
     }
 }

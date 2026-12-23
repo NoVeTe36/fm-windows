@@ -11,9 +11,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use fm_engine::{Lister, ui_thread};
+use fm_engine::{Lister, Watcher, ui_thread};
 use fm_ui::Services;
-use fm_win::{LocalDates, ShellOpener, WindowsCollation, WindowsSource, show_error};
+use fm_win::{LocalDates, ShellOpener, WindowsCollation, WindowsSource, WindowsWatch, show_error};
 
 fn main() -> ExitCode {
     ui_thread::mark();
@@ -34,6 +34,7 @@ fn run() -> Result<()> {
     let start = start::location(&args, std::env::home_dir())?;
     let services = Services {
         lister: Lister::new(Arc::new(WindowsSource)),
+        watcher: Watcher::new(Arc::new(WindowsWatch)),
         names: Arc::new(WindowsCollation),
         opener: Arc::new(ShellOpener),
         dates: Arc::new(LocalDates),
