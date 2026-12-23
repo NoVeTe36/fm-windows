@@ -12,6 +12,8 @@ mod text;
 mod text_input;
 mod theme;
 mod type_ahead;
+mod workspace;
+mod workspace_view;
 
 pub use browser::Services;
-pub use browser_view::open_window;
+pub use workspace_view::open_window;

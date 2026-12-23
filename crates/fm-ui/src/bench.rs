@@ -10,7 +10,7 @@ use fm_core::Location;
 use gpui::{AnyWindowHandle, App, Entity, Task, UniformListScrollHandle, Window, point, px};
 
 use crate::browser::{Browser, Services, Status};
-use crate::browser_view::{BrowserView, open_view};
+use crate::workspace_view::{WorkspaceView, open_view};
 
 /// Startup work must not count as part of what is measured.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -43,8 +43,10 @@ pub fn open_window(
     cx.spawn(async move |cx| {
         let window = window.await?;
         cx.background_executor().timer(SETTLE).await;
-        window.update(cx, |view, window, cx| {
+        window.update(cx, |workspace, window, cx| {
+            let view = workspace.active_view().read(cx);
             let scroll = view.scroll.clone();
+            let browser = view.browser.clone();
             let next = move |window: &mut Window, _: &mut App| {
                 if let Some(length) = bench.autoscroll {
                     AutoScroll::start(scroll, length, bench.frames, window);
@@ -52,7 +54,7 @@ pub fn open_window(
             };
             match (traced, bench.trace) {
                 (Some(folder), Some(out)) => {
-                    trace(&view.browser.clone(), folder, out, next, window, cx);
+                    trace(&browser, folder, out, next, window, cx);
                 }
                 _ => next(window, cx),
             }
@@ -68,7 +70,7 @@ fn trace(
     out: PathBuf,
     next: impl FnOnce(&mut Window, &mut App) + 'static,
     window: &mut Window,
-    cx: &mut gpui::Context<BrowserView>,
+    cx: &mut gpui::Context<WorkspaceView>,
 ) {
     let start = Instant::now();
     browser.update(cx, |browser, cx| browser.go(folder, cx));

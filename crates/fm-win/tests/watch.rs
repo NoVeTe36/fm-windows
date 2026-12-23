@@ -111,16 +111,17 @@ fn every_kind_of_change_is_reported() {
 }
 
 #[test]
-fn changes_inside_a_subfolder_are_not_reported() {
+fn changes_deeper_down_are_not_reported() {
     let folder = TempFolder::new("sub");
-    let inside = folder.0.join("sub").join("file");
-    fs::create_dir(folder.0.join("sub")).unwrap();
-    fs::write(&inside, b"").unwrap();
+    let deep = folder.0.join("sub").join("deep");
+    fs::create_dir_all(&deep).unwrap();
     let watch = Watch::ready(folder.0.clone());
     watch.settle();
 
-    // A new file would change the date of `sub`, which this list shows.
-    fs::write(&inside, b"longer").unwrap();
+    // Two levels down, because a change in `sub` itself is one to its entry in this list.
+    for ix in 0..10 {
+        fs::write(deep.join(format!("{ix}")), b"new").unwrap();
+    }
 
     let next = watch.changes.recv_timeout(Duration::from_millis(500));
     assert_eq!(next, Err(mpsc::RecvTimeoutError::Timeout));

@@ -1,13 +1,12 @@
 use std::ops::Range;
 use std::time::Duration;
 
-use fm_core::{Location, SortBy};
+use fm_core::{Entry, Location, SortBy};
 use gpui::{
-    AnyWindowHandle, App, Bounds, ClickEvent, Context, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton,
-    NavigationDirection, Pixels, Point, Render, Role, ScrollStrategy, SharedString, Task,
-    UTF16Selection, UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowOptions,
-    actions, canvas, div, prelude::*, px, size, uniform_list,
+    App, Bounds, ClickEvent, Context, ElementInputHandler, Entity, EntityInputHandler,
+    EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, NavigationDirection,
+    Pixels, Point, Render, Role, ScrollStrategy, Task, UTF16Selection, UniformListScrollHandle,
+    Window, actions, canvas, div, prelude::*, px, uniform_list,
 };
 
 use crate::browser::{Browser, BrowserEvent, Services, Status};
@@ -15,6 +14,7 @@ use crate::text;
 use crate::text_input::{self, Changed, TextInput};
 use crate::theme::Theme;
 use crate::type_ahead::{BackspaceMeans, TypeAhead, Wanted};
+use crate::workspace::{self, Columns};
 
 const ROW_HEIGHT: f32 = 28.0;
 const DATE_WIDTH: f32 = 150.0;
@@ -22,7 +22,7 @@ const KIND_WIDTH: f32 = 110.0;
 const SIZE_WIDTH: f32 = 100.0;
 
 /// Part of Windows 11, so the application brings no images of its own.
-const ICONS: &str = "Segoe Fluent Icons";
+pub(crate) const ICONS: &str = "Segoe Fluent Icons";
 const ICON_BACK: &str = "\u{E72B}";
 const ICON_FORWARD: &str = "\u{E72A}";
 const ICON_UP: &str = "\u{E74A}";
@@ -42,6 +42,7 @@ actions!(
         First,
         Last,
         Open,
+        OpenInTab,
         BackspaceInList,
         Back,
         Forward,
@@ -68,6 +69,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", First, list),
         KeyBinding::new("end", Last, list),
         KeyBinding::new("enter", Open, list),
+        KeyBinding::new("ctrl-enter", OpenInTab, list),
         KeyBinding::new("backspace", BackspaceInList, list),
         KeyBinding::new("shift-backspace", BackspaceInList, list),
         KeyBinding::new("alt-left", Back, window),
@@ -84,7 +86,24 @@ pub fn bind_keys(cx: &mut App) {
     text_input::bind_keys(cx);
 }
 
-/// The whole window: address, filter, list and status line.
+/// What the window around the panes needs to know.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrowserViewEvent {
+    /// Another location is shown.
+    Moved,
+    OpenInTab(Location),
+}
+
+/// The parts of a tab that the keyboard can be in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Part {
+    #[default]
+    List,
+    Address,
+    Filter,
+}
+
+/// One tab: address, filter, list and status line.
 pub struct BrowserView {
     pub(crate) browser: Entity<Browser>,
     address: Entity<TextInput>,
@@ -93,36 +112,31 @@ pub struct BrowserView {
     pub(crate) scroll: UniformListScrollHandle,
     /// Where the rows on screen begin, and their names.
     seen_from: usize,
+    seen_offset: Pixels,
     seen: Vec<Vec<u16>>,
     typed: TypeAhead,
     /// A Backspace that goes back, unless a letter comes first.
     going_back: Option<Task<()>>,
+    /// Where the keyboard was when the tab was left.
+    left_in: Part,
+    columns: Columns,
+    /// Its rows were given back to save memory, and with them the place in the list.
+    has_forgotten: bool,
 }
+
+impl EventEmitter<BrowserViewEvent> for BrowserView {}
 
 /// How long to wait for that letter. Input methods send both at once.
 const LETTER_BEHIND_BACKSPACE: Duration = Duration::from_millis(100);
 
 impl BrowserView {
-    pub fn new(
-        services: Services,
-        start: Location,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        cx.set_global(Theme::matching(window.appearance()));
-        window
-            .observe_window_appearance(|window, cx| {
-                cx.set_global(Theme::matching(window.appearance()));
-                window.refresh();
-            })
-            .detach();
-
+    pub fn new(services: Services, start: Location, cx: &mut Context<Self>) -> Self {
         let browser = cx.new(|cx| Browser::new(services, start, cx));
         let address = cx.new(|cx| TextInput::new(text::ADDRESS, Role::TextInput, cx));
         let filter = cx.new(|cx| TextInput::new(text::FILTER, Role::SearchInput, cx));
         cx.observe(&browser, |_, _, cx| cx.notify()).detach();
-        cx.subscribe_in(&browser, window, |this, _, event, window, cx| match event {
-            BrowserEvent::Moved => this.moved(window, cx),
+        cx.subscribe(&browser, |this, _, event, cx| match event {
+            BrowserEvent::Moved => this.moved(cx),
             BrowserEvent::Reveal => this.reveal_selected(cx),
             BrowserEvent::Refreshed => this.keep_place(cx),
         })
@@ -135,7 +149,6 @@ impl BrowserView {
         .detach();
 
         let list_focus = cx.focus_handle();
-        window.focus(&list_focus, cx);
         let mut view = Self {
             browser,
             address,
@@ -143,22 +156,88 @@ impl BrowserView {
             list_focus,
             scroll: UniformListScrollHandle::new(),
             seen_from: 0,
+            seen_offset: px(0.0),
             seen: Vec::new(),
             typed: TypeAhead::default(),
             going_back: None,
+            left_in: Part::default(),
+            columns: workspace::columns(f32::MAX),
+            has_forgotten: false,
         };
-        view.moved(window, cx);
+        view.moved(cx);
         view
     }
 
     /// Brings everything around the list in line with a new location.
-    fn moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn moved(&mut self, cx: &mut Context<Self>) {
         self.typed = TypeAhead::default();
         self.going_back = None;
         self.show_address(cx);
         self.filter.update(cx, |filter, cx| filter.set_text("", cx));
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-        window.set_window_title(&title(self.browser.read(cx).location()));
+        cx.emit(BrowserViewEvent::Moved);
+    }
+
+    pub fn location<'a>(&self, cx: &'a App) -> &'a Location {
+        self.browser.read(cx).location()
+    }
+
+    /// Gives this tab the keyboard, where it was before.
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let part = match self.left_in {
+            Part::List => self.list_focus.clone(),
+            Part::Address => self.address.focus_handle(cx),
+            Part::Filter => self.filter.focus_handle(cx),
+        };
+        window.focus(&part, cx);
+        cx.notify();
+    }
+
+    /// Remembers where the keyboard is, before it goes elsewhere.
+    pub fn leave(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.left_in = if self.address.focus_handle(cx).is_focused(window) {
+            Part::Address
+        } else if self.filter.focus_handle(cx).is_focused(window) {
+            Part::Filter
+        } else {
+            Part::List
+        };
+        // The letter that a Backspace waits for would go elsewhere now.
+        self.typed = TypeAhead::default();
+        self.going_back = None;
+    }
+
+    pub fn set_visible(&mut self, is_visible: bool, cx: &mut Context<Self>) {
+        self.browser
+            .update(cx, |browser, cx| browser.set_visible(is_visible, cx));
+    }
+
+    /// Ends all work for this tab, which will not be shown again.
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.browser.update(cx, |browser, _| browser.close());
+    }
+
+    /// Gives back the memory of a tab that is out of sight, if nothing is under way there.
+    pub fn forget_rows(&mut self, cx: &mut Context<Self>) {
+        self.has_forgotten |= self.browser.update(cx, |browser, _| browser.forget_rows());
+    }
+
+    /// Leaves out columns that have no room. Called for each frame before this is drawn.
+    pub fn set_width(&mut self, width: f32) {
+        self.columns = workspace::columns(width);
+    }
+
+    fn open_in_tab(&mut self, position: usize, cx: &mut Context<Self>) -> bool {
+        let browser = self.browser.read(cx);
+        let folder = browser
+            .entry(position)
+            .filter(Entry::is_folder)
+            .map(|entry| browser.location().child(entry.name()));
+        let is_folder = folder.is_some();
+        if let Some(folder) = folder {
+            cx.emit(BrowserViewEvent::OpenInTab(folder));
+        }
+        is_folder
     }
 
     fn show_address(&mut self, cx: &mut Context<Self>) {
@@ -181,6 +260,9 @@ impl BrowserView {
         const TRIES: usize = 8;
         let handle = self.scroll.0.borrow().base_handle.clone();
         let mut offset = handle.offset();
+        if std::mem::take(&mut self.has_forgotten) {
+            offset.y = self.seen_offset;
+        }
         if offset.y >= px(0.0) {
             // At the top one wants to see what is new there.
             return;
@@ -357,7 +439,11 @@ impl BrowserView {
             .child(
                 div()
                     .id("filter")
-                    .w(px(220.0))
+                    .w(px(match self.columns {
+                        Columns { kind: true, .. } => 220.0,
+                        Columns { modified: true, .. } => 120.0,
+                        _ => 80.0,
+                    }))
                     .flex_none()
                     .child(self.filter.clone()),
             )
@@ -400,8 +486,12 @@ impl BrowserView {
             .text_color(theme.muted)
             .font_weight(FontWeight::MEDIUM)
             .child(self.column(SortBy::Name, cx).flex_1())
-            .child(self.column(SortBy::Modified, cx).w(px(DATE_WIDTH)))
-            .child(self.column(SortBy::Kind, cx).w(px(KIND_WIDTH)))
+            .when(self.columns.modified, |bar| {
+                bar.child(self.column(SortBy::Modified, cx).w(px(DATE_WIDTH)))
+            })
+            .when(self.columns.kind, |bar| {
+                bar.child(self.column(SortBy::Kind, cx).w(px(KIND_WIDTH)))
+            })
             .child(
                 self.column(SortBy::Size, cx)
                     .w(px(SIZE_WIDTH))
@@ -497,6 +587,12 @@ impl BrowserView {
                     }
                 });
             }))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, _, cx| {
+                    this.open_in_tab(position, cx);
+                }),
+            )
             .child(
                 div()
                     .flex_1()
@@ -523,8 +619,10 @@ impl BrowserView {
                             .child(icon)
                     })),
             )
-            .child(cell(DATE_WIDTH, date))
-            .child(cell(KIND_WIDTH, kind))
+            .when(self.columns.modified, |row| {
+                row.child(cell(DATE_WIDTH, date))
+            })
+            .when(self.columns.kind, |row| row.child(cell(KIND_WIDTH, kind)))
             .child(cell(SIZE_WIDTH, size).text_right());
         Some(row)
     }
@@ -551,6 +649,7 @@ impl BrowserView {
             cx.processor(move |this, range: Range<usize>, _, cx| {
                 let browser = this.browser.read(cx);
                 this.seen_from = range.start;
+                this.seen_offset = this.scroll.0.borrow().base_handle.offset().y;
                 this.seen = range
                     .clone()
                     .filter_map(|position| Some(browser.entry(position)?.name().to_vec()))
@@ -593,6 +692,12 @@ impl BrowserView {
             }))
             .on_action(cx.listener(|this, _: &Open, _, cx| {
                 this.browser.update(cx, Browser::open_selected);
+            }))
+            .on_action(cx.listener(|this, _: &OpenInTab, _, cx| {
+                let selected = this.browser.read(cx).selected();
+                if !selected.is_some_and(|position| this.open_in_tab(position, cx)) {
+                    this.browser.update(cx, Browser::open_selected);
+                }
             }))
             .on_action(cx.listener(Self::backspace_in_list))
             .relative()
@@ -650,7 +755,6 @@ impl BrowserView {
 
 impl Render for BrowserView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(cx);
         let go = |act: fn(&mut Browser, &mut Context<Browser>)| {
             move |this: &mut Self, cx: &mut Context<Self>| {
                 this.browser.update(cx, act);
@@ -662,10 +766,6 @@ impl Render for BrowserView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.background)
-            .text_color(theme.text)
-            .font_family("Segoe UI")
-            .text_size(px(14.0))
             .on_action(cx.listener(move |this, _: &Back, _, cx| back(this, cx)))
             .on_action(cx.listener(move |this, _: &Forward, _, cx| forward(this, cx)))
             .on_action(cx.listener(|this, _: &Up, _, cx| {
@@ -797,42 +897,6 @@ impl EntityInputHandler for BrowserView {
     }
 }
 
-/// The folder's own name; the whole path for a drive or a share.
-fn title(location: &Location) -> SharedString {
-    let Some(path) = location.path() else {
-        return text::DRIVES.into();
-    };
-    let name = path.file_name().unwrap_or(path.as_os_str());
-    name.to_string_lossy().into_owned().into()
-}
-
-/// Opens the window that browses from `start`.
-pub fn open_window(
-    services: Services,
-    start: Location,
-    cx: &mut App,
-) -> Task<anyhow::Result<AnyWindowHandle>> {
-    let window = open_view(services, start, cx);
-    cx.spawn(async move |_| Ok(window.await?.into()))
-}
-
-pub(crate) fn open_view(
-    services: Services,
-    start: Location,
-    cx: &mut App,
-) -> Task<anyhow::Result<WindowHandle<BrowserView>>> {
-    bind_keys(cx);
-    let bounds = Bounds::centered(None, size(px(1000.0), px(680.0)), cx);
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(640.0), px(320.0))),
-        ..Default::default()
-    };
-    cx.open_window(options, move |window, cx| {
-        cx.new(|cx| BrowserView::new(services, start, window, cx))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -890,7 +954,9 @@ mod tests {
                 dates: Arc::new(Plain),
             };
             let (view, cx) = cx.add_window_view(|window, cx| {
-                BrowserView::new(services, folder(r"C:\"), window, cx)
+                let mut view = BrowserView::new(services, folder(r"C:\"), cx);
+                view.focus(window, cx);
+                view
             });
             let mut test = Self {
                 source,
@@ -943,10 +1009,6 @@ mod tests {
         fn address(&mut self) -> String {
             self.read(|view, cx| view.address.read(cx).text().to_string())
         }
-
-        fn title(&mut self) -> String {
-            self.cx.window_title().unwrap()
-        }
     }
 
     #[gpui::test]
@@ -960,11 +1022,9 @@ mod tests {
         test.keys("home enter");
         assert_eq!(test.names(), ["1.jpg"]);
         assert_eq!(test.address(), r"C:\Ảnh");
-        assert_eq!(test.title(), "Ảnh");
 
         test.keys("alt-up");
         assert_eq!(test.selected().as_deref(), Some("Ảnh"));
-        assert_eq!(test.title(), r"C:\");
         test.keys("alt-left");
         assert_eq!(test.names(), ["1.jpg"]);
         test.keys("alt-right");

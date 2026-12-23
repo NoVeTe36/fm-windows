@@ -13,7 +13,14 @@ pub const BACK: &str = "Lùi";
 pub const FORWARD: &str = "Tới";
 pub const UP: &str = "Lên thư mục cha";
 pub const EMPTY: &str = "Thư mục trống";
+pub const TABS: &str = "Các tab";
+pub const NEW_TAB: &str = "Mở tab mới";
+pub const DIVIDER: &str = "Vạch chia hai khung";
 pub const NO_MATCH: &str = "Không có tên nào khớp";
+
+pub fn close_tab(name: &str) -> String {
+    format!("Đóng tab {name}")
+}
 
 pub fn column(by: SortBy) -> &'static str {
     match by {

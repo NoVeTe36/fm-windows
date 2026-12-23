@@ -43,7 +43,8 @@ pub struct Listing {
 /// Reads locations on threads of its own, a few per drive or server.
 ///
 /// A thread that waits for a dead server cannot be stopped. So each volume has its own
-/// small number of threads, and a dead one only holds up itself.
+/// small number of threads, and a dead one only holds up itself. Clones share them.
+#[derive(Clone)]
 pub struct Lister {
     volumes: Arc<Volumes>,
     alarms: mpsc::Sender<(Instant, Weak<Job>)>,

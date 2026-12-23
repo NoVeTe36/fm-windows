@@ -12,6 +12,7 @@ use fm_engine::{
 use gpui::{AppContext, Context, EventEmitter, Task};
 
 /// What the window needs from the system.
+#[derive(Clone)]
 pub struct Services {
     pub lister: Lister,
     pub watcher: Watcher,
@@ -416,6 +417,28 @@ impl Browser {
         self.follow_and_read(false, cx);
         cx.emit(BrowserEvent::Moved);
         cx.notify();
+    }
+
+    /// Ends all work at once. The window may hold on to this for another frame, and a server
+    /// that does not answer should not be asked for that long.
+    pub fn close(&mut self) {
+        self.is_visible = false;
+        self.following = None;
+        self.prepare(true);
+    }
+
+    /// Gives back the memory of a list that nobody sees. It is read again when it is shown.
+    ///
+    /// Returns whether it could: what is still under way is needed.
+    pub fn forget_rows(&mut self) -> bool {
+        if self.is_visible || self.is_busy() {
+            return false;
+        }
+        self.shown = Rows::default();
+        self.selected = None;
+        self.outcome = None;
+        self.is_slow = false;
+        true
     }
 
     /// Reads as soon as changes are noticed, so that none is missed in between.
