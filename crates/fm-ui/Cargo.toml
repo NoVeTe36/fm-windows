@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Scrolls by itself and writes down times, for measuring.
+bench = []
+
 [dependencies]
 anyhow.workspace = true
 fm-core.workspace = true

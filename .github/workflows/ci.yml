@@ -20,7 +20,20 @@ jobs:
       - run: rustup show
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --features fm-app/bench -- -D warnings
       - run: cargo test --locked
+
+  window:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --locked --release -p fm-app -p fm-bench
+      - run: Copy-Item target/release/fm.exe target/fm-plain.exe
+      - run: cargo build --locked --release -p fm-app --features bench
+      - run: ./scripts/exercise.ps1 -Exe target/fm-plain.exe -BenchExe target/release/fm.exe -FmBench target/release/fm-bench.exe
 
   dependencies:
     runs-on: ubuntu-latest

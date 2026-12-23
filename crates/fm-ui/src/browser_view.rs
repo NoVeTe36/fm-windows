@@ -6,8 +6,8 @@ use gpui::{
     AnyWindowHandle, App, Bounds, ClickEvent, Context, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton,
     NavigationDirection, Pixels, Point, Render, Role, ScrollStrategy, SharedString, Task,
-    UTF16Selection, UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, canvas,
-    div, prelude::*, px, size, uniform_list,
+    UTF16Selection, UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowOptions,
+    actions, canvas, div, prelude::*, px, size, uniform_list,
 };
 
 use crate::browser::{Browser, BrowserEvent, Services, Status};
@@ -86,11 +86,11 @@ pub fn bind_keys(cx: &mut App) {
 
 /// The whole window: address, filter, list and status line.
 pub struct BrowserView {
-    browser: Entity<Browser>,
+    pub(crate) browser: Entity<Browser>,
     address: Entity<TextInput>,
     filter: Entity<TextInput>,
     list_focus: FocusHandle,
-    scroll: UniformListScrollHandle,
+    pub(crate) scroll: UniformListScrollHandle,
     typed: TypeAhead,
 }
 
@@ -747,6 +747,15 @@ pub fn open_window(
     start: Location,
     cx: &mut App,
 ) -> Task<anyhow::Result<AnyWindowHandle>> {
+    let window = open_view(services, start, cx);
+    cx.spawn(async move |_| Ok(window.await?.into()))
+}
+
+pub(crate) fn open_view(
+    services: Services,
+    start: Location,
+    cx: &mut App,
+) -> Task<anyhow::Result<WindowHandle<BrowserView>>> {
     bind_keys(cx);
     let bounds = Bounds::centered(None, size(px(1000.0), px(680.0)), cx);
     let options = WindowOptions {
@@ -754,10 +763,9 @@ pub fn open_window(
         window_min_size: Some(size(px(640.0), px(320.0))),
         ..Default::default()
     };
-    let window = cx.open_window(options, move |window, cx| {
+    cx.open_window(options, move |window, cx| {
         cx.new(|cx| BrowserView::new(services, start, window, cx))
-    });
-    cx.spawn(async move |_| Ok(window.await?.into()))
+    })
 }
 
 #[cfg(test)]
