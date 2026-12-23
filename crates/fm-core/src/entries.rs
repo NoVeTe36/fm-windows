@@ -27,7 +27,7 @@ pub struct RawEntry<'a> {
 }
 
 /// What a drive letter stands for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DriveKind {
     Fixed,
     Removable,

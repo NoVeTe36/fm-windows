@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod icons;
 mod lister;
 mod source;
 mod stop;
@@ -12,6 +13,7 @@ pub mod ui_thread;
 mod volume;
 mod watcher;
 
+pub use icons::{IconKey, IconLoader, IconPixels, IconSource, LoadedIcon, icon_key};
 pub use lister::{Event, Lister, Listing};
 pub use source::{
     Change, DateText, DirSource, FolderWatch, ListError, OpenError, Opener, WatchError,

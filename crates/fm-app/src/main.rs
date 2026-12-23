@@ -13,7 +13,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use fm_engine::{Lister, Watcher, ui_thread};
 use fm_ui::Services;
-use fm_win::{LocalDates, ShellOpener, WindowsCollation, WindowsSource, WindowsWatch, show_error};
+use fm_win::{
+    LocalDates, ShellIcons, ShellOpener, WindowsCollation, WindowsSource, WindowsWatch, show_error,
+};
 
 fn main() -> ExitCode {
     ui_thread::mark();
@@ -38,6 +40,7 @@ fn run() -> Result<()> {
         names: Arc::new(WindowsCollation),
         opener: Arc::new(ShellOpener),
         dates: Arc::new(LocalDates),
+        icons: Arc::new(ShellIcons),
     };
 
     let failure = Rc::new(Cell::new(None));

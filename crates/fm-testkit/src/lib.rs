@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use fm_core::{EntryTable, Location, RawEntry};
-use fm_engine::{Change, DirSource, FolderWatch, ListError, Stop, WatchError};
+use fm_engine::{
+    Change, DirSource, FolderWatch, IconKey, IconPixels, IconSource, ListError, Stop, WatchError,
+};
 
 const FOLDER: u32 = 0x10;
 
@@ -250,6 +252,41 @@ impl FolderWatch for FakeWatch {
 
     fn drives(&self) -> u32 {
         *self.drives.lock().unwrap()
+    }
+}
+
+/// Icons that are one gray square. Remembers what was asked for.
+#[derive(Debug, Default)]
+pub struct FakeIcons {
+    asked: Mutex<Vec<IconKey>>,
+    files: Option<Gate>,
+}
+
+impl FakeIcons {
+    /// Icons inside files wait at `gate`.
+    pub fn slow_files(gate: &Gate) -> Self {
+        Self {
+            files: Some(gate.clone()),
+            ..Self::default()
+        }
+    }
+
+    /// Every icon asked for so far, in order.
+    pub fn asked(&self) -> Vec<IconKey> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl IconSource for FakeIcons {
+    fn icon(&self, key: &IconKey, size: u32) -> Option<IconPixels> {
+        self.asked.lock().unwrap().push(key.clone());
+        if let (IconKey::Own(_), Some(gate)) = (key, &self.files) {
+            gate.pass();
+        }
+        Some(IconPixels {
+            size,
+            bgra: vec![128; (size * size * 4) as usize],
+        })
     }
 }
 

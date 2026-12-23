@@ -7,7 +7,7 @@ use fm_core::{
     Collation, Entry, EntryTable, Filter, History, Location, Sort, SortBy, Visible, sorted, visible,
 };
 use fm_engine::{
-    DateText, Event, Following, ListError, Lister, OpenError, Opener, Signal, Watcher,
+    DateText, Event, Following, IconSource, ListError, Lister, OpenError, Opener, Signal, Watcher,
 };
 use gpui::{AppContext, Context, EventEmitter, Task};
 
@@ -19,6 +19,7 @@ pub struct Services {
     pub names: Arc<dyn Collation>,
     pub opener: Arc<dyn Opener>,
     pub dates: Arc<dyn DateText>,
+    pub icons: Arc<dyn IconSource>,
 }
 
 /// How long a read waits for the watch. Only when the watch is ready first can no change
@@ -763,7 +764,7 @@ mod tests {
 
     use fm_core::RawEntry;
     use fm_engine::{Change, OpenError};
-    use fm_testkit::{Answer, FakeSource, FakeWatch, Gate, WatchAnswer, folder};
+    use fm_testkit::{Answer, FakeIcons, FakeSource, FakeWatch, Gate, WatchAnswer, folder};
     use gpui::{Entity, TestAppContext};
 
     use super::*;
@@ -817,6 +818,7 @@ mod tests {
                 names: Arc::new(ByUnit),
                 opener: opened.clone(),
                 dates: Arc::new(NoDates),
+                icons: Arc::new(FakeIcons::default()),
             };
             let browser = cx.new(|cx| Browser::new(services, folder(r"C:\"), cx));
             Self {

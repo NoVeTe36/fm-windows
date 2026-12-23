@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use fm_core::Location;
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, Entity, KeyBinding, MouseButton,
@@ -7,6 +9,7 @@ use gpui::{
 
 use crate::browser::Services;
 use crate::browser_view::{self, BrowserView, BrowserViewEvent, ICONS};
+use crate::icon_cache::IconCache;
 use crate::text;
 use crate::theme::Theme;
 use crate::workspace::{Tabs, split};
@@ -97,6 +100,7 @@ impl Pane {
 /// The keyboard is always in the active pane, and what is typed goes nowhere else.
 pub struct WorkspaceView {
     services: Services,
+    icons: Entity<IconCache>,
     /// One or two.
     panes: Vec<Pane>,
     active: usize,
@@ -122,9 +126,11 @@ impl WorkspaceView {
                 window.refresh();
             })
             .detach();
-        let first = Self::tab(&services, start, window, cx);
+        let icons = cx.new(|cx| IconCache::new(Arc::clone(&services.icons), cx));
+        let first = Self::tab(&services, &icons, start, window, cx);
         let workspace = Self {
             services,
+            icons,
             panes: vec![Pane::new(first)],
             active: 0,
             split: 0.5,
@@ -140,8 +146,14 @@ impl WorkspaceView {
         self.panes[self.active].view()
     }
 
-    fn tab(services: &Services, at: Location, window: &Window, cx: &mut Context<Self>) -> Tab {
-        let view = cx.new(|cx| BrowserView::new(services.clone(), at, cx));
+    fn tab(
+        services: &Services,
+        icons: &Entity<IconCache>,
+        at: Location,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Tab {
+        let view = cx.new(|cx| BrowserView::new(services.clone(), icons.clone(), at, cx));
         cx.subscribe_in(&view, window, |this, view, event, window, cx| match event {
             BrowserViewEvent::Moved => {
                 if view == this.active_view() {
@@ -236,7 +248,7 @@ impl WorkspaceView {
     }
 
     fn open(&mut self, at: Location, window: &mut Window, cx: &mut Context<Self>) {
-        let tab = Self::tab(&self.services, at, window, cx);
+        let tab = Self::tab(&self.services, &self.icons, at, window, cx);
         self.change_tabs(window, cx, |tabs| tabs.open(tab));
     }
 
@@ -294,7 +306,7 @@ impl WorkspaceView {
         }
         self.leave(window, cx);
         let here = self.active_view().read(cx).location(cx).clone();
-        let tab = Self::tab(&self.services, here, window, cx);
+        let tab = Self::tab(&self.services, &self.icons, here, window, cx);
         self.panes.push(Pane::new(tab));
         self.active = 1;
         self.arrive(window, cx);
@@ -595,12 +607,11 @@ pub(crate) fn open_view(
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use fm_core::Collation;
     use fm_engine::{Change, DateText, Lister, OpenError, Opener, Watcher};
-    use fm_testkit::{Answer, FakeSource, FakeWatch, Gate, folder};
+    use fm_testkit::{Answer, FakeIcons, FakeSource, FakeWatch, Gate, folder};
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
 
     use super::*;
@@ -647,6 +658,7 @@ mod tests {
                 names: Arc::new(Plain),
                 opener: Arc::new(Plain),
                 dates: Arc::new(Plain),
+                icons: Arc::new(FakeIcons::default()),
             };
             let (workspace, cx) = cx.add_window_view(|window, cx| {
                 WorkspaceView::new(services, folder(r"C:\"), window, cx)

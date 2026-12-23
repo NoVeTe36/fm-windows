@@ -70,6 +70,11 @@ pub(crate) fn can_stay_open(letter: char) -> bool {
     stays_plugged_in(kind, bus)
 }
 
+/// Whether the drive is built in, so that reading files there for looks is quick.
+pub(crate) fn is_built_in(letter: char) -> bool {
+    kind(letter) == DriveKind::Fixed && can_stay_open(letter)
+}
+
 fn stays_plugged_in(kind: DriveKind, bus: Option<STORAGE_BUS_TYPE>) -> bool {
     match kind {
         DriveKind::Removable | DriveKind::Optical => false,

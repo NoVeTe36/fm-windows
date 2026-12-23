@@ -8,6 +8,7 @@
 pub mod bench;
 mod browser;
 mod browser_view;
+mod icon_cache;
 mod text;
 mod text_input;
 mod theme;

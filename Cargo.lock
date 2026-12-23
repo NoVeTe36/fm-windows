@@ -1404,6 +1404,8 @@ dependencies = [
  "fm-engine",
  "fm-testkit",
  "gpui",
+ "image",
+ "smallvec",
  "unicode-segmentation",
 ]
 

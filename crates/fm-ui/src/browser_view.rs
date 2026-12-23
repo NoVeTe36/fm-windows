@@ -2,14 +2,16 @@ use std::ops::Range;
 use std::time::Duration;
 
 use fm_core::{Entry, Location, SortBy};
+use fm_engine::icon_key;
 use gpui::{
     App, Bounds, ClickEvent, Context, ElementInputHandler, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, NavigationDirection,
-    Pixels, Point, Render, Role, ScrollStrategy, Task, UTF16Selection, UniformListScrollHandle,
-    Window, actions, canvas, div, prelude::*, px, uniform_list,
+    EventEmitter, FocusHandle, Focusable, FontWeight, ImageSource, KeyBinding, MouseButton,
+    NavigationDirection, Pixels, Point, Render, Role, ScrollStrategy, Task, UTF16Selection,
+    UniformListScrollHandle, Window, actions, canvas, div, img, prelude::*, px, uniform_list,
 };
 
 use crate::browser::{Browser, BrowserEvent, Services, Status};
+use crate::icon_cache::IconCache;
 use crate::text;
 use crate::text_input::{self, Changed, TextInput};
 use crate::theme::Theme;
@@ -17,6 +19,7 @@ use crate::type_ahead::{BackspaceMeans, TypeAhead, Wanted};
 use crate::workspace::{self, Columns};
 
 const ROW_HEIGHT: f32 = 28.0;
+const ICON_SIZE: f32 = 16.0;
 const DATE_WIDTH: f32 = 150.0;
 const KIND_WIDTH: f32 = 110.0;
 const SIZE_WIDTH: f32 = 100.0;
@@ -106,6 +109,7 @@ enum Part {
 /// One tab: address, filter, list and status line.
 pub struct BrowserView {
     pub(crate) browser: Entity<Browser>,
+    icons: Entity<IconCache>,
     address: Entity<TextInput>,
     filter: Entity<TextInput>,
     list_focus: FocusHandle,
@@ -130,11 +134,17 @@ impl EventEmitter<BrowserViewEvent> for BrowserView {}
 const LETTER_BEHIND_BACKSPACE: Duration = Duration::from_millis(100);
 
 impl BrowserView {
-    pub fn new(services: Services, start: Location, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        services: Services,
+        icons: Entity<IconCache>,
+        start: Location,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let browser = cx.new(|cx| Browser::new(services, start, cx));
         let address = cx.new(|cx| TextInput::new(text::ADDRESS, Role::TextInput, cx));
         let filter = cx.new(|cx| TextInput::new(text::FILTER, Role::SearchInput, cx));
         cx.observe(&browser, |_, _, cx| cx.notify()).detach();
+        cx.observe(&icons, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&browser, |this, _, event, cx| match event {
             BrowserEvent::Moved => this.moved(cx),
             BrowserEvent::Reveal => this.reveal_selected(cx),
@@ -151,6 +161,7 @@ impl BrowserView {
         let list_focus = cx.focus_handle();
         let mut view = Self {
             browser,
+            icons,
             address,
             filter,
             list_focus,
@@ -210,11 +221,20 @@ impl BrowserView {
     pub fn set_visible(&mut self, is_visible: bool, cx: &mut Context<Self>) {
         self.browser
             .update(cx, |browser, cx| browser.set_visible(is_visible, cx));
+        if !is_visible {
+            self.want_no_icons(cx);
+        }
+    }
+
+    fn want_no_icons(&self, cx: &mut Context<Self>) {
+        let who = cx.entity_id();
+        self.icons.update(cx, |icons, _| icons.leave(who));
     }
 
     /// Ends all work for this tab, which will not be shown again.
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.browser.update(cx, |browser, _| browser.close());
+        self.want_no_icons(cx);
     }
 
     /// Gives back the memory of a tab that is out of sight, if nothing is under way there.
@@ -525,7 +545,11 @@ impl BrowserView {
             label.push_str(mark);
         }
         label.push_str(&format!(", {} trong {count}", position + 1));
-        let icon = if entry.drive().is_some() {
+        let icon = self
+            .icons
+            .read(cx)
+            .find(&icon_key(browser.location(), &entry));
+        let symbol = if entry.drive().is_some() {
             ICON_DRIVE
         } else if entry.is_folder() {
             ICON_FOLDER
@@ -602,13 +626,19 @@ impl BrowserView {
                     .gap_2()
                     .pr_3()
                     .when(is_dimmed, |cell| cell.opacity(0.6))
-                    .child(
-                        div()
+                    .child(match icon {
+                        Some(icon) => img(ImageSource::Render(icon))
                             .flex_none()
+                            .size(px(ICON_SIZE))
+                            .into_any_element(),
+                        None => div()
+                            .flex_none()
+                            .w(px(ICON_SIZE))
                             .font_family(ICONS)
                             .text_color(icon_color)
-                            .child(icon),
-                    )
+                            .child(symbol)
+                            .into_any_element(),
+                    })
                     .child(div().min_w_0().truncate().child(name))
                     .children(mark_icon.map(|icon| {
                         div()
@@ -646,7 +676,7 @@ impl BrowserView {
         let rows = uniform_list(
             "rows",
             len,
-            cx.processor(move |this, range: Range<usize>, _, cx| {
+            cx.processor(move |this, range: Range<usize>, window, cx| {
                 let browser = this.browser.read(cx);
                 this.seen_from = range.start;
                 this.seen_offset = this.scroll.0.borrow().base_handle.offset().y;
@@ -654,6 +684,15 @@ impl BrowserView {
                     .clone()
                     .filter_map(|position| Some(browser.entry(position)?.name().to_vec()))
                     .collect();
+                let keys: Vec<_> = range
+                    .clone()
+                    .filter_map(|position| browser.entry(position))
+                    .map(|entry| icon_key(browser.location(), &entry))
+                    .collect();
+                let size = (ICON_SIZE * window.scale_factor()).round() as u32;
+                let who = cx.entity_id();
+                this.icons
+                    .update(cx, |icons, cx| icons.show(who, &keys, size, cx));
                 range
                     .filter_map(|position| this.row(position, is_focused, cx))
                     .collect::<Vec<_>>()
@@ -905,7 +944,7 @@ mod tests {
 
     use fm_core::Collation;
     use fm_engine::{Change, DateText, Lister, OpenError, Opener, Watcher};
-    use fm_testkit::{Answer, FakeSource, FakeWatch, folder};
+    use fm_testkit::{Answer, FakeIcons, FakeSource, FakeWatch, folder};
     use gpui::{TestAppContext, VisualTestContext};
 
     use super::*;
@@ -931,6 +970,7 @@ mod tests {
     struct Test<'a> {
         source: Arc<FakeSource>,
         watch: Arc<FakeWatch>,
+        icons: Arc<FakeIcons>,
         view: Entity<BrowserView>,
         cx: &'a mut VisualTestContext,
     }
@@ -946,21 +986,25 @@ mod tests {
             );
             source.set(r"C:\Ảnh", Answer::names(&["1.jpg"]));
             let watch = Arc::new(FakeWatch::default());
+            let icons = Arc::new(FakeIcons::default());
             let services = Services {
                 lister: Lister::new(source.clone()),
                 watcher: Watcher::new(watch.clone()),
                 names: Arc::new(Plain),
                 opener: Arc::new(Plain),
                 dates: Arc::new(Plain),
+                icons: icons.clone(),
             };
             let (view, cx) = cx.add_window_view(|window, cx| {
-                let mut view = BrowserView::new(services, folder(r"C:\"), cx);
+                let icons = cx.new(|cx| IconCache::new(Arc::clone(&services.icons), cx));
+                let mut view = BrowserView::new(services, icons, folder(r"C:\"), cx);
                 view.focus(window, cx);
                 view
             });
             let mut test = Self {
                 source,
                 watch,
+                icons,
                 view,
                 cx,
             };
@@ -1229,5 +1273,35 @@ mod tests {
         test.source.set(r"C:\", answer(&names));
         test.keys("f5");
         assert!(offset(&mut test).abs() < 0.01);
+    }
+
+    #[gpui::test]
+    fn rows_ask_for_the_icons_on_screen_once(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let names: Vec<_> = (0..1000)
+            .map(|ix| format!("f{ix:04}.{}", if ix < 500 { "txt" } else { "jpg" }))
+            .collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        test.source.set(r"C:\Ảnh", Answer::names(&names));
+        let before = test.icons.asked().len();
+        test.keys("home enter");
+        let start = Instant::now();
+        let kind = |name: &str| fm_engine::IconKey::Kind(name.encode_utf16().collect());
+        while !test.read(|view, cx| view.icons.read(cx).find(&kind("txt")).is_some()) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+            test.ready();
+        }
+        test.keys("down down");
+        let asked = test.icons.asked();
+        // The folder before this one showed a text file as well.
+        assert!(!asked.contains(&kind("jpg")));
+        assert!(asked.len() <= before + 1);
+        test.keys("end");
+        while !test.icons.asked().contains(&kind("jpg")) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+            test.ready();
+        }
     }
 }
