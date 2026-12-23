@@ -28,7 +28,7 @@ impl Location {
     /// Fails when the path only means something together with a current folder.
     pub fn parse(text: &OsStr) -> Result<Self, LocationError> {
         let mut units: Vec<u16> = text.encode_wide().collect();
-        let is_padding = |unit: &u16| [b' ', b'\t', b'"'].map(u16::from).contains(unit);
+        let is_padding = |unit: &u16| b" \t\"".map(u16::from).contains(unit);
         let end = units.iter().rposition(|unit| !is_padding(unit));
         let Some(end) = end else {
             return Ok(Self::Drives);

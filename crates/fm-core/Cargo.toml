@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+icu_normalizer.workspace = true
 thiserror.workspace = true
 
 [lints]
