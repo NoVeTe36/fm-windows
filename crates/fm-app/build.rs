@@ -1,10 +1,10 @@
-//! Embeds the application's name, author, version, icon and manifest in `fm.exe`.
+//! Embeds the application's name, author, version and icon in `fm.exe`.
 
 use std::error::Error;
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    for file in ["app.rc", "fm.manifest", "fm.ico"] {
+    for file in ["app.rc", "fm.ico"] {
         println!("cargo::rerun-if-changed=res/{file}");
     }
     if std::env::var("CARGO_CFG_TARGET_OS")? != "windows" {

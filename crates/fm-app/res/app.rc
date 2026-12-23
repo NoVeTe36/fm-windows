@@ -2,7 +2,8 @@
 #include "fm_version.h"
 
 1 ICON "fm.ico"
-1 24 "fm.manifest"
+// No manifest here: GPUI always brings its own, and a program can only have one. The test
+// `exe_runs_without_elevation` checks what it asks for.
 
 // Numeric constants from winver.h, so no Windows SDK header is needed.
 1 VERSIONINFO
