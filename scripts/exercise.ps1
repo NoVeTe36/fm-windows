@@ -29,18 +29,32 @@ function Assert-Name($what, $pattern) {
 function Open-Window($path) {
     $script:app = Start-Process $Exe -ArgumentList "`"$path`"" -PassThru
     $byId = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $app.Id)
-    foreach ($try in 1..60) {
-        $script:window = $root.FindFirst('Children', $byId)
-        if ($window) { break }
-        Start-Sleep -Milliseconds 500
+    # GPUI also has a hidden window, which comes first. The main one is the one a person sees.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $seen = @()
+    while ($clock.Elapsed.TotalSeconds -lt 30) {
+        $seen += $root.FindAll('Children', $byId) | ForEach-Object { $_.Current.ClassName }
+        $app.Refresh()
+        if ($app.MainWindowHandle -ne 0) { break }
+        Start-Sleep -Milliseconds 50
     }
-    if (-not $window) { throw 'no window' }
+    if ($app.MainWindowHandle -eq 0) { throw "no window; seen: $seen" }
+    $script:window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+    "opened $($window.Current.ClassName) after $($clock.ElapsedMilliseconds) ms; seen before: $($seen | Select-Object -Unique)"
     # The first query switches accessibility on; the tree follows with a later frame.
     $null = Get-Names
     Start-Sleep 1
 }
 
 try {
+    # A window that a screen reader finds empty now and then would be missed by one try.
+    foreach ($round in 1..10) {
+        Open-Window "$work\folder"
+        Assert-Name "folder row, round $round" 'Ảnh, Thư mục, 1 trong 3'
+        $app.Kill()
+        $app.WaitForExit()
+    }
+
     Open-Window "$work\folder"
     Assert-Name 'folder row' 'Ảnh, Thư mục, 1 trong 3'
     Assert-Name 'file row' 'Báo cáo\.txt, TXT, 2 trong 3'
