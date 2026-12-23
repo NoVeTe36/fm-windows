@@ -151,6 +151,8 @@ fn execute(path: &Path, verb: PCWSTR) -> Result<(), WIN32_ERROR> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     #[test]
@@ -160,24 +162,33 @@ mod tests {
         assert_eq!(ShellOpener.open(&path), Err(OpenError::NotFound));
     }
 
-    /// `setup` must never start the `setup.exe` next to it.
+    /// `setup` must never start the `setup.cmd` next to it.
     #[test]
     fn a_file_without_extension_does_not_run_the_program_beside_it() {
         let folder = std::env::temp_dir().join(format!("fm-win-beside-{}", std::process::id()));
         std::fs::create_dir(&folder).unwrap();
-        let path = folder.join("setup");
-        std::fs::write(&path, "text").unwrap();
-        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-        std::fs::copy(
-            system.join(r"System32\hostname.exe"),
-            folder.join("setup.exe"),
-        )
-        .unwrap();
+        let file = folder.join("setup");
+        let program = folder.join("setup.cmd");
+        let trace = folder.join("ran.txt");
+        std::fs::write(&file, "text").unwrap();
+        std::fs::write(&program, "@echo ran>>\"%~dp0ran.txt\"\r\n").unwrap();
+        let runs = || std::fs::read_to_string(&trace).map_or(0, |trace| trace.lines().count());
 
-        let result = Apartment::enter().map(|_apartment| execute(&path, PCWSTR::null()));
+        let _apartment = Apartment::enter().unwrap();
+        // Whether Windows then asks for an application or reports that there is none
+        // depends on the computer.
+        let _ = execute(&file, PCWSTR::null());
+        // Started second, so once it has run, the first would have run as well.
+        execute(&program, PCWSTR::null()).unwrap();
+        let start = Instant::now();
+        while runs() == 0 && start.elapsed() < Duration::from_secs(20) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        thread::sleep(Duration::from_secs(1));
+        let runs = runs();
 
         std::fs::remove_dir_all(&folder).unwrap();
-        assert_eq!(result, Ok(Err(ERROR_NO_ASSOCIATION)));
+        assert_eq!(runs, 1);
     }
 
     #[test]
