@@ -581,9 +581,13 @@ pub(crate) fn open_view(
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(640.0), px(320.0))),
+        // GPUI answers screen readers only once the window is complete. One that finds the
+        // window earlier takes it for empty, and may never ask again.
+        show: false,
         ..Default::default()
     };
     cx.open_window(options, move |window, cx| {
+        window.activate_window();
         cx.new(|cx| WorkspaceView::new(services, start, window, cx))
     })
 }
