@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, Prefix};
+use std::sync::{Mutex, PoisonError};
 
 use fm_core::DriveKind;
 use fm_engine::{IconKey, IconPixels, IconSource, ui_thread};
@@ -39,6 +40,11 @@ impl IconSource for ShellIcons {
         ui_thread::assert_not_here();
         no_dialogs();
         enter_for_good();
+        // While the shell makes its list of icons for one thread, it gives others none. An
+        // icon in a file does not come from the shell, and may take long.
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _turn = (!matches!(key, IconKey::Own { .. }))
+            .then(|| ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner));
         let icon = match key {
             IconKey::Folder => stock(SIID_FOLDER, size),
             IconKey::Drive(kind) => stock(
