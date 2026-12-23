@@ -29,7 +29,8 @@ function Assert-Name($what, $pattern) {
 function Open-Window($path) {
     $script:app = Start-Process $Exe -ArgumentList "`"$path`"" -PassThru
     $byId = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $app.Id)
-    # GPUI also has a hidden window, which comes first. The main one is the one a person sees.
+    # Asked for its content while it is still being made, a window can look empty for good. So
+    # take it anew once it is there.
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $seen = @()
     while ($clock.Elapsed.TotalSeconds -lt 30) {
