@@ -1,0 +1,164 @@
+//! Made-up folders for tests: slow, silent, broken, or gone from one moment to the next.
+
+#![forbid(unsafe_code)]
+#![allow(clippy::unwrap_used, reason = "only tests use this crate")]
+
+use std::collections::HashMap;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+
+use fm_core::{EntryTable, Location, RawEntry};
+use fm_engine::{DirSource, ListError};
+
+const FOLDER: u32 = 0x10;
+
+/// What a made-up folder answers.
+#[derive(Clone, Debug, Default)]
+pub struct Answer {
+    batches: Vec<EntryTable>,
+    error: Option<ListError>,
+    gate: Option<Gate>,
+}
+
+impl Answer {
+    /// One batch with these names; a name ending in `\` is a folder.
+    pub fn names(names: &[&str]) -> Self {
+        Self::default().then(names)
+    }
+
+    pub fn error(error: ListError) -> Self {
+        Self {
+            error: Some(error),
+            ..Self::default()
+        }
+    }
+
+    /// Adds another batch.
+    pub fn then(self, names: &[&str]) -> Self {
+        self.then_table(table(names))
+    }
+
+    /// Adds another batch with chosen fields.
+    pub fn then_table(mut self, batch: EntryTable) -> Self {
+        self.batches.push(batch);
+        self
+    }
+
+    /// Waits at `gate` before each batch and before the end.
+    pub fn behind(mut self, gate: &Gate) -> Self {
+        self.gate = Some(gate.clone());
+        self
+    }
+}
+
+/// A batch with these names; a name ending in `\` is a folder.
+pub fn table(names: &[&str]) -> EntryTable {
+    let mut table = EntryTable::default();
+    for name in names {
+        let (name, attributes) = match name.strip_suffix('\\') {
+            Some(name) => (name, FOLDER),
+            None => (*name, 0),
+        };
+        let name: Vec<u16> = name.encode_utf16().collect();
+        table
+            .push(RawEntry {
+                name: &name,
+                size: 0,
+                modified: 0,
+                attributes,
+                reparse_tag: 0,
+            })
+            .unwrap();
+    }
+    table
+}
+
+/// Holds readers back until the test lets them through.
+#[derive(Clone, Debug, Default)]
+pub struct Gate(Arc<(Mutex<usize>, Condvar)>);
+
+impl Gate {
+    /// Lets `steps` more steps happen.
+    pub fn allow(&self, steps: usize) {
+        let (allowed, changed) = &*self.0;
+        *allowed.lock().unwrap() += steps;
+        changed.notify_all();
+    }
+
+    fn pass(&self) {
+        let (allowed, changed) = &*self.0;
+        let mut allowed = changed
+            .wait_while(allowed.lock().unwrap(), |allowed| *allowed == 0)
+            .unwrap();
+        *allowed -= 1;
+    }
+}
+
+/// Folders that exist only in memory. Anything not set is [`ListError::NotFound`].
+#[derive(Debug, Default)]
+pub struct FakeSource {
+    answers: Mutex<HashMap<Location, Answer>>,
+    calls: Mutex<Vec<Location>>,
+    broken_off: Mutex<usize>,
+}
+
+impl FakeSource {
+    /// Sets what `path` answers from now on.
+    pub fn set(&self, path: impl AsRef<Path>, answer: Answer) {
+        self.answers.lock().unwrap().insert(folder(path), answer);
+    }
+
+    /// Sets the list of drives.
+    pub fn set_drives(&self, answer: Answer) {
+        self.answers
+            .lock()
+            .unwrap()
+            .insert(Location::Drives, answer);
+    }
+
+    pub fn remove(&self, path: impl AsRef<Path>) {
+        self.answers.lock().unwrap().remove(&folder(path));
+    }
+
+    /// Every location read so far, in order.
+    pub fn calls(&self) -> Vec<Location> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    /// How many reads the other side ended early.
+    pub fn broken_off(&self) -> usize {
+        *self.broken_off.lock().unwrap()
+    }
+}
+
+impl DirSource for FakeSource {
+    fn list(
+        &self,
+        at: &Location,
+        batch: &mut dyn FnMut(EntryTable) -> ControlFlow<()>,
+    ) -> Result<(), ListError> {
+        self.calls.lock().unwrap().push(at.clone());
+        let answer = self.answers.lock().unwrap().get(at).cloned();
+        let answer = answer.unwrap_or(Answer::error(ListError::NotFound));
+        let wait = || {
+            if let Some(gate) = &answer.gate {
+                gate.pass();
+            }
+        };
+        for entries in &answer.batches {
+            wait();
+            if batch(entries.clone()).is_break() {
+                *self.broken_off.lock().unwrap() += 1;
+                return Ok(());
+            }
+        }
+        wait();
+        answer.error.map_or(Ok(()), Err)
+    }
+}
+
+/// The location of a folder.
+pub fn folder(path: impl AsRef<Path>) -> Location {
+    Location::Folder(PathBuf::from(path.as_ref()))
+}

@@ -13,6 +13,7 @@ anyhow = "1"
 async-channel = "2.5"
 fm-core = { path = "crates/fm-core", version = "0.1" }
 fm-engine = { path = "crates/fm-engine", version = "0.1" }
+fm-testkit = { path = "crates/fm-testkit", version = "0.1" }
 fm-win = { path = "crates/fm-win", version = "0.1" }
 icu_normalizer = "2.4"
 thiserror = "2"

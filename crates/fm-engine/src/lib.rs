@@ -5,7 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+mod lister;
 mod source;
 pub mod ui_thread;
 
+pub use lister::{Event, Lister, Listing};
 pub use source::{DateText, DirSource, ListError, OpenError, Opener};
