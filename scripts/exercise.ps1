@@ -62,7 +62,7 @@ try {
     Open-Window 'C:\there is no such folder'
     Assert-Name 'error for a missing folder' 'không tồn tại'
     [System.Windows.Forms.SendKeys]::SendWait('%{UP}')
-    Assert-Name 'way out of a missing folder' 'Windows, Thư mục'
+    Assert-Name 'way out of a missing folder' 'Thư mục, 1 trong \d+'
     $app.Kill()
 
     & $FmBench tree "$work/many" --count 20000 --seed 1
