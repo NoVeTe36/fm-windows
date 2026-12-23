@@ -140,7 +140,10 @@ fn watch(pid: u32, seconds: u64, out: &Path, limits: Option<Limits>) -> Result<b
 
 #[cfg(windows)]
 fn list(folder: &Path, runs: u32, out: &Path) -> Result<()> {
-    let json = fm_bench::list::ListTimes::measure(folder, runs)
+    // The listing takes paths literally, so slashes and relative parts end here.
+    let folder = std::path::absolute(folder)
+        .with_context(|| format!("cannot resolve {}", folder.display()))?;
+    let json = fm_bench::list::ListTimes::measure(&folder, runs)
         .with_context(|| format!("cannot measure {}", folder.display()))?
         .to_json();
     std::fs::write(out, &json).with_context(|| format!("cannot write {}", out.display()))?;

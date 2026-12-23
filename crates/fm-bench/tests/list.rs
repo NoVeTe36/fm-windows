@@ -39,9 +39,11 @@ fn a_tree_goes_into_a_new_folder_and_can_be_measured() {
     let out = TempFolder::new("result");
     fs::create_dir(&out.0).unwrap();
     let json = out.0.join("list.json");
+    // From within, by a path as people type it: relative and with a slash.
     let measured = Command::new(env!("CARGO_BIN_EXE_fm-bench"))
+        .current_dir(folder.0.parent().unwrap())
         .arg("list")
-        .arg(&folder.0)
+        .arg(PathBuf::from("./").join(folder.0.file_name().unwrap()))
         .args(["--runs", "2", "--out"])
         .arg(&json)
         .output()
