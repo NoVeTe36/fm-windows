@@ -34,6 +34,8 @@ wildcards = "deny"
 deny = [
     { crate = "async-tungstenite" },
     { crate = "curl" },
+    # System calls stay at the edge: the window and the engine only know the traits.
+    { crate = "fm-win", wrappers = ["fm-app", "fm-bench"] },
     { crate = "hyper" },
     { crate = "isahc" },
     { crate = "reqwest" },

@@ -1,0 +1,15 @@
+//! The parts of Windows the application uses, behind safe functions.
+
+mod collation;
+mod dates;
+mod drives;
+mod list;
+mod message;
+mod path;
+mod shell;
+
+pub use collation::WindowsCollation;
+pub use dates::LocalDates;
+pub use list::WindowsSource;
+pub use message::show_error;
+pub use shell::ShellOpener;

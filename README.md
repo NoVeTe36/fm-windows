@@ -6,6 +6,35 @@ A native file manager for Windows 11, written in Rust. `fm` is a working name.
 - It runs with the rights of the signed-in user and never asks for elevation.
 - Third-party crates are locked in `Cargo.lock` and checked by `cargo deny check` (`deny.toml`).
 
+## What it does today
+
+It browses folders and never changes them: no copying, moving, renaming or deleting yet.
+`fm.exe` opens the folder given on the command line, or your own folder without one.
+
+| Key | |
+| --- | --- |
+| Arrows, Page Up, Page Down, Home, End | Move the selection |
+| Letters | Jump to a name that starts with them |
+| Enter | Open the folder, or the file with its application |
+| Backspace, Alt+Left / Alt+Right | Back / forward |
+| Alt+Up | Parent folder |
+| Ctrl+L | Type an address |
+| Ctrl+F, Esc | Filter by name, clear the filter |
+| Ctrl+H | Show or leave out hidden files |
+| F5 | Read the folder again |
+
+## Crates
+
+| Crate | |
+| --- | --- |
+| `fm-core` | Entries, paths, sorting and filtering, without touching the disk |
+| `fm-engine` | What the window needs from the system, and the threads that wait for it |
+| `fm-win` | The only crate of the application that calls Windows |
+| `fm-ui` | The window, on GPUI |
+| `fm-app` | Puts them together as `fm.exe` |
+| `fm-bench` | Measures speed, memory, CPU and sockets |
+| `fm-testkit` | Made-up folders for tests |
+
 ## Checks
 
 ```

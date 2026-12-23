@@ -1,0 +1,68 @@
+use std::ops::ControlFlow;
+use std::path::Path;
+
+use fm_core::{EntryTable, Location};
+
+/// Reads the entries of a location.
+pub trait DirSource: Send + Sync {
+    /// Hands over the entries in batches until the end or until `batch` breaks off.
+    ///
+    /// This waits for the disk or the network, possibly for a minute, so it must not run
+    /// on the thread that draws the window.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the location cannot be read. Batches handed over before that are valid.
+    fn list(
+        &self,
+        at: &Location,
+        batch: &mut dyn FnMut(EntryTable) -> ControlFlow<()>,
+    ) -> Result<(), ListError>;
+}
+
+/// Why a location could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ListError {
+    #[error("the folder does not exist")]
+    NotFound,
+    #[error("access to the folder was denied")]
+    AccessDenied,
+    #[error("this is not a folder")]
+    NotAFolder,
+    #[error("the server or device does not answer")]
+    Unreachable,
+    #[error("Windows reported error {code}")]
+    Other { code: u32 },
+}
+
+/// Opens files with the application the person has chosen for them.
+pub trait Opener: Send + Sync {
+    /// Opens `path`. Waits while Windows asks the person something, so not on the thread
+    /// that draws the window.
+    ///
+    /// # Errors
+    ///
+    /// Fails when nothing was opened, except when the person decided so.
+    fn open(&self, path: &Path) -> Result<(), OpenError>;
+}
+
+/// Why a file could not be opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum OpenError {
+    #[error("the file does not exist")]
+    NotFound,
+    #[error("access to the file was denied")]
+    AccessDenied,
+    #[error("no application is set for this kind of file")]
+    NoApplication,
+    #[error("the path is too long for other applications")]
+    PathTooLong,
+    #[error("Windows reported error {code}")]
+    Other { code: u32 },
+}
+
+/// Writes dates the way the person has set in Windows.
+pub trait DateText: Send + Sync {
+    /// The date and time of a `FILETIME`, or nothing for 0.
+    fn date(&self, modified: i64) -> String;
+}

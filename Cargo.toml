@@ -10,10 +10,23 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1"
+async-channel = "2.5"
+fm-core = { path = "crates/fm-core", version = "0.1" }
+fm-engine = { path = "crates/fm-engine", version = "0.1" }
+fm-testkit = { path = "crates/fm-testkit", version = "0.1" }
+fm-ui = { path = "crates/fm-ui", version = "0.1" }
+fm-win = { path = "crates/fm-win", version = "0.1" }
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform = { version = "=0.3.0", default-features = false }
+icu_normalizer = "2.4"
 thiserror = "2"
+unicode-segmentation = "1"
 windows = "0.62"
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
 undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = "thin"

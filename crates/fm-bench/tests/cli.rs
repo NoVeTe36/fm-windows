@@ -70,3 +70,31 @@ fn unknown_arguments_show_the_usage() {
     assert_eq!(run.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&run.stderr).contains("usage:"));
 }
+
+#[test]
+fn watch_judges_against_limits() {
+    let file = TempFile::new("limits.json");
+    let own_pid = std::process::id().to_string();
+    let watch = |max_mb: &str| {
+        fm_bench(&[
+            "watch",
+            "--pid",
+            &own_pid,
+            "--seconds",
+            "1",
+            "--out",
+            file.path(),
+            "--max-mb",
+            max_mb,
+            "--max-cpu",
+            "10000",
+            "--max-sockets",
+            "10000",
+        ])
+    };
+    let within = watch("100000");
+    assert_eq!(within.status.code(), Some(0), "{within:?}");
+    let above = watch("0.001");
+    assert_eq!(above.status.code(), Some(1), "{above:?}");
+    assert!(String::from_utf8_lossy(&above.stdout).contains("FAIL"));
+}

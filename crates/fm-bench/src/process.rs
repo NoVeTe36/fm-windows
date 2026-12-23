@@ -127,7 +127,7 @@ impl Process {
 
     fn sockets(&self) -> Result<u32, BenchError> {
         let tcp = |family: u32, buffer: Option<*mut c_void>, size: &mut u32| {
-            // SAFETY: `read_table` passes either no buffer or one writable for `*size` bytes.
+            // SAFETY: `count_rows` passes either no buffer or one writable for `*size` bytes.
             unsafe { GetExtendedTcpTable(buffer, size, false, family, TCP_TABLE_OWNER_PID_ALL, 0) }
         };
         let udp = |family: u32, buffer: Option<*mut c_void>, size: &mut u32| {

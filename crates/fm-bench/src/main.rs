@@ -1,15 +1,22 @@
-//! `fm-bench watch` samples a running process; `fm-bench frames` judges a frame log.
+//! `fm-bench watch` samples a running process and `fm-bench frames` reads a frame log, both
+//! judged against limits. `fm-bench tree` makes a folder with many files, and
+//! `fm-bench list` times reading, sorting and filtering it.
 //! Exit code: 0 for a pass, 1 for a fail, 2 when nothing could be measured.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
+use fm_bench::report::Limits;
 use fm_bench::stats::{FrameReport, LONGEST_FRAME_MS};
+use fm_bench::tree;
 
 const USAGE: &str = "usage:
   fm-bench watch --pid <PID> --seconds <N> --out <result.json>
-  fm-bench frames <frames.csv> --refresh-hz <N>";
+                 [--max-mb <N> --max-cpu <percent of one core> --max-sockets <N>]
+  fm-bench frames <frames.csv> --refresh-hz <N>
+  fm-bench tree <new or empty folder> --count <N> --seed <N>
+  fm-bench list <folder> --runs <N> --out <result.json>";
 
 fn main() -> ExitCode {
     match run() {
@@ -26,18 +33,60 @@ fn run() -> Result<bool> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let words: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
     match words[..] {
-        ["watch", "--pid", pid, "--seconds", seconds, "--out", _] => {
+        [
+            "watch",
+            "--pid",
+            pid,
+            "--seconds",
+            seconds,
+            "--out",
+            _,
+            ref limits @ ..,
+        ] => {
             let pid = pid.parse().context("--pid is not a process id")?;
             let seconds = seconds.parse().context("--seconds is not a whole number")?;
-            watch(pid, seconds, &PathBuf::from(&args[6]))?;
-            Ok(true)
+            watch(
+                pid,
+                seconds,
+                &PathBuf::from(&args[6]),
+                parse_limits(limits)?,
+            )
         }
         ["frames", _, "--refresh-hz", hz] => {
             let hz = hz.parse().context("--refresh-hz is not a number")?;
             frames(&PathBuf::from(&args[1]), hz)
         }
+        ["tree", _, "--count", count, "--seed", seed] => {
+            let count = count.parse().context("--count is not a whole number")?;
+            let seed = seed.parse().context("--seed is not a whole number")?;
+            tree::create(Path::new(&args[1]), count, seed)?;
+            Ok(true)
+        }
+        ["list", _, "--runs", runs, "--out", _] => {
+            let runs = runs.parse().context("--runs is not a whole number")?;
+            list(Path::new(&args[1]), runs, Path::new(&args[5]))?;
+            Ok(true)
+        }
         _ => bail!("unknown arguments\n{USAGE}"),
     }
+}
+
+fn parse_limits(words: &[&str]) -> Result<Option<Limits>> {
+    match words {
+        [] => Ok(None),
+        ["--max-mb", mb, "--max-cpu", cpu, "--max-sockets", sockets] => Ok(Some(Limits {
+            memory_mb: mb.parse().context("--max-mb is not a number")?,
+            cpu_percent: cpu.parse().context("--max-cpu is not a number")?,
+            sockets: sockets
+                .parse()
+                .context("--max-sockets is not a whole number")?,
+        })),
+        _ => bail!("unknown arguments\n{USAGE}"),
+    }
+}
+
+fn verdict(passed: bool) -> &'static str {
+    if passed { "PASS" } else { "FAIL" }
 }
 
 fn frames(file: &Path, refresh_hz: f64) -> Result<bool> {
@@ -47,7 +96,7 @@ fn frames(file: &Path, refresh_hz: f64) -> Result<bool> {
         .with_context(|| format!("cannot use {}", file.display()))?;
     println!(
         "{}: {} intervals, p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms (limit {:.2}), longest {:.2} ms (limit {LONGEST_FRAME_MS:.0})",
-        if report.passed() { "PASS" } else { "FAIL" },
+        verdict(report.passed()),
         report.count,
         report.p50,
         report.p95,
@@ -59,7 +108,7 @@ fn frames(file: &Path, refresh_hz: f64) -> Result<bool> {
 }
 
 #[cfg(windows)]
-fn watch(pid: u32, seconds: u64, out: &Path) -> Result<()> {
+fn watch(pid: u32, seconds: u64, out: &Path, limits: Option<Limits>) -> Result<bool> {
     use std::time::{Duration, Instant};
 
     use fm_bench::process::Process;
@@ -71,8 +120,31 @@ fn watch(pid: u32, seconds: u64, out: &Path) -> Result<()> {
     while Instant::now() < end {
         samples.push(process.sample(SAMPLE_WINDOW)?);
     }
-    let json = WatchReport::new(&samples)
-        .context("--seconds must be at least 1")?
+    let report = WatchReport::new(&samples).context("--seconds must be at least 1")?;
+    let json = report.to_json();
+    std::fs::write(out, &json).with_context(|| format!("cannot write {}", out.display()))?;
+    print!("{json}");
+    let Some(limits) = limits else {
+        return Ok(true);
+    };
+    let passed = report.is_within(&limits);
+    println!(
+        "{}: limits {} MB, {} % CPU on average, {} sockets",
+        verdict(passed),
+        limits.memory_mb,
+        limits.cpu_percent,
+        limits.sockets
+    );
+    Ok(passed)
+}
+
+#[cfg(windows)]
+fn list(folder: &Path, runs: u32, out: &Path) -> Result<()> {
+    // The listing takes paths literally, so slashes and relative parts end here.
+    let folder = std::path::absolute(folder)
+        .with_context(|| format!("cannot resolve {}", folder.display()))?;
+    let json = fm_bench::list::ListTimes::measure(&folder, runs)
+        .with_context(|| format!("cannot measure {}", folder.display()))?
         .to_json();
     std::fs::write(out, &json).with_context(|| format!("cannot write {}", out.display()))?;
     print!("{json}");
@@ -80,6 +152,11 @@ fn watch(pid: u32, seconds: u64, out: &Path) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn watch(_pid: u32, _seconds: u64, _out: &Path) -> Result<()> {
+fn list(_folder: &Path, _runs: u32, _out: &Path) -> Result<()> {
+    bail!("list works on Windows only")
+}
+
+#[cfg(not(windows))]
+fn watch(_pid: u32, _seconds: u64, _out: &Path, _limits: Option<Limits>) -> Result<bool> {
     bail!("watch works on Windows only")
 }
