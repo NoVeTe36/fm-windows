@@ -197,6 +197,7 @@ mod tests {
                     modified,
                     attributes,
                     reparse_tag: 0,
+                    drive: None,
                 })
                 .unwrap();
         }

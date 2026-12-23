@@ -22,6 +22,18 @@ pub struct RawEntry<'a> {
     pub attributes: u32,
     /// Only meaningful when `attributes` says this is a reparse point.
     pub reparse_tag: u32,
+    /// Set in the list of drives, and nowhere else.
+    pub drive: Option<DriveKind>,
+}
+
+/// What a drive letter stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveKind {
+    Fixed,
+    Removable,
+    Network,
+    Optical,
+    Other,
 }
 
 /// The names of one folder take more room than a table can address.
@@ -37,6 +49,7 @@ struct Record {
     name_len: u32,
     attributes: u32,
     reparse_tag: u32,
+    drive: Option<DriveKind>,
 }
 
 /// The entries of one folder, in the order the system returned them.
@@ -68,6 +81,7 @@ impl EntryTable {
             name_len,
             attributes: entry.attributes,
             reparse_tag: entry.reparse_tag,
+            drive: entry.drive,
         });
         Ok(())
     }
@@ -157,6 +171,11 @@ impl<'a> Entry<'a> {
         self.has(FILE_ATTRIBUTE_DIRECTORY)
     }
 
+    /// What kind of drive this is, in the list of drives.
+    pub fn drive(&self) -> Option<DriveKind> {
+        self.record.drive
+    }
+
     /// Whether Explorer would leave this out by default.
     pub fn is_hidden(&self) -> bool {
         self.has(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)
@@ -207,6 +226,7 @@ mod tests {
             modified: 0,
             attributes,
             reparse_tag: 0,
+            drive: None,
         }
     }
 
@@ -239,6 +259,7 @@ mod tests {
             modified: 133_000_000_000_000_000,
             attributes: 0x20,
             reparse_tag: 7,
+            drive: Some(DriveKind::Network),
         });
         let mut table = EntryTable::default();
 
@@ -248,6 +269,7 @@ mod tests {
         assert_eq!(entry.size(), 5_000_000_000);
         assert_eq!(entry.modified(), 133_000_000_000_000_000);
         assert_eq!(entry.attributes(), 0x20);
+        assert_eq!(entry.drive(), Some(DriveKind::Network));
     }
 
     #[test]

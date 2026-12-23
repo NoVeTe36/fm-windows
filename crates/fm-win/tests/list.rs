@@ -219,6 +219,7 @@ fn the_system_drive_is_among_the_drives() {
         .find(|entry| entry.display_name().starts_with(&system_drive))
         .unwrap();
     assert!(drive.is_folder());
+    assert!(drive.drive().is_some());
     let Location::Folder(root) = Location::Drives.child(drive.name()) else {
         panic!("not a folder");
     };

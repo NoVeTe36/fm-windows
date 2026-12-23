@@ -1,8 +1,10 @@
-use fm_core::{EntryTable, RawEntry, TableFull};
+use fm_core::{DriveKind, EntryTable, RawEntry, TableFull};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
 };
-use windows::Win32::System::WindowsProgramming::DRIVE_REMOTE;
+use windows::Win32::System::WindowsProgramming::{
+    DRIVE_CDROM, DRIVE_FIXED, DRIVE_REMOTE, DRIVE_REMOVABLE,
+};
 use windows::core::HSTRING;
 
 /// The drives of this computer, as folders named `C: Windows`.
@@ -17,8 +19,14 @@ pub(crate) fn drives() -> Result<EntryTable, TableFull> {
         let letter = char::from(b'A' + letter);
         let root = HSTRING::from(format!(r"{letter}:\"));
         // SAFETY: `root` is a null-terminated string that outlives the call.
-        let kind = unsafe { GetDriveTypeW(&root) };
-        let label = if kind == DRIVE_REMOTE {
+        let kind = match unsafe { GetDriveTypeW(&root) } {
+            DRIVE_FIXED => DriveKind::Fixed,
+            DRIVE_REMOVABLE => DriveKind::Removable,
+            DRIVE_REMOTE => DriveKind::Network,
+            DRIVE_CDROM => DriveKind::Optical,
+            _ => DriveKind::Other,
+        };
+        let label = if kind == DriveKind::Network {
             Vec::new()
         } else {
             label(&root)
@@ -34,6 +42,7 @@ pub(crate) fn drives() -> Result<EntryTable, TableFull> {
             modified: 0,
             attributes: FILE_ATTRIBUTE_DIRECTORY.0,
             reparse_tag: 0,
+            drive: Some(kind),
         })?;
     }
     Ok(table)

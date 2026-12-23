@@ -68,6 +68,7 @@ pub fn table(names: &[&str]) -> EntryTable {
                 modified: 0,
                 attributes,
                 reparse_tag: 0,
+                drive: None,
             })
             .unwrap();
     }

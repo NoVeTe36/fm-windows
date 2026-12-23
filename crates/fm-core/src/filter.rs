@@ -41,30 +41,30 @@ impl Filter {
         if self.is_empty() {
             return true;
         }
-        buffer.clear();
-        if name.iter().all(|&unit| unit < 0x80) {
-            if !self.needle.is_ascii() {
-                return false;
-            }
-            buffer.extend(
-                name.iter()
-                    .map(|&unit| char::from(unit as u8).to_ascii_lowercase()),
-            );
-        } else {
-            let table = if self.accents_matter {
-                &CASE_FOLDED
-            } else {
-                &BARE
-            };
-            if table.fold(name, buffer) {
-                return buffer.contains(&self.needle);
-            }
-            buffer.clear();
-            let chars = char::decode_utf16(name.iter().copied())
-                .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER));
-            fold(chars, self.accents_matter, buffer);
-        }
+        self.fold_name(name, buffer);
         buffer.contains(&self.needle)
+    }
+
+    /// Whether `name` starts with the typed text, reusing `buffer` from one name to the next.
+    pub fn starts(&self, name: &[u16], buffer: &mut String) -> bool {
+        self.fold_name(name, buffer);
+        buffer.starts_with(&self.needle)
+    }
+
+    fn fold_name(&self, name: &[u16], buffer: &mut String) {
+        buffer.clear();
+        let table = if self.accents_matter {
+            &CASE_FOLDED
+        } else {
+            &BARE
+        };
+        if table.fold(name, buffer) {
+            return;
+        }
+        buffer.clear();
+        let chars = char::decode_utf16(name.iter().copied())
+            .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER));
+        fold(chars, self.accents_matter, buffer);
     }
 }
 
@@ -184,6 +184,18 @@ mod tests {
         assert!(matches("がく", "かか\u{3099}く.txt"));
         assert!(!matches("がく", "かく.txt"));
         assert!(matches("отч", "ОТЧЁТ.docx"));
+    }
+
+    #[test]
+    fn starts_looks_at_the_beginning_only() {
+        let starts = |typed: &str, name: &str| {
+            let name: Vec<u16> = name.encode_utf16().collect();
+            Filter::new(typed).starts(&name, &mut String::new())
+        };
+        assert!(starts("ti", "Tiếng Việt"));
+        assert!(!starts("viet", "Tiếng Việt"));
+        assert!(starts("đ", "Đồng"));
+        assert!(!starts("đ", "Dong"));
     }
 
     #[test]

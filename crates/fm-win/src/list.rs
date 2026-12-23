@@ -199,6 +199,7 @@ fn parse(buffer: &[u8]) -> Result<EntryTable, TableFull> {
                 attributes,
                 // Windows reuses the field for the reparse tag.
                 reparse_tag: if is_reparse_point { ea } else { 0 },
+                drive: None,
             })?;
         }
         rest = match next {

@@ -53,6 +53,14 @@ impl History {
         self.after.clear();
     }
 
+    /// Puts `location` where the current place was, for a place that turned out not to exist.
+    pub fn replace(&mut self, location: Location) {
+        self.current = Place {
+            location,
+            selected: None,
+        };
+    }
+
     /// Moves one place back, or returns `None` at the start.
     pub fn back(&mut self) -> Option<&Place> {
         let place = self.before.pop()?;
@@ -111,6 +119,19 @@ mod tests {
         assert_eq!(history.current().selected, None);
 
         assert_eq!(history.back().unwrap().selected, Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn a_replaced_place_is_not_returned_to() {
+        let mut history = History::new(at("a"));
+        history.visit(at("gone"));
+        history.select(Some(vec![1]));
+        history.replace(at("b"));
+
+        assert_eq!(history.current().location, at("b"));
+        assert_eq!(history.current().selected, None);
+        assert_eq!(history.back().unwrap().location, at("a"));
+        assert_eq!(history.forward().unwrap().location, at("b"));
     }
 
     #[test]

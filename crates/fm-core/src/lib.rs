@@ -10,7 +10,7 @@ mod history;
 mod location;
 mod order;
 
-pub use entries::{Entry, EntryTable, RawEntry, TableFull};
+pub use entries::{DriveKind, Entry, EntryTable, RawEntry, TableFull};
 pub use filter::Filter;
 pub use history::{History, Place};
 pub use location::{Location, LocationError};
