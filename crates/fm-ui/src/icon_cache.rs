@@ -107,7 +107,7 @@ impl IconCache {
 
     /// Lets go of the icons not shown for longest.
     fn shrink(&mut self, own: bool, limit: usize, cx: &mut Context<Self>) {
-        let of_this_sort = |key: &IconKey| matches!(key, IconKey::Own(_)) == own;
+        let of_this_sort = |key: &IconKey| matches!(key, IconKey::Own { .. }) == own;
         let count = self.images.keys().filter(|key| of_this_sort(key)).count();
         let Some(surplus) = count.checked_sub(limit).filter(|surplus| *surplus > 0) else {
             return;
@@ -155,7 +155,11 @@ mod tests {
     use super::*;
 
     fn own(ix: usize) -> IconKey {
-        IconKey::Own(PathBuf::from(format!(r"C:\{ix}.exe")))
+        IconKey::Own {
+            path: PathBuf::from(format!(r"C:\{ix}.exe")),
+            modified: 0,
+            size: 0,
+        }
     }
 
     fn setup(cx: &mut TestAppContext) -> (Arc<FakeIcons>, Entity<IconCache>) {

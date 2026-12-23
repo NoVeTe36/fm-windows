@@ -66,6 +66,8 @@ pub struct Browser {
     shown: Rows,
     /// Position of the selected row, found by the name that `history` remembers.
     selected: Option<usize>,
+    /// Where the selected row was, if it disappeared by itself.
+    gone_from: Option<usize>,
     sort: Sort,
     filter: Filter,
     show_hidden: bool,
@@ -135,6 +137,7 @@ impl Browser {
             history: History::new(start),
             shown: Rows::default(),
             selected: None,
+            gone_from: None,
             sort: Sort::default(),
             filter: Filter::default(),
             show_hidden: false,
@@ -283,8 +286,9 @@ impl Browser {
     /// Reads the current location again and keeps the old rows until that is done.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.notice = None;
-        self.prepare(false);
-        self.read(cx);
+        // Also watches anew, in case another folder has the name by now.
+        self.follow_and_read(false, cx);
+        self.is_outdated = true;
         self.arrange(cx);
         cx.notify();
     }
@@ -349,16 +353,20 @@ impl Browser {
         let name = entry.name().to_vec();
         self.history.select(Some(name));
         self.selected = Some(position);
+        self.gone_from = None;
         self.notice = None;
         cx.emit(BrowserEvent::Reveal);
         cx.notify();
     }
 
-    /// Moves the selection by some rows; without one, selects the first row.
+    /// Moves the selection by some rows; without one, selects the first row. When the selected
+    /// row disappeared, the next one is already in its place.
     pub fn move_by(&mut self, rows: isize, cx: &mut Context<Self>) {
-        let position = self
-            .selected
-            .map_or(0, |position| position.saturating_add_signed(rows));
+        let position = match (self.selected, self.gone_from) {
+            (Some(position), _) => position.saturating_add_signed(rows),
+            (None, Some(gone)) => gone.saturating_add_signed(rows - isize::from(rows > 0)),
+            (None, None) => 0,
+        };
         self.select(position, cx);
     }
 
@@ -373,9 +381,12 @@ impl Browser {
         let len = self.len();
         let start = self
             .selected
-            .map_or(0, |position| position + usize::from(is_next));
+            .map(|position| position + usize::from(is_next))
+            .or(self.gone_from)
+            .unwrap_or(0)
+            .min(len);
         let typed = Filter::new(typed);
-        let found = (start..len).chain(0..start.min(len)).find(|&position| {
+        let found = (start..len).chain(0..start).find(|&position| {
             self.entry(position)
                 .is_some_and(|entry| typed.starts(entry.name()))
         });
@@ -413,6 +424,7 @@ impl Browser {
     fn moved(&mut self, cx: &mut Context<Self>) {
         self.shown = Rows::default();
         self.selected = None;
+        self.gone_from = None;
         self.filter = Filter::default();
         self.notice = None;
         self.follow_and_read(false, cx);
@@ -451,6 +463,8 @@ impl Browser {
             self.read(cx);
             return;
         }
+        // Gives back the place among the watches before asking for another.
+        self.following = None;
         self.follow(cx);
         let patience = cx.background_executor().timer(WATCH_FIRST);
         self.starting = Some(cx.spawn(async move |this, cx| {
@@ -694,8 +708,14 @@ impl Browser {
 
     fn show(&mut self, rows: Rows, is_changed: bool, cx: &mut Context<Self>) {
         self.shown = rows;
-        let had_selection = self.selected.is_some();
+        let before = self.selected.take();
+        let had_selection = before.is_some();
         self.selected = self.find_selected();
+        self.gone_from = if self.selected.is_some() || is_changed {
+            None
+        } else {
+            before.or(self.gone_from)
+        };
         if self.selected.is_some() && (is_changed || !had_selection && !self.is_quiet) {
             cx.emit(BrowserEvent::Reveal);
         }
@@ -1131,6 +1151,33 @@ mod tests {
         assert_eq!(test.shown(), ["a", "[b]", "c"]);
         test.act(|browser, cx| browser.move_by(isize::MAX, cx));
         assert_eq!(test.shown(), ["a", "b", "[c]"]);
+    }
+
+    #[gpui::test]
+    fn when_the_selected_file_disappears_the_keys_go_on_from_there(cx: &mut TestAppContext) {
+        for (rows, expected) in [(1, "[d]"), (-1, "[b]"), (9, "[e]")] {
+            let mut test = Test::new(Answer::names(&["a", "b", "c", "d", "e"]), cx);
+            test.ready();
+            test.select("c");
+            test.source
+                .set(r"C:\", Answer::names(&["a", "b", "d", "e"]));
+            test.watch.report(r"C:\", Change::Changed);
+            test.until("the change", |browser| browser.len() == 4);
+            assert_eq!(test.shown(), ["a", "b", "d", "e"]);
+
+            test.act(|browser, cx| browser.move_by(rows, cx));
+            assert!(test.shown().contains(&expected.to_owned()), "{rows}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_refresh_watches_anew(cx: &mut TestAppContext) {
+        let mut test = Test::new(Answer::names(&["a"]), cx);
+        test.ready();
+        let before = test.watch.started();
+        test.act(|browser, cx| browser.refresh(cx));
+        test.ready();
+        assert_eq!(test.watch.started(), before + 1);
     }
 
     #[gpui::test]

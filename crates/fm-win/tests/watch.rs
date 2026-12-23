@@ -170,6 +170,34 @@ fn a_watched_folder_can_be_deleted() {
 }
 
 #[test]
+fn a_watched_folder_that_was_moved_is_gone() {
+    // Deleting in Explorer is this too: a move to the Recycle Bin.
+    let folder = TempFolder::new("moved");
+    let elsewhere = TempFolder::new("elsewhere");
+    let watch = Watch::ready(folder.0.clone());
+
+    fs::rename(&folder.0, elsewhere.0.join("moved")).unwrap();
+
+    assert_eq!(watch.next(), Change::Lost(ListError::NotFound));
+    assert_eq!(watch.end(), Ok(()));
+}
+
+#[test]
+fn another_folder_with_the_same_name_is_watched_instead() {
+    let folder = TempFolder::new("replaced");
+    let elsewhere = TempFolder::new("replaced-old");
+    let watch = Watch::ready(folder.0.clone());
+
+    fs::rename(&folder.0, elsewhere.0.join("old")).unwrap();
+    fs::create_dir(&folder.0).unwrap();
+
+    assert_eq!(watch.next(), Change::Changed);
+    watch.settle();
+    fs::write(folder.0.join("a.txt"), b"").unwrap();
+    assert_eq!(watch.next(), Change::Changed);
+}
+
+#[test]
 fn a_flood_of_changes_is_not_lost() {
     let folder = TempFolder::new("flood");
     let (reached, held) = mpsc::channel();

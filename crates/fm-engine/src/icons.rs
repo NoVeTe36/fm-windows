@@ -13,8 +13,13 @@ pub enum IconKey {
     Drive(DriveKind),
     /// Files with this extension, in lower case. Asking for it touches no file.
     Kind(Vec<u16>),
-    /// The icon inside this file, which has to be read.
-    Own(PathBuf),
+    /// The icon inside this file, which has to be read. Once the file changes, its old icon,
+    /// or that it had none yet, no longer counts.
+    Own {
+        path: PathBuf,
+        modified: i64,
+        size: u64,
+    },
 }
 
 /// An icon as rows of pixels from the top, each blue, green, red and opacity.
@@ -59,7 +64,11 @@ pub fn icon_key(at: &Location, entry: &Entry<'_>) -> IconKey {
         && is_on_a_drive(at)
         && let Location::Folder(path) = at.child(entry.name())
     {
-        return IconKey::Own(path);
+        return IconKey::Own {
+            path,
+            modified: entry.modified(),
+            size: entry.size(),
+        };
     }
     IconKey::Kind(kind)
 }
@@ -67,7 +76,7 @@ pub fn icon_key(at: &Location, entry: &Entry<'_>) -> IconKey {
 impl IconKey {
     /// The icon to show while this one is not known, or when it does not exist.
     pub fn general(&self) -> Option<Self> {
-        let Self::Own(path) = self else {
+        let Self::Own { path, .. } = self else {
             return None;
         };
         let extension = path.extension().unwrap_or_default().to_string_lossy();
@@ -203,7 +212,7 @@ impl Wanted {
     fn next(&self, reads_files: bool) -> Option<(IconKey, u32)> {
         self.wanted.values().find_map(|(keys, size)| {
             let key = keys.iter().find(|key| {
-                matches!(key, IconKey::Own(_)) == reads_files
+                matches!(key, IconKey::Own { .. }) == reads_files
                     && !self
                         .begun
                         .iter()

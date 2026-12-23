@@ -299,11 +299,15 @@ impl BrowserView {
                         .entry(position)
                         .is_some_and(|entry| entry.name() == name)
                 })?;
-                Some((self.seen_from + ix, now))
+                Some((ix, now))
             });
-        if let Some((before, now)) = found {
+        if let Some((ix, now)) = found {
+            let before = self.seen_from + ix;
             offset.y -= px((now as f32 - before as f32) * ROW_HEIGHT);
             handle.set_offset(offset);
+            // Nothing may be drawn before the next refresh, as in a minimized window.
+            self.seen_from = now.saturating_sub(ix);
+            self.seen_offset = offset.y;
         }
     }
 
@@ -1263,6 +1267,16 @@ mod tests {
             "{}",
             offset(&mut test)
         );
+
+        // A minimized window is not drawn between two refreshes.
+        let moved = test.view.update(test.cx, |view, cx| {
+            // As if three rows had come in above since the last frame.
+            view.seen_from -= 3;
+            view.keep_place(cx);
+            view.keep_place(cx);
+            view.scroll.0.borrow().base_handle.offset().y / px(ROW_HEIGHT)
+        });
+        assert!((moved + 505.5).abs() < 0.01, "{moved}");
 
         // At the top one stays at the top, to see what is new there.
         test.read(|view, _| {

@@ -4,22 +4,27 @@ use std::sync::Arc;
 use fm_engine::{Change, FolderWatch, ListError, Stop, WatchError, ui_thread};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_NOTIFY_ENUM_DIR, HANDLE,
-    WAIT_FAILED, WAIT_OBJECT_0,
+    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_NOTIFY_CHANGE_ATTRIBUTES,
-    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-    FILE_NOTIFY_CHANGE_SIZE, ReadDirectoryChangesW,
+    FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_NAME_OPENED,
+    FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, GetFinalPathNameByHandleW,
+    ReadDirectoryChangesW,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
 
-use crate::drives::{can_stay_open, mask};
+use crate::drives::{can_stay_open, is_network_drive, mask};
 use crate::list::{Folder, list_error, no_dialogs};
 
 /// Room for the names of changes, which nobody reads: when it overflows, Windows says so,
 /// and that is a change like any other. Aligned to 4 bytes as Windows asks.
 const BUFFER_LEN: usize = 4 * 1024 / size_of::<u32>();
+
+/// How often to check that a watched folder is still where it was, in milliseconds. Windows
+/// keeps watching a folder under its new name, or in the Recycle Bin, and does not say so.
+const STILL_THERE: u32 = 2000;
 
 /// Watches folders with one open handle each.
 ///
@@ -43,7 +48,14 @@ impl FolderWatch for WindowsWatch {
             let stopped = Arc::clone(&stopped);
             move || stopped.set()
         }));
+        // Asking a server that often costs more than it is worth; there, F5 has to do.
+        let check = if is_network(at) {
+            INFINITE
+        } else {
+            STILL_THERE
+        };
         let mut reading = Reading::new(Folder::open(at, FILE_FLAG_OVERLAPPED)?)?;
+        let mut place = reading.place();
         let mut is_first = true;
         loop {
             // The first read tells Windows to collect changes, also between later reads.
@@ -56,8 +68,26 @@ impl FolderWatch for WindowsWatch {
             if std::mem::take(&mut is_first) {
                 on(Change::Ready);
             }
-            if !reading.wait(&stopped)? {
-                return Ok(());
+            loop {
+                match reading.wait(&stopped, check)? {
+                    Waited::Stopped => return Ok(()),
+                    Waited::Changed => break,
+                    Waited::Nothing if reading.place() == place => {}
+                    Waited::Nothing => {
+                        drop(reading);
+                        reading = match Folder::open(at, FILE_FLAG_OVERLAPPED) {
+                            // Another folder took the name.
+                            Ok(folder) => Reading::new(folder)?,
+                            Err(error) => {
+                                on(Change::Lost(error));
+                                return Ok(());
+                            }
+                        };
+                        place = reading.place();
+                        reading.start().map_err(list_error)?;
+                        on(Change::Changed);
+                    }
+                }
             }
             match reading.finish() {
                 Ok(()) => on(Change::Changed),
@@ -70,6 +100,16 @@ impl FolderWatch for WindowsWatch {
     fn drives(&self) -> u32 {
         ui_thread::assert_not_here();
         mask()
+    }
+}
+
+fn is_network(at: &Path) -> bool {
+    let Some(Component::Prefix(prefix)) = at.components().next() else {
+        return false;
+    };
+    match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => is_network_drive(letter.into()),
+        _ => true,
     }
 }
 
@@ -120,6 +160,13 @@ impl Drop for Event {
         // SAFETY: The handle came from `CreateEventW` and nothing else closes it.
         let _ = unsafe { CloseHandle(self.0) };
     }
+}
+
+/// What ended waiting for a change.
+enum Waited {
+    Changed,
+    Stopped,
+    Nothing,
 }
 
 /// A read of changes that Windows finishes on its own time.
@@ -173,14 +220,31 @@ impl Reading {
         Ok(())
     }
 
-    /// Waits for the read. Returns `false` when `stopped` comes first.
-    fn wait(&self, stopped: &Event) -> Result<bool, ListError> {
+    /// Waits for the read, but not longer than `time` in milliseconds.
+    fn wait(&self, stopped: &Event, time: u32) -> Result<Waited, ListError> {
         // SAFETY: Both handles are open during the call.
-        let event = unsafe { WaitForMultipleObjects(&[stopped.0, self.done.0], false, INFINITE) };
+        let event = unsafe { WaitForMultipleObjects(&[stopped.0, self.done.0], false, time) };
         match event {
             WAIT_FAILED => Err(list_error(windows::core::Error::from_thread())),
-            event => Ok(event != WAIT_OBJECT_0),
+            WAIT_OBJECT_0 => Ok(Waited::Stopped),
+            WAIT_TIMEOUT => Ok(Waited::Nothing),
+            _ => Ok(Waited::Changed),
         }
+    }
+
+    /// Where the folder is now, whatever it was called when it was opened. Nothing when that
+    /// cannot be told, for example because the path is very long.
+    fn place(&self) -> Option<Vec<u16>> {
+        let mut path = vec![0; 2048];
+        // SAFETY: The handle is open, and the buffer is valid for its length.
+        let len =
+            unsafe { GetFinalPathNameByHandleW(self.folder.handle(), &mut path, FILE_NAME_OPENED) }
+                as usize;
+        if len == 0 || len >= path.len() {
+            return None;
+        }
+        path.truncate(len);
+        Some(path)
     }
 
     /// Takes the result, waiting for it if necessary.

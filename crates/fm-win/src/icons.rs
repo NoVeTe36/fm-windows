@@ -52,7 +52,7 @@ impl IconSource for ShellIcons {
                 size,
             ),
             IconKey::Kind(extension) => of_kind(extension, size),
-            IconKey::Own(path) => own(path, size),
+            IconKey::Own { path, .. } => own(path, size),
         }?;
         icon.pixels(size)
     }

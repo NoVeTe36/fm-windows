@@ -197,6 +197,11 @@ impl FakeWatch {
         self.answers.lock().unwrap().remove(path.as_ref());
     }
 
+    /// How many watches were ever begun.
+    pub fn started(&self) -> usize {
+        self.started.load(Ordering::Relaxed)
+    }
+
     /// Folders being watched right now, in no order.
     pub fn running(&self) -> Vec<PathBuf> {
         let running = self.running.lock().unwrap();
@@ -280,7 +285,7 @@ impl FakeIcons {
 impl IconSource for FakeIcons {
     fn icon(&self, key: &IconKey, size: u32) -> Option<IconPixels> {
         self.asked.lock().unwrap().push(key.clone());
-        if let (IconKey::Own(_), Some(gate)) = (key, &self.files) {
+        if let (IconKey::Own { .. }, Some(gate)) = (key, &self.files) {
             gate.pass();
         }
         Some(IconPixels {

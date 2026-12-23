@@ -8,6 +8,14 @@ use fm_engine::{IconKey, IconPixels, IconSource};
 use fm_win::ShellIcons;
 use windows::Win32::System::Threading::{GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources};
 
+fn own(path: PathBuf) -> IconKey {
+    IconKey::Own {
+        path,
+        modified: 0,
+        size: 0,
+    }
+}
+
 fn kind(extension: &str) -> IconKey {
     IconKey::Kind(extension.encode_utf16().collect())
 }
@@ -47,7 +55,7 @@ fn every_kind_has_an_icon_in_every_size() {
 #[test]
 fn programs_show_their_own_icon() {
     let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-    let key = IconKey::Own(system.join("explorer.exe"));
+    let key = own(system.join("explorer.exe"));
     assert_visible(&ShellIcons.icon(&key, 32).unwrap(), 32, &key);
 }
 
@@ -68,16 +76,16 @@ fn files_without_an_icon_give_none() {
     .unwrap();
     let icons: Vec<_> = ["empty.exe", "broken.exe", "broken.ico", "missing.exe"]
         .iter()
-        .map(|name| ShellIcons.icon(&IconKey::Own(folder.join(name)), 16))
+        .map(|name| ShellIcons.icon(&own(folder.join(name)), 16))
         .collect();
     // Nothing keeps the files.
     fs::remove_dir_all(&folder).unwrap();
     assert_eq!(icons, [None, None, None, None]);
 
     let long = PathBuf::from(format!(r"C:\{}.exe", "x".repeat(300)));
-    assert_eq!(ShellIcons.icon(&IconKey::Own(long), 16), None);
+    assert_eq!(ShellIcons.icon(&own(long), 16), None);
     let share = PathBuf::from(r"\\server\share\x.exe");
-    assert_eq!(ShellIcons.icon(&IconKey::Own(share), 16), None);
+    assert_eq!(ShellIcons.icon(&own(share), 16), None);
 }
 
 #[test]

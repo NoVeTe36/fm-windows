@@ -35,6 +35,14 @@ fn kind(extension: &str) -> IconKey {
     IconKey::Kind(extension.encode_utf16().collect())
 }
 
+fn own(path: &str) -> IconKey {
+    IconKey::Own {
+        path: PathBuf::from(path),
+        modified: 0,
+        size: 0,
+    }
+}
+
 fn next(loader: &IconLoader) -> IconKey {
     let start = std::time::Instant::now();
     loop {
@@ -50,7 +58,6 @@ fn next(loader: &IconLoader) -> IconKey {
 #[test]
 fn only_programs_and_icons_on_a_drive_show_their_own() {
     let here = folder(r"C:\a");
-    let own = |name: &str| IconKey::Own(PathBuf::from(name));
     assert_eq!(key(&here, "x.exe", 0, None), own(r"C:\a\x.exe"));
     assert_eq!(key(&here, "X.ICO", 0, None), own(r"C:\a\X.ICO"));
 
@@ -79,9 +86,32 @@ fn files_of_a_kind_share_an_icon() {
 }
 
 #[test]
+fn a_program_that_changed_gets_another_icon() {
+    let here = folder(r"C:\a");
+    let program = |size, modified| {
+        let name: Vec<u16> = "x.exe".encode_utf16().collect();
+        let mut table = EntryTable::default();
+        table
+            .push(RawEntry {
+                name: &name,
+                size,
+                modified,
+                attributes: 0,
+                reparse_tag: 0,
+                drive: None,
+            })
+            .unwrap();
+        icon_key(&here, &table.get(0).unwrap())
+    };
+    assert_eq!(program(1, 1), program(1, 1));
+    assert_ne!(program(1, 1), program(2, 1));
+    assert_ne!(program(1, 1), program(1, 2));
+}
+
+#[test]
 fn an_own_icon_has_a_general_one() {
-    let own = IconKey::Own(PathBuf::from(r"C:\a\X.EXE"));
-    assert_eq!(own.general(), Some(kind("exe")));
+    let program = own(r"C:\a\X.EXE");
+    assert_eq!(program.general(), Some(kind("exe")));
     assert_eq!(kind("exe").general(), None);
 }
 
@@ -90,7 +120,6 @@ fn a_slow_file_holds_up_no_other_kind_and_what_is_gone_is_not_loaded() {
     let gate = Gate::default();
     let source = Arc::new(FakeIcons::slow_files(&gate));
     let loader = IconLoader::new(source.clone());
-    let own = |name: &str| IconKey::Own(PathBuf::from(name));
     loader.want(1, vec![own(r"C:\1.exe"), own(r"C:\2.exe"), kind("txt")], 16);
     assert_eq!(next(&loader), kind("txt"));
     while source.asked().len() < 2 {
@@ -130,9 +159,7 @@ fn what_arrived_is_not_wanted_any_more() {
     let gate = Gate::default();
     let source = Arc::new(FakeIcons::slow_files(&gate));
     let loader = IconLoader::new(source.clone());
-    let files: Vec<_> = (0..4)
-        .map(|ix| IconKey::Own(PathBuf::from(format!(r"C:\{ix}.exe"))))
-        .collect();
+    let files: Vec<_> = (0..4).map(|ix| own(&format!(r"C:\{ix}.exe"))).collect();
     // The list is not drawn again before all have arrived.
     loader.want(1, files.clone(), 16);
     for file in &files {

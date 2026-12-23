@@ -3,9 +3,10 @@ use std::ops::ControlFlow;
 use fm_core::{DriveKind, EntryTable, RawEntry, TableFull};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    BusTypeUsb, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, OPEN_EXISTING,
-    STORAGE_BUS_TYPE,
+    BusTypeAta, BusTypeMmc, BusTypeNvme, BusTypeRAID, BusTypeSas, BusTypeSata, BusTypeScsi,
+    BusTypeSpaces, BusTypeUfs, BusTypeUsb, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, GetLogicalDrives,
+    GetVolumeInformationW, OPEN_EXISTING, STORAGE_BUS_TYPE,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -70,9 +71,31 @@ pub(crate) fn can_stay_open(letter: char) -> bool {
     stays_plugged_in(kind, bus)
 }
 
+pub(crate) fn is_network_drive(letter: char) -> bool {
+    kind(letter) == DriveKind::Network
+}
+
 /// Whether the drive is built in, so that reading files there for looks is quick.
 pub(crate) fn is_built_in(letter: char) -> bool {
-    kind(letter) == DriveKind::Fixed && can_stay_open(letter)
+    kind(letter) == DriveKind::Fixed && bus(letter).is_some_and(is_inside)
+}
+
+/// Whether what is connected this way is a disk in the computer. A drive that some program
+/// makes up calls itself fixed too, but has no such connection, and reading there can mean a
+/// download.
+fn is_inside(bus: STORAGE_BUS_TYPE) -> bool {
+    [
+        BusTypeAta,
+        BusTypeSata,
+        BusTypeNvme,
+        BusTypeRAID,
+        BusTypeSas,
+        BusTypeScsi,
+        BusTypeSpaces,
+        BusTypeMmc,
+        BusTypeUfs,
+    ]
+    .contains(&bus)
 }
 
 fn stays_plugged_in(kind: DriveKind, bus: Option<STORAGE_BUS_TYPE>) -> bool {
@@ -180,7 +203,7 @@ fn label(root: &HSTRING) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::Storage::FileSystem::BusTypeNvme;
+    use windows::Win32::Storage::FileSystem::{BusTypeUnknown, BusTypeVirtual};
     use windows::Win32::System::Ioctl::{PropertyStandardQuery, StorageDeviceProperty};
 
     use super::*;
@@ -207,6 +230,16 @@ mod tests {
         assert!(stays_plugged_in(DriveKind::Fixed, Some(BusTypeNvme)));
         assert!(stays_plugged_in(DriveKind::Fixed, None));
         assert!(stays_plugged_in(DriveKind::Network, None));
+    }
+
+    #[test]
+    fn files_are_read_for_icons_only_from_disks_in_the_computer() {
+        assert!(is_inside(BusTypeNvme));
+        for bus in [BusTypeUsb, BusTypeVirtual, BusTypeUnknown] {
+            assert!(!is_inside(bus), "{bus:?}");
+        }
+        // No drive has this letter, so nothing answers.
+        assert!(!is_built_in('?'));
     }
 
     #[test]
