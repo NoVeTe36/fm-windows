@@ -175,6 +175,7 @@ impl Browser {
         !self.filter.is_empty()
     }
 
+    #[cfg(test)]
     pub fn shows_hidden(&self) -> bool {
         self.show_hidden
     }

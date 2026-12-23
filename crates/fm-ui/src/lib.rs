@@ -5,3 +5,11 @@
 #![forbid(unsafe_code)]
 
 mod browser;
+mod browser_view;
+mod text;
+mod text_input;
+mod theme;
+mod type_ahead;
+
+pub use browser::Services;
+pub use browser_view::open_window;

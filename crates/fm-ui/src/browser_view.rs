@@ -1,0 +1,983 @@
+use std::ops::Range;
+use std::time::Instant;
+
+use fm_core::{Location, SortBy};
+use gpui::{
+    AnyWindowHandle, App, Bounds, ClickEvent, Context, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton,
+    NavigationDirection, Pixels, Point, Render, Role, ScrollStrategy, SharedString, Task,
+    UTF16Selection, UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, canvas,
+    div, prelude::*, px, size, uniform_list,
+};
+
+use crate::browser::{Browser, BrowserEvent, Services, Status};
+use crate::text;
+use crate::text_input::{self, Changed, TextInput};
+use crate::theme::Theme;
+use crate::type_ahead::TypeAhead;
+
+const ROW_HEIGHT: f32 = 28.0;
+const DATE_WIDTH: f32 = 150.0;
+const KIND_WIDTH: f32 = 110.0;
+const SIZE_WIDTH: f32 = 100.0;
+
+/// Part of Windows 11, so the application brings no images of its own.
+const ICONS: &str = "Segoe Fluent Icons";
+const ICON_BACK: &str = "\u{E72B}";
+const ICON_FORWARD: &str = "\u{E72A}";
+const ICON_UP: &str = "\u{E74A}";
+const ICON_FOLDER: &str = "\u{E8B7}";
+const ICON_FILE: &str = "\u{E8A5}";
+const ICON_DRIVE: &str = "\u{EDA2}";
+const ICON_LINK: &str = "\u{E71B}";
+const ICON_CLOUD: &str = "\u{E753}";
+
+actions!(
+    browser,
+    [
+        Previous,
+        Next,
+        PageUp,
+        PageDown,
+        First,
+        Last,
+        Open,
+        BackspaceInList,
+        Back,
+        Forward,
+        Up,
+        Refresh,
+        FocusFilter,
+        FocusAddress,
+        ToggleHidden,
+        Escape,
+        Submit,
+        LeaveForList,
+    ]
+);
+
+pub fn bind_keys(cx: &mut App) {
+    let list = Some("List");
+    let window = Some("Browser");
+    let input = Some("Browser > TextInput");
+    cx.bind_keys([
+        KeyBinding::new("up", Previous, list),
+        KeyBinding::new("down", Next, list),
+        KeyBinding::new("pageup", PageUp, list),
+        KeyBinding::new("pagedown", PageDown, list),
+        KeyBinding::new("home", First, list),
+        KeyBinding::new("end", Last, list),
+        KeyBinding::new("enter", Open, list),
+        KeyBinding::new("backspace", BackspaceInList, list),
+        KeyBinding::new("shift-backspace", BackspaceInList, list),
+        KeyBinding::new("alt-left", Back, window),
+        KeyBinding::new("alt-right", Forward, window),
+        KeyBinding::new("alt-up", Up, window),
+        KeyBinding::new("f5", Refresh, window),
+        KeyBinding::new("ctrl-f", FocusFilter, window),
+        KeyBinding::new("ctrl-l", FocusAddress, window),
+        KeyBinding::new("ctrl-h", ToggleHidden, window),
+        KeyBinding::new("escape", Escape, window),
+        KeyBinding::new("enter", Submit, input),
+        KeyBinding::new("down", LeaveForList, input),
+    ]);
+    text_input::bind_keys(cx);
+}
+
+/// The whole window: address, filter, list and status line.
+pub struct BrowserView {
+    browser: Entity<Browser>,
+    address: Entity<TextInput>,
+    filter: Entity<TextInput>,
+    list_focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    typed: TypeAhead,
+}
+
+impl BrowserView {
+    pub fn new(
+        services: Services,
+        start: Location,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.set_global(Theme::matching(window.appearance()));
+        window
+            .observe_window_appearance(|window, cx| {
+                cx.set_global(Theme::matching(window.appearance()));
+                window.refresh();
+            })
+            .detach();
+
+        let browser = cx.new(|cx| Browser::new(services, start, cx));
+        let address = cx.new(|cx| TextInput::new(text::ADDRESS, Role::TextInput, cx));
+        let filter = cx.new(|cx| TextInput::new(text::FILTER, Role::SearchInput, cx));
+        cx.observe(&browser, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&browser, window, |this, _, event, window, cx| match event {
+            BrowserEvent::Moved => this.moved(window, cx),
+            BrowserEvent::Reveal => this.reveal_selected(cx),
+        })
+        .detach();
+        cx.subscribe(&filter, |this, filter, _: &Changed, cx| {
+            let text = filter.read(cx).text();
+            this.browser
+                .update(cx, |browser, cx| browser.set_filter(&text, cx));
+        })
+        .detach();
+
+        let list_focus = cx.focus_handle();
+        window.focus(&list_focus, cx);
+        let mut view = Self {
+            browser,
+            address,
+            filter,
+            list_focus,
+            scroll: UniformListScrollHandle::new(),
+            typed: TypeAhead::default(),
+        };
+        view.moved(window, cx);
+        view
+    }
+
+    /// Brings everything around the list in line with a new location.
+    fn moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.typed = TypeAhead::default();
+        self.show_address(cx);
+        self.filter.update(cx, |filter, cx| filter.set_text("", cx));
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        window.set_window_title(&title(self.browser.read(cx).location()));
+    }
+
+    fn show_address(&mut self, cx: &mut Context<Self>) {
+        let path = self.browser.read(cx).location().path();
+        let path = path.map_or_else(String::new, |path| path.display().to_string());
+        self.address
+            .update(cx, |address, cx| address.set_text(path, cx));
+    }
+
+    fn reveal_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(position) = self.browser.read(cx).selected() {
+            self.scroll
+                .scroll_to_item(position, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// Rows that fit on one page, less one to keep the place.
+    fn page(&self) -> isize {
+        let height = self.scroll.0.borrow().base_handle.bounds().size.height;
+        ((height / px(ROW_HEIGHT)) as isize - 1).max(1)
+    }
+
+    fn move_by(&mut self, rows: isize, cx: &mut Context<Self>) {
+        self.browser
+            .update(cx, |browser, cx| browser.move_by(rows, cx));
+    }
+
+    fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
+    fn backspace_in_list(&mut self, _: &BackspaceInList, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.typed.pop(Instant::now()) {
+            self.browser.update(cx, |browser, cx| browser.back(cx));
+        }
+    }
+
+    /// Takes back one thing: a half-typed address, else the filter.
+    fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        let is_in_address = self.address.focus_handle(cx).is_focused(window);
+        self.show_address(cx);
+        if !is_in_address {
+            self.filter.update(cx, |filter, cx| filter.set_text("", cx));
+            self.browser
+                .update(cx, |browser, cx| browser.set_filter("", cx));
+        }
+        self.focus_list(window, cx);
+    }
+
+    /// Enter in one of the two text fields.
+    fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.address.focus_handle(cx).is_focused(window) {
+            let path = self.address.read(cx).text();
+            let is_path = self
+                .browser
+                .update(cx, |browser, cx| browser.go_to_text(&path, cx));
+            if is_path {
+                self.show_address(cx);
+                self.focus_list(window, cx);
+            }
+        } else {
+            self.leave_for_list(&LeaveForList, window, cx);
+        }
+    }
+
+    fn leave_for_list(&mut self, _: &LeaveForList, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_list(window, cx);
+        self.browser.update(cx, |browser, cx| {
+            if browser.selected().is_none() {
+                browser.select(0, cx);
+            }
+        });
+    }
+
+    fn jump(&mut self, typed: &str, cx: &mut Context<Self>) {
+        if !typed.is_empty() {
+            self.browser
+                .update(cx, |browser, cx| browser.jump_to(typed, cx));
+        }
+    }
+
+    fn button(
+        &self,
+        id: &'static str,
+        icon: &'static str,
+        label: &'static str,
+        is_enabled: bool,
+        cx: &mut Context<Self>,
+        act: fn(&mut Browser, &mut Context<Browser>),
+    ) -> impl IntoElement + use<> {
+        let theme = Theme::of(cx);
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label)
+            .size(px(30.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .font_family(ICONS)
+            .text_color(if is_enabled { theme.text } else { theme.border })
+            .when(is_enabled, |button| {
+                button
+                    .hover(|button| button.bg(theme.hovered))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.browser.update(cx, act);
+                    }))
+            })
+            .child(icon)
+    }
+
+    fn bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let browser = self.browser.read(cx);
+        let can_go_back = browser.can_go_back();
+        let can_go_forward = browser.can_go_forward();
+        let can_go_up = *browser.location() != Location::Drives;
+        let theme = Theme::of(cx);
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .p_2()
+            .bg(theme.bar)
+            .child(self.button(
+                "back",
+                ICON_BACK,
+                text::BACK,
+                can_go_back,
+                cx,
+                Browser::back,
+            ))
+            .child(self.button(
+                "forward",
+                ICON_FORWARD,
+                text::FORWARD,
+                can_go_forward,
+                cx,
+                Browser::forward,
+            ))
+            .child(self.button("up", ICON_UP, text::UP, can_go_up, cx, Browser::up))
+            .child(
+                div()
+                    .id("address")
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.address.clone()),
+            )
+            .child(
+                div()
+                    .id("filter")
+                    .w(px(220.0))
+                    .flex_none()
+                    .child(self.filter.clone()),
+            )
+    }
+
+    fn column(&self, by: SortBy, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let theme = Theme::of(cx);
+        let sort = self.browser.read(cx).sort();
+        let name = text::column(by);
+        let (arrow, order) = match (sort.by == by, sort.descending) {
+            (false, _) => ("", ""),
+            (true, false) => (" ▲", ", đang xếp tăng dần"),
+            (true, true) => (" ▼", ", đang xếp giảm dần"),
+        };
+        div()
+            .id(name)
+            .role(Role::Button)
+            .aria_label(format!("Sắp xếp theo {name}{order}"))
+            .h_full()
+            .flex()
+            .items_center()
+            .hover(|column| column.bg(theme.hovered))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.browser
+                    .update(cx, |browser, cx| browser.sort_by(by, cx));
+            }))
+            .child(format!("{name}{arrow}"))
+    }
+
+    fn columns(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = Theme::of(cx);
+        div()
+            .flex()
+            .flex_none()
+            .h(px(ROW_HEIGHT))
+            .px_3()
+            .bg(theme.bar)
+            .border_b_1()
+            .border_color(theme.border)
+            .text_color(theme.muted)
+            .font_weight(FontWeight::MEDIUM)
+            .child(self.column(SortBy::Name, cx).flex_1())
+            .child(self.column(SortBy::Modified, cx).w(px(DATE_WIDTH)))
+            .child(self.column(SortBy::Kind, cx).w(px(KIND_WIDTH)))
+            .child(
+                self.column(SortBy::Size, cx)
+                    .w(px(SIZE_WIDTH))
+                    .justify_end(),
+            )
+    }
+
+    fn row(
+        &self,
+        position: usize,
+        is_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let theme = Theme::of(cx);
+        let browser = self.browser.read(cx);
+        let entry = browser.entry(position)?;
+        let count = browser.len();
+        let is_selected = browser.selected() == Some(position);
+        let name = entry.display_name();
+        let kind = text::kind(&entry);
+        let mark = text::mark(&entry);
+        let date = browser.date(entry.modified());
+        let size = if entry.is_folder() {
+            String::new()
+        } else {
+            text::size(entry.size())
+        };
+        let mut label = format!("{name}, {kind}");
+        if let Some(mark) = mark {
+            label.push_str(", ");
+            label.push_str(mark);
+        }
+        label.push_str(&format!(", {} trong {count}", position + 1));
+        let icon = if entry.drive().is_some() {
+            ICON_DRIVE
+        } else if entry.is_folder() {
+            ICON_FOLDER
+        } else {
+            ICON_FILE
+        };
+        let mark_icon = if entry.is_link() {
+            Some(ICON_LINK)
+        } else if entry.is_cloud_only() {
+            Some(ICON_CLOUD)
+        } else {
+            None
+        };
+        let icon_color = if entry.is_folder() {
+            theme.folder
+        } else {
+            theme.muted
+        };
+        let is_dimmed = entry.is_hidden();
+
+        let cell = |width: f32, text: String| {
+            div()
+                .w(px(width))
+                .flex_none()
+                .truncate()
+                .text_color(theme.muted)
+                .child(text)
+        };
+        let row = div()
+            .id(position)
+            .role(Role::ListItem)
+            .aria_label(label)
+            .aria_position_in_set(position + 1)
+            .aria_size_of_set(count)
+            .aria_selected(is_selected)
+            .when(is_selected, |row| row.aria_active_descendant())
+            .h(px(ROW_HEIGHT))
+            .w_full()
+            .flex()
+            .items_center()
+            .px_3()
+            .when(is_selected, |row| {
+                row.bg(if is_focused {
+                    theme.selected
+                } else {
+                    theme.selected_inactive
+                })
+            })
+            .when(!is_selected, |row| row.hover(|row| row.bg(theme.hovered)))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.focus_list(window, cx);
+                this.browser.update(cx, |browser, cx| {
+                    // The first click selected the row; a list that changed in between
+                    // must not open something else.
+                    if event.click_count() == 2 && browser.selected() == Some(position) {
+                        browser.open_selected(cx);
+                    } else {
+                        browser.select(position, cx);
+                    }
+                });
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pr_3()
+                    .when(is_dimmed, |cell| cell.opacity(0.6))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(ICONS)
+                            .text_color(icon_color)
+                            .child(icon),
+                    )
+                    .child(div().min_w_0().truncate().child(name))
+                    .children(mark_icon.map(|icon| {
+                        div()
+                            .flex_none()
+                            .font_family(ICONS)
+                            .text_size(px(11.0))
+                            .text_color(theme.muted)
+                            .child(icon)
+                    })),
+            )
+            .child(cell(DATE_WIDTH, date))
+            .child(cell(KIND_WIDTH, kind))
+            .child(cell(SIZE_WIDTH, size).text_right());
+        Some(row)
+    }
+
+    fn list(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = Theme::of(cx);
+        let is_focused = self.list_focus.is_focused(window);
+        let browser = self.browser.read(cx);
+        let len = browser.len();
+        let message = match browser.status() {
+            _ if len > 0 => None,
+            Status::Failed(error) => Some((text::list_error(error), theme.error)),
+            Status::Ready if browser.is_filtered() => {
+                Some((text::NO_MATCH.to_owned(), theme.muted))
+            }
+            Status::Ready => Some((text::EMPTY.to_owned(), theme.muted)),
+            Status::Loading | Status::Slow => None,
+        };
+        let rows = uniform_list(
+            "rows",
+            len,
+            cx.processor(move |this, range: Range<usize>, _, cx| {
+                range
+                    .filter_map(|position| this.row(position, is_focused, cx))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .size_full();
+        // Typed letters arrive here the way they do in a text field, input methods included.
+        let view = cx.entity();
+        let focus = self.list_focus.clone();
+        let letters = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| {
+                window.handle_input(&focus, ElementInputHandler::new(bounds, view), cx);
+            },
+        )
+        .absolute()
+        .size_full();
+
+        div()
+            .id("list")
+            .role(Role::List)
+            .aria_label(text::FILES)
+            .key_context("List")
+            .track_focus(&self.list_focus)
+            .on_action(cx.listener(|this, _: &Previous, _, cx| this.move_by(-1, cx)))
+            .on_action(cx.listener(|this, _: &Next, _, cx| this.move_by(1, cx)))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.move_by(-this.page(), cx)))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.move_by(this.page(), cx)))
+            .on_action(cx.listener(|this, _: &First, _, cx| {
+                this.browser.update(cx, |browser, cx| browser.select(0, cx));
+            }))
+            .on_action(cx.listener(|this, _: &Last, _, cx| {
+                this.browser
+                    .update(cx, |browser, cx| browser.select(usize::MAX, cx));
+            }))
+            .on_action(cx.listener(|this, _: &Open, _, cx| {
+                this.browser.update(cx, Browser::open_selected);
+            }))
+            .on_action(cx.listener(Self::backspace_in_list))
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(letters)
+            .child(rows)
+            .children(message.map(|(message, color)| {
+                div()
+                    .id("message")
+                    .role(Role::Status)
+                    .aria_label(message.clone())
+                    .absolute()
+                    .top_8()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .text_color(color)
+                    .child(message)
+            }))
+    }
+
+    fn status_line(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = Theme::of(cx);
+        let browser = self.browser.read(cx);
+        let (line, color) = match browser.notice() {
+            Some(notice) => (text::notice(notice), theme.error),
+            None => {
+                let counts = text::Counts {
+                    shown: browser.len(),
+                    total: browser.total(),
+                    hidden: browser.hidden(),
+                    is_filtered: browser.is_filtered(),
+                };
+                (text::status(browser.status(), counts), theme.muted)
+            }
+        };
+        div()
+            .id("status")
+            .role(Role::Status)
+            .aria_label(line.clone())
+            .flex_none()
+            .h(px(ROW_HEIGHT))
+            .px_3()
+            .flex()
+            .items_center()
+            .truncate()
+            .bg(theme.bar)
+            .border_t_1()
+            .border_color(theme.border)
+            .text_color(color)
+            .child(line)
+    }
+}
+
+impl Render for BrowserView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx);
+        let go = |act: fn(&mut Browser, &mut Context<Browser>)| {
+            move |this: &mut Self, cx: &mut Context<Self>| {
+                this.browser.update(cx, act);
+            }
+        };
+        let (back, forward) = (go(Browser::back), go(Browser::forward));
+        div()
+            .key_context("Browser")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .text_color(theme.text)
+            .font_family("Segoe UI")
+            .text_size(px(14.0))
+            .on_action(cx.listener(move |this, _: &Back, _, cx| back(this, cx)))
+            .on_action(cx.listener(move |this, _: &Forward, _, cx| forward(this, cx)))
+            .on_action(cx.listener(|this, _: &Up, _, cx| {
+                this.browser.update(cx, Browser::up);
+            }))
+            .on_action(cx.listener(|this, _: &Refresh, _, cx| {
+                this.browser.update(cx, Browser::refresh);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleHidden, _, cx| {
+                this.browser.update(cx, Browser::toggle_hidden);
+            }))
+            .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
+                this.filter
+                    .update(cx, |filter, cx| filter.focus_all(window, cx));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FocusAddress, window, cx| {
+                this.address
+                    .update(cx, |address, cx| address.focus_all(window, cx));
+                cx.notify();
+            }))
+            .on_action(cx.listener(Self::escape))
+            .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::leave_for_list))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(move |this, _, _, cx| back(this, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(move |this, _, _, cx| forward(this, cx)),
+            )
+            .child(self.bar(cx))
+            .child(self.columns(cx))
+            .child(self.list(window, cx))
+            .child(self.status_line(cx))
+    }
+}
+
+/// The list takes typed letters to jump to a name. It holds no text, so it has none to give
+/// back to an input method.
+impl EntityInputHandler for BrowserView {
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
+    }
+
+    fn set_selected_text_range(&mut self, _: Range<usize>, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(0)
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !text.chars().any(char::is_control) {
+            let typed = self.typed.push(text, Instant::now()).to_owned();
+            self.jump(&typed, cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let typed = self.typed.set(text, Instant::now()).to_owned();
+        self.jump(&typed, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(bounds)
+    }
+
+    fn selection_bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Vec<Bounds<Pixels>> {
+        Vec::new()
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+/// The folder's own name; the whole path for a drive or a share.
+fn title(location: &Location) -> SharedString {
+    let Some(path) = location.path() else {
+        return text::DRIVES.into();
+    };
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned().into()
+}
+
+/// Opens the window that browses from `start`.
+pub fn open_window(
+    services: Services,
+    start: Location,
+    cx: &mut App,
+) -> Task<anyhow::Result<AnyWindowHandle>> {
+    bind_keys(cx);
+    let bounds = Bounds::centered(None, size(px(1000.0), px(680.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(640.0), px(320.0))),
+        ..Default::default()
+    };
+    let window = cx.open_window(options, move |window, cx| {
+        cx.new(|cx| BrowserView::new(services, start, window, cx))
+    });
+    cx.spawn(async move |_| Ok(window.await?.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use fm_core::Collation;
+    use fm_engine::{DateText, Lister, OpenError, Opener};
+    use fm_testkit::{Answer, FakeSource, folder};
+    use gpui::{TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::browser::Status;
+
+    struct Plain;
+    impl Collation for Plain {
+        fn key(&self, name: &[u16], out: &mut Vec<u8>) {
+            out.extend(name.iter().flat_map(|unit| unit.to_be_bytes()));
+        }
+    }
+    impl Opener for Plain {
+        fn open(&self, _: &Path) -> Result<(), OpenError> {
+            Err(OpenError::NoApplication)
+        }
+    }
+    impl DateText for Plain {
+        fn date(&self, _: i64) -> String {
+            "1/2/2026".to_owned()
+        }
+    }
+
+    struct Test<'a> {
+        source: Arc<FakeSource>,
+        view: Entity<BrowserView>,
+        cx: &'a mut VisualTestContext,
+    }
+
+    impl<'a> Test<'a> {
+        fn new(cx: &'a mut TestAppContext) -> Self {
+            cx.executor().allow_parking();
+            cx.update(bind_keys);
+            let source = Arc::new(FakeSource::default());
+            source.set(
+                r"C:\",
+                Answer::names(&["Ảnh\\", "bảng.txt", "báo cáo.txt", "z"]),
+            );
+            source.set(r"C:\Ảnh", Answer::names(&["1.jpg"]));
+            let services = Services {
+                lister: Lister::new(source.clone()),
+                names: Arc::new(Plain),
+                opener: Arc::new(Plain),
+                dates: Arc::new(Plain),
+            };
+            let (view, cx) = cx.add_window_view(|window, cx| {
+                BrowserView::new(services, folder(r"C:\"), window, cx)
+            });
+            let mut test = Self { source, view, cx };
+            test.ready();
+            test
+        }
+
+        fn ready(&mut self) {
+            let start = Instant::now();
+            loop {
+                self.cx.run_until_parked();
+                let status = self.read(|view, cx| view.browser.read(cx).status());
+                if status == Status::Ready {
+                    return;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "{status:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn read<R>(&mut self, read: impl FnOnce(&BrowserView, &App) -> R) -> R {
+            self.view.read_with(self.cx, read)
+        }
+
+        fn keys(&mut self, keys: &str) {
+            self.cx.simulate_keystrokes(keys);
+            self.ready();
+        }
+
+        fn selected(&mut self) -> Option<String> {
+            self.read(|view, cx| {
+                let browser = view.browser.read(cx);
+                Some(browser.entry(browser.selected()?)?.display_name())
+            })
+        }
+
+        fn names(&mut self) -> Vec<String> {
+            self.read(|view, cx| {
+                let browser = view.browser.read(cx);
+                (0..browser.len())
+                    .map(|position| browser.entry(position).unwrap().display_name())
+                    .collect()
+            })
+        }
+
+        fn address(&mut self) -> String {
+            self.read(|view, cx| view.address.read(cx).text().to_string())
+        }
+
+        fn title(&mut self) -> String {
+            self.cx.window_title().unwrap()
+        }
+    }
+
+    #[gpui::test]
+    fn the_keyboard_moves_and_opens(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        assert_eq!(test.names(), ["Ảnh", "báo cáo.txt", "bảng.txt", "z"]);
+        test.keys("down");
+        assert_eq!(test.selected().as_deref(), Some("Ảnh"));
+        test.keys("end");
+        assert_eq!(test.selected().as_deref(), Some("z"));
+        test.keys("home enter");
+        assert_eq!(test.names(), ["1.jpg"]);
+        assert_eq!(test.address(), r"C:\Ảnh");
+        assert_eq!(test.title(), "Ảnh");
+
+        test.keys("alt-up");
+        assert_eq!(test.selected().as_deref(), Some("Ảnh"));
+        assert_eq!(test.title(), r"C:\");
+        test.keys("alt-left");
+        assert_eq!(test.names(), ["1.jpg"]);
+        test.keys("alt-right");
+        assert_eq!(test.address(), r"C:\");
+        test.keys("backspace");
+        assert_eq!(test.names(), ["1.jpg"]);
+    }
+
+    #[gpui::test]
+    fn the_filter_narrows_the_list_until_escape(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.keys("ctrl-f");
+        test.cx.simulate_input("ba");
+        test.ready();
+        assert_eq!(test.names(), ["báo cáo.txt", "bảng.txt"]);
+
+        // Enter goes to the list and the first match.
+        test.keys("enter");
+        assert_eq!(test.selected().as_deref(), Some("báo cáo.txt"));
+        test.keys("escape");
+        assert_eq!(test.names().len(), 4);
+        assert_eq!(test.selected().as_deref(), Some("báo cáo.txt"));
+        assert_eq!(test.read(|view, cx| view.filter.read(cx).text()), "");
+
+        test.keys("ctrl-f");
+        test.cx.simulate_input("z");
+        test.ready();
+        test.keys("escape");
+        test.keys("down");
+        assert_eq!(test.names().len(), 4);
+        assert_eq!(test.selected().as_deref(), Some("bảng.txt"));
+    }
+
+    #[gpui::test]
+    fn the_filter_does_not_follow_into_another_folder(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.keys("ctrl-f");
+        test.cx.simulate_input("anh");
+        test.ready();
+        test.keys("enter enter");
+        assert_eq!(test.names(), ["1.jpg"]);
+        assert_eq!(test.read(|view, cx| view.filter.read(cx).text()), "");
+    }
+
+    #[gpui::test]
+    fn the_address_can_be_typed(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.keys("ctrl-l");
+        test.cx.simulate_input("c:/Ảnh");
+        test.keys("enter");
+        assert_eq!(test.names(), ["1.jpg"]);
+        assert_eq!(test.address(), r"C:\Ảnh");
+
+        // The list has the keyboard again.
+        test.keys("down");
+        assert_eq!(test.selected().as_deref(), Some("1.jpg"));
+
+        // A path that is none stays there to be corrected.
+        test.keys("ctrl-l");
+        test.cx.simulate_input("docs");
+        test.keys("enter");
+        assert_eq!(test.address(), "docs");
+        test.keys("escape");
+        assert_eq!(test.address(), r"C:\Ảnh");
+    }
+
+    #[gpui::test]
+    fn typing_in_the_list_jumps_to_a_name(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.cx.simulate_input("ban");
+        assert_eq!(test.selected().as_deref(), Some("bảng.txt"));
+        // While typing, Backspace takes back a letter instead of leaving the folder.
+        test.keys("backspace");
+        assert_eq!(test.address(), r"C:\");
+        assert_eq!(test.selected().as_deref(), Some("bảng.txt"));
+    }
+
+    #[gpui::test]
+    fn refresh_and_hidden_have_keys(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set(r"C:\", Answer::names(&["new"]));
+        test.keys("f5");
+        assert_eq!(test.names(), ["new"]);
+        test.keys("ctrl-h");
+        assert!(test.read(|view, cx| view.browser.read(cx).shows_hidden()));
+    }
+
+    #[gpui::test]
+    fn an_empty_list_survives_every_key(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set(r"C:\", Answer::default());
+        test.keys("f5");
+        test.keys("up down pageup pagedown home end enter a");
+        assert_eq!(test.names(), [""; 0]);
+        assert_eq!(test.selected(), None);
+    }
+}
