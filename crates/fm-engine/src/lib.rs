@@ -9,9 +9,12 @@ mod lister;
 mod source;
 mod stop;
 pub mod ui_thread;
+mod volume;
+mod watcher;
 
 pub use lister::{Event, Lister, Listing};
 pub use source::{
     Change, DateText, DirSource, FolderWatch, ListError, OpenError, Opener, WatchError,
 };
 pub use stop::Stop;
+pub use watcher::{Following, Pace, Signal, Watcher};

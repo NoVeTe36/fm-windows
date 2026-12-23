@@ -1,7 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsString;
 use std::ops::ControlFlow;
-use std::path::{Component, Prefix};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,6 +7,7 @@ use std::time::{Duration, Instant};
 use async_channel::{Receiver, Sender};
 use fm_core::{EntryTable, Location};
 
+use crate::volume::Volume;
 use crate::{DirSource, ListError};
 
 /// Reads that may wait on one drive or server at the same time.
@@ -124,36 +123,6 @@ fn sound_alarms(pending: &mpsc::Receiver<(Instant, Weak<Job>)>) {
         thread::sleep(due.saturating_duration_since(Instant::now()));
         if let Some(job) = job.upgrade() {
             job.sound_alarm();
-        }
-    }
-}
-
-/// What can hang on its own.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum Volume {
-    Drives,
-    Drive(u8),
-    /// All shares of a server, since they go silent together.
-    Server(OsString),
-    Other(OsString),
-}
-
-impl Volume {
-    fn of(at: &Location) -> Self {
-        let Some(path) = at.path() else {
-            return Self::Drives;
-        };
-        let Some(Component::Prefix(prefix)) = path.components().next() else {
-            return Self::Other(OsString::new());
-        };
-        match prefix.kind() {
-            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
-                Self::Drive(letter.to_ascii_uppercase())
-            }
-            Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _) => {
-                Self::Server(server.to_ascii_lowercase())
-            }
-            _ => Self::Other(prefix.as_os_str().to_owned()),
         }
     }
 }
