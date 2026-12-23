@@ -71,6 +71,8 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// How much of the start is out of view, so that the caret is in view.
+    scrolled: Pixels,
     is_selecting: bool,
 }
 
@@ -86,6 +88,7 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scrolled: Pixels::ZERO,
             is_selecting: false,
         }
     }
@@ -254,7 +257,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x(position.x - bounds.left() + self.scrolled)
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -461,15 +464,10 @@ impl EntityInputHandler for TextInput {
             return None;
         }
         let range = self.range_from_utf16(&range_utf16);
+        let left = bounds.left() - self.scrolled;
         Some(Bounds::from_corners(
-            point(
-                bounds.left() + last_layout.x_for_index(range.start),
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + last_layout.x_for_index(range.end),
-                bounds.bottom(),
-            ),
+            point(left + last_layout.x_for_index(range.start), bounds.top()),
+            point(left + last_layout.x_for_index(range.end), bounds.bottom()),
         ))
     }
 
@@ -497,9 +495,23 @@ impl EntityInputHandler for TextInput {
         if last_layout.text != self.content {
             return None;
         }
-        let utf8_index = last_layout.closest_index_for_x(line_point.x);
+        let utf8_index = last_layout.closest_index_for_x(line_point.x + self.scrolled);
         Some(self.offset_to_utf16(utf8_index))
     }
+}
+
+const CARET_WIDTH: Pixels = px(2.0);
+
+/// Moves the text of a field no more than needed to have the caret in view, and leaves no
+/// empty space behind text that would fit.
+fn scroll_to_show(caret: Pixels, scrolled: Pixels, text: Pixels, field: Pixels) -> Pixels {
+    let furthest = (text - field).max(Pixels::ZERO);
+    let caret_at_end = caret + CARET_WIDTH - field;
+    scrolled
+        .max(caret_at_end)
+        .min(caret)
+        .min(furthest)
+        .max(Pixels::ZERO)
 }
 
 struct TextElement {
@@ -600,13 +612,20 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(cursor);
+        let scrolled = scroll_to_show(
+            cursor_pos,
+            input.scrolled,
+            line.width + CARET_WIDTH,
+            bounds.size.width,
+        );
+        let left = bounds.left() - scrolled;
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
-                        size(px(2.), bounds.bottom() - bounds.top()),
+                        point(left + cursor_pos, bounds.top()),
+                        size(CARET_WIDTH, bounds.bottom() - bounds.top()),
                     ),
                     theme.accent,
                 )),
@@ -615,20 +634,15 @@ impl Element for TextElement {
             (
                 Some(fill(
                     Bounds::from_corners(
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.start),
-                            bounds.top(),
-                        ),
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.end),
-                            bounds.bottom(),
-                        ),
+                        point(left + line.x_for_index(selected_range.start), bounds.top()),
+                        point(left + line.x_for_index(selected_range.end), bounds.bottom()),
                     ),
                     theme.text_selection,
                 )),
                 None,
             )
         };
+        self.input.update(cx, |input, _| input.scrolled = scrolled);
         PrepaintState {
             line: Some(line),
             cursor,
@@ -659,7 +673,7 @@ impl Element for TextElement {
             return;
         };
         if let Err(error) = line.paint(
-            bounds.origin,
+            point(bounds.left() - self.input.read(cx).scrolled, bounds.top()),
             window.line_height(),
             gpui::TextAlign::Left,
             None,
@@ -815,5 +829,36 @@ mod tests {
                 assert_eq!(input.content, "VI\u{ca}");
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_caret_stays_in_view_in_a_long_text(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        cx.set_global(Theme::matching(gpui::WindowAppearance::Light));
+        let (input, cx) = cx.add_window_view(|window, cx| {
+            let mut input = TextInput::new("", Role::TextInput, cx);
+            input.set_text("C:\\folder".repeat(200), cx);
+            window.focus(&input.focus_handle, cx);
+            input
+        });
+        let mut caret = |keys: &str| {
+            cx.simulate_keystrokes(keys);
+            input.update_in(cx, |input, window, cx| {
+                let field = input.last_bounds.unwrap();
+                let at = input.offset_to_utf16(input.cursor_offset());
+                let caret = input.bounds_for_range(at..at, field, window, cx).unwrap();
+                // What is seen there is what a click there finds.
+                let clicked = input.index_for_mouse_position(caret.center());
+                assert_eq!(clicked, input.cursor_offset());
+                (caret.left() - field.left(), field.size.width)
+            })
+        };
+        for keys in ["end", "left left", "home", "right", "end", "ctrl-a"] {
+            let (caret, width) = caret(keys);
+            assert!(
+                caret >= px(0.0) && caret < width,
+                "{keys}: {caret:?} of {width:?}"
+            );
+        }
     }
 }

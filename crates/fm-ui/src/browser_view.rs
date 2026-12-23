@@ -1,5 +1,5 @@
 use std::ops::Range;
-use std::time::Instant;
+use std::time::Duration;
 
 use fm_core::{Location, SortBy};
 use gpui::{
@@ -14,7 +14,7 @@ use crate::browser::{Browser, BrowserEvent, Services, Status};
 use crate::text;
 use crate::text_input::{self, Changed, TextInput};
 use crate::theme::Theme;
-use crate::type_ahead::TypeAhead;
+use crate::type_ahead::{BackspaceMeans, TypeAhead, Wanted};
 
 const ROW_HEIGHT: f32 = 28.0;
 const DATE_WIDTH: f32 = 150.0;
@@ -92,7 +92,12 @@ pub struct BrowserView {
     list_focus: FocusHandle,
     pub(crate) scroll: UniformListScrollHandle,
     typed: TypeAhead,
+    /// A Backspace that goes back, unless a letter comes first.
+    going_back: Option<Task<()>>,
 }
+
+/// How long to wait for that letter. Input methods send both at once.
+const LETTER_BEHIND_BACKSPACE: Duration = Duration::from_millis(100);
 
 impl BrowserView {
     pub fn new(
@@ -134,6 +139,7 @@ impl BrowserView {
             list_focus,
             scroll: UniformListScrollHandle::new(),
             typed: TypeAhead::default(),
+            going_back: None,
         };
         view.moved(window, cx);
         view
@@ -142,6 +148,7 @@ impl BrowserView {
     /// Brings everything around the list in line with a new location.
     fn moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.typed = TypeAhead::default();
+        self.going_back = None;
         self.show_address(cx);
         self.filter.update(cx, |filter, cx| filter.set_text("", cx));
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -173,21 +180,34 @@ impl BrowserView {
             .update(cx, |browser, cx| browser.move_by(rows, cx));
     }
 
+    /// Goes back to the list, where a half-typed address is of no use any more.
     fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.list_focus, cx);
+        self.show_address(cx);
         cx.notify();
     }
 
     fn backspace_in_list(&mut self, _: &BackspaceInList, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.typed.pop(Instant::now()) {
-            self.browser.update(cx, |browser, cx| browser.back(cx));
+        match self.typed.pop(cx.background_executor().now()) {
+            BackspaceMeans::Edit => {}
+            BackspaceMeans::Back => self.browser.update(cx, Browser::back),
+            BackspaceMeans::BackUnlessTyping => {
+                let no_letter = cx.background_executor().timer(LETTER_BEHIND_BACKSPACE);
+                self.going_back = Some(cx.spawn(async move |this, cx| {
+                    no_letter.await;
+                    // Fails only when the window is gone.
+                    let _ = this.update(cx, |this, cx| {
+                        this.browser.update(cx, Browser::back);
+                    });
+                }));
+            }
         }
     }
 
     /// Takes back one thing: a half-typed address, else the filter.
     fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
         let is_in_address = self.address.focus_handle(cx).is_focused(window);
-        self.show_address(cx);
+        self.browser.update(cx, Browser::clear_notice);
         if !is_in_address {
             self.filter.update(cx, |filter, cx| filter.set_text("", cx));
             self.browser
@@ -204,7 +224,6 @@ impl BrowserView {
                 .browser
                 .update(cx, |browser, cx| browser.go_to_text(&path, cx));
             if is_path {
-                self.show_address(cx);
                 self.focus_list(window, cx);
             }
         } else {
@@ -221,10 +240,12 @@ impl BrowserView {
         });
     }
 
-    fn jump(&mut self, typed: &str, cx: &mut Context<Self>) {
-        if !typed.is_empty() {
-            self.browser
-                .update(cx, |browser, cx| browser.jump_to(typed, cx));
+    fn jump(&mut self, wanted: Option<Wanted>, cx: &mut Context<Self>) {
+        self.going_back = None;
+        if let Some(wanted) = wanted {
+            self.browser.update(cx, |browser, cx| {
+                browser.jump_to(&wanted.text, wanted.is_next, cx);
+            });
         }
     }
 
@@ -685,8 +706,8 @@ impl EntityInputHandler for BrowserView {
         cx: &mut Context<Self>,
     ) {
         if !text.chars().any(char::is_control) {
-            let typed = self.typed.push(text, Instant::now()).to_owned();
-            self.jump(&typed, cx);
+            let wanted = self.typed.push(text, cx.background_executor().now());
+            self.jump(wanted, cx);
         }
     }
 
@@ -698,8 +719,8 @@ impl EntityInputHandler for BrowserView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let typed = self.typed.set(text, Instant::now()).to_owned();
-        self.jump(&typed, cx);
+        let wanted = self.typed.set(text, cx.background_executor().now());
+        self.jump(wanted, cx);
     }
 
     fn bounds_for_range(
@@ -772,7 +793,7 @@ pub(crate) fn open_view(
 mod tests {
     use std::path::Path;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use fm_core::Collation;
     use fm_engine::{DateText, Lister, OpenError, Opener};
@@ -967,6 +988,62 @@ mod tests {
         test.keys("backspace");
         assert_eq!(test.address(), r"C:\");
         assert_eq!(test.selected().as_deref(), Some("bảng.txt"));
+    }
+
+    /// UniKey types "dd" as d, Backspace, đ. Its Backspace must not leave the folder, no
+    /// matter how long the person thought between the letters.
+    #[gpui::test]
+    fn an_accent_typed_after_a_pause_stays_in_the_folder(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.keys("home enter alt-up");
+        test.cx.simulate_input("ba");
+        test.cx.executor().advance_clock(Duration::from_secs(3));
+        test.cx.simulate_keystrokes("backspace");
+        test.cx.simulate_input("ả");
+        test.cx.executor().advance_clock(Duration::from_secs(3));
+        test.ready();
+        assert_eq!(test.address(), r"C:\");
+        assert_eq!(test.selected().as_deref(), Some("bảng.txt"));
+
+        // Without a letter right behind it, Backspace means back.
+        test.cx.simulate_keystrokes("backspace");
+        test.cx.executor().advance_clock(Duration::from_millis(200));
+        test.ready();
+        assert_eq!(test.address(), r"C:\Ảnh");
+    }
+
+    #[gpui::test]
+    fn correcting_the_first_letter_keeps_the_first_match(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source
+            .set(r"C:\", Answer::names(&["a", "Đồng A", "Đồng B"]));
+        test.keys("f5");
+        test.cx.simulate_input("d");
+        test.keys("backspace");
+        test.cx.simulate_input("đ");
+        assert_eq!(test.selected().as_deref(), Some("Đồng A"));
+
+        // The same letter again goes on to the next name.
+        test.cx.simulate_input("đ");
+        assert_eq!(test.selected().as_deref(), Some("Đồng B"));
+    }
+
+    #[gpui::test]
+    fn an_address_that_was_not_used_goes_away_with_its_message(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let has_notice = |view: &BrowserView, cx: &App| view.browser.read(cx).notice().is_some();
+        test.keys("ctrl-l");
+        test.cx.simulate_input("docs");
+        test.keys("enter");
+        assert!(test.read(has_notice));
+        test.keys("escape");
+        assert!(!test.read(has_notice));
+
+        test.keys("ctrl-l");
+        test.cx.simulate_input("docs");
+        test.keys("enter down");
+        assert_eq!(test.address(), r"C:\");
+        assert!(!test.read(has_notice));
     }
 
     #[gpui::test]

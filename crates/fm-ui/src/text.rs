@@ -140,6 +140,9 @@ pub fn notice(notice: &Notice) -> String {
                 OpenError::NotFound => "file không còn ở đó".to_owned(),
                 OpenError::AccessDenied => "bạn không có quyền".to_owned(),
                 OpenError::NoApplication => "chưa có ứng dụng nào cho loại file này".to_owned(),
+                OpenError::PathTooLong => {
+                    "đường dẫn quá dài, ứng dụng khác không đọc được".to_owned()
+                }
                 OpenError::Other { code } => format!("Windows báo lỗi {code}"),
             };
             format!("Không mở được {name}: {reason}")

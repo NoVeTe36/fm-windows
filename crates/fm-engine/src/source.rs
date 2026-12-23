@@ -55,6 +55,8 @@ pub enum OpenError {
     AccessDenied,
     #[error("no application is set for this kind of file")]
     NoApplication,
+    #[error("the path is too long for other applications")]
+    PathTooLong,
     #[error("Windows reported error {code}")]
     Other { code: u32 },
 }

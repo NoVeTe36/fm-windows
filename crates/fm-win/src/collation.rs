@@ -104,4 +104,16 @@ mod tests {
             WindowsCollation.key(&name, &mut Vec::new());
         }
     }
+
+    /// Files from a Mac have accents as separate characters.
+    #[test]
+    fn decomposed_names_sort_like_composed_ones() {
+        let key = |name: &str| {
+            let mut key = Vec::new();
+            WindowsCollation.key(&name.encode_utf16().collect::<Vec<_>>(), &mut key);
+            key
+        };
+        assert_eq!(key("Vi\u{1ec7}t"), key("Vie\u{323}\u{302}t"));
+        assert_eq!(key("\u{1ea2}nh"), key("A\u{309}nh"));
+    }
 }

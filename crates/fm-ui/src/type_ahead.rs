@@ -8,54 +8,84 @@ const PAUSE: Duration = Duration::from_secs(1);
 pub struct TypeAhead {
     letters: String,
     last: Option<Instant>,
+    /// Backspace took back a letter that is about to be typed with an accent.
+    is_correcting: bool,
+}
+
+/// What to look for in the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wanted {
+    pub text: String,
+    /// Look behind the selected row, though that may fit as well.
+    pub is_next: bool,
+}
+
+/// What Backspace means in the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackspaceMeans {
+    /// It took back a letter.
+    Edit,
+    /// It goes back to the last folder, unless a letter follows at once. Then an input
+    /// method such as UniKey sent it, to put an accent on a letter from long ago.
+    BackUnlessTyping,
+    Back,
 }
 
 impl TypeAhead {
     /// Adds letters and returns what to look for; the same letter again and again stays one.
-    pub fn push(&mut self, text: &str, now: Instant) -> &str {
-        self.forget_old(now);
+    pub fn push(&mut self, text: &str, now: Instant) -> Option<Wanted> {
+        if self.is_old(now) {
+            self.letters.clear();
+            self.is_correcting = false;
+        }
         if self.letters.is_empty() && text.trim().is_empty() {
-            return "";
+            return None;
         }
         self.letters.push_str(text);
         self.last = Some(now);
-        self.wanted()
+        let is_correcting = std::mem::take(&mut self.is_correcting);
+        Some(self.wanted(!is_correcting))
     }
 
     /// Replaces all letters, as input methods do with a word they are composing.
-    pub fn set(&mut self, text: &str, now: Instant) -> &str {
+    pub fn set(&mut self, text: &str, now: Instant) -> Option<Wanted> {
+        let is_new = self.letters.is_empty() || self.is_old(now);
         text.clone_into(&mut self.letters);
         self.last = Some(now);
-        self.wanted()
+        self.is_correcting = false;
+        (!text.is_empty()).then(|| self.wanted(is_new))
     }
 
-    /// Takes back the last letter. Returns whether typing was still going on.
-    pub fn pop(&mut self, now: Instant) -> bool {
-        self.forget_old(now);
-        if self.letters.pop().is_none() {
-            return false;
+    /// Takes back the last letter, if there is one.
+    pub fn pop(&mut self, now: Instant) -> BackspaceMeans {
+        if self.last.is_none() {
+            return BackspaceMeans::Back;
         }
+        let is_old = self.is_old(now);
+        let is_edit = self.letters.pop().is_some() && !is_old;
         self.last = Some(now);
-        true
+        self.is_correcting = true;
+        if is_edit {
+            BackspaceMeans::Edit
+        } else {
+            BackspaceMeans::BackUnlessTyping
+        }
     }
 
-    fn forget_old(&mut self, now: Instant) {
-        if self
-            .last
+    fn is_old(&self, now: Instant) -> bool {
+        self.last
             .is_some_and(|last| now.duration_since(last) > PAUSE)
-        {
-            self.letters.clear();
-        }
     }
 
-    fn wanted(&self) -> &str {
+    /// One letter asks for the next name with it. More letters stay where they still fit.
+    fn wanted(&self, may_go_on: bool) -> Wanted {
         let mut letters = self.letters.chars();
-        match letters.next() {
-            Some(first) if letters.all(|letter| letter == first) => {
-                &self.letters[..first.len_utf8()]
-            }
-            _ => &self.letters,
-        }
+        let text = match letters.next() {
+            Some(first) if letters.all(|letter| letter == first) => first.to_string(),
+            _ => self.letters.clone(),
+        };
+        let is_next = may_go_on && text.chars().count() == 1;
+        Wanted { text, is_next }
     }
 }
 
@@ -63,51 +93,77 @@ impl TypeAhead {
 mod tests {
     use super::*;
 
+    fn text(wanted: Option<Wanted>) -> String {
+        wanted.map_or_else(String::new, |wanted| wanted.text)
+    }
+
     #[test]
     fn letters_typed_in_a_row_make_one_word() {
         let mut typed = TypeAhead::default();
         let start = Instant::now();
-        assert_eq!(typed.push("v", start), "v");
-        assert_eq!(typed.push("i", start + PAUSE / 2), "vi");
-        assert_eq!(typed.push("e", start + PAUSE), "vie");
-        assert_eq!(typed.push("a", start + PAUSE * 3), "a");
+        assert_eq!(text(typed.push("v", start)), "v");
+        assert_eq!(text(typed.push("i", start + PAUSE / 2)), "vi");
+        assert_eq!(text(typed.push("e", start + PAUSE)), "vie");
+        assert_eq!(text(typed.push("a", start + PAUSE * 3)), "a");
     }
 
     #[test]
-    fn the_same_letter_again_stays_one_letter() {
+    fn the_same_letter_again_asks_for_the_next_name() {
         let mut typed = TypeAhead::default();
         let now = Instant::now();
-        typed.push("a", now);
-        assert_eq!(typed.push("a", now), "a");
-        assert_eq!(typed.push("n", now), "aan");
+        let next = |text: &str, is_next| {
+            Some(Wanted {
+                text: text.to_owned(),
+                is_next,
+            })
+        };
+        assert_eq!(typed.push("a", now), next("a", true));
+        assert_eq!(typed.push("a", now), next("a", true));
+        assert_eq!(typed.push("n", now), next("aan", false));
     }
 
     /// UniKey takes letters back with Backspace to put accents on them.
     #[test]
-    fn backspace_takes_back_a_letter_only_while_typing() {
+    fn backspace_takes_back_a_letter_while_typing() {
         let mut typed = TypeAhead::default();
         let now = Instant::now();
-        assert!(!typed.pop(now));
+        assert_eq!(typed.pop(now), BackspaceMeans::Back);
         typed.push("vie", now);
-        assert!(typed.pop(now));
-        assert_eq!(typed.push("ê", now), "viê");
-        assert!(!typed.pop(now + PAUSE * 2));
+        assert_eq!(typed.pop(now), BackspaceMeans::Edit);
+        assert_eq!(text(typed.push("ê", now)), "viê");
+    }
+
+    #[test]
+    fn after_a_pause_backspace_waits_for_a_letter() {
+        let mut typed = TypeAhead::default();
+        let start = Instant::now();
+        typed.push("d", start);
+        let later = start + PAUSE * 5;
+        assert_eq!(typed.pop(later), BackspaceMeans::BackUnlessTyping);
+        let wanted = typed.push("đ", later).unwrap();
+        assert_eq!((wanted.text.as_str(), wanted.is_next), ("đ", false));
+
+        // Pressed for its own sake, it does not hold up what is typed much later.
+        typed.pop(later);
+        assert!(typed.push("a", later + PAUSE * 2).unwrap().is_next);
     }
 
     #[test]
     fn a_word_from_an_input_method_replaces_the_letters() {
         let mut typed = TypeAhead::default();
         let now = Instant::now();
-        assert_eq!(typed.set("viet", now), "viet");
-        assert_eq!(typed.set("việt", now), "việt");
+        assert!(typed.set("d", now).unwrap().is_next);
+        assert!(!typed.set("đ", now).unwrap().is_next);
+        assert_eq!(text(typed.set("đồng", now)), "đồng");
+        assert_eq!(typed.set("", now), None);
     }
 
     #[test]
     fn a_space_counts_only_inside_a_name() {
         let mut typed = TypeAhead::default();
         let now = Instant::now();
-        assert_eq!(typed.push(" ", now), "");
+        assert_eq!(typed.push(" ", now), None);
         typed.push("a", now);
-        assert_eq!(typed.push(" ", now), "a ");
+        assert_eq!(text(typed.push(" ", now)), "a ");
     }
 }

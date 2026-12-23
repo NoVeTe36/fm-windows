@@ -244,7 +244,10 @@ impl Browser {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.notice = None;
         self.is_outdated = true;
+        // Reading stops an arrangement that is under way, but its order or filter still counts.
+        self.is_dirty |= self.arranging.is_some();
         self.read(cx);
+        self.arrange(cx);
         cx.notify();
     }
 
@@ -287,6 +290,7 @@ impl Browser {
         let name = entry.name().to_vec();
         self.history.select(Some(name));
         self.selected = Some(position);
+        self.notice = None;
         cx.emit(BrowserEvent::Reveal);
         cx.notify();
     }
@@ -299,19 +303,22 @@ impl Browser {
         self.select(position, cx);
     }
 
-    /// Selects the next name that starts with `typed`, starting over at the end.
-    ///
-    /// More than one letter first tries the selected row, so that typing on does not move
-    /// away from a name that still fits.
-    pub fn jump_to(&mut self, typed: &str, cx: &mut Context<Self>) {
+    pub fn clear_notice(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        cx.notify();
+    }
+
+    /// Selects a name that starts with `typed`, starting over at the end. The selected row
+    /// comes first, or last when the next name is wanted.
+    pub fn jump_to(&mut self, typed: &str, is_next: bool, cx: &mut Context<Self>) {
         let len = self.len();
-        let skip_selected = usize::from(typed.chars().count() == 1);
-        let start = self.selected.map_or(0, |position| position + skip_selected);
+        let start = self
+            .selected
+            .map_or(0, |position| position + usize::from(is_next));
         let typed = Filter::new(typed);
-        let mut buffer = String::new();
         let found = (start..len).chain(0..start.min(len)).find(|&position| {
             self.entry(position)
-                .is_some_and(|entry| typed.starts(entry.name(), &mut buffer))
+                .is_some_and(|entry| typed.starts(entry.name()))
         });
         if let Some(position) = found {
             self.select(position, cx);
@@ -883,7 +890,7 @@ mod tests {
                 browser.move_by(-10, cx);
                 browser.select(0, cx);
                 browser.select(usize::MAX, cx);
-                browser.jump_to("a", cx);
+                browser.jump_to("a", true, cx);
                 browser.open_selected(cx);
             });
             assert_eq!(test.shown(), [""; 0]);
@@ -913,21 +920,39 @@ mod tests {
         test.ready();
         assert_eq!(test.shown(), ["Tiếng", "Tài", "ab", "tim"]);
 
-        test.act(|browser, cx| browser.jump_to("ti", cx));
+        test.act(|browser, cx| browser.jump_to("ti", false, cx));
         assert_eq!(test.shown(), ["[Tiếng]", "Tài", "ab", "tim"]);
         // More letters of the same word stay where they still fit.
-        test.act(|browser, cx| browser.jump_to("tie", cx));
+        test.act(|browser, cx| browser.jump_to("tie", false, cx));
         assert_eq!(test.shown(), ["[Tiếng]", "Tài", "ab", "tim"]);
-        test.act(|browser, cx| browser.jump_to("nothing", cx));
+        test.act(|browser, cx| browser.jump_to("nothing", false, cx));
         assert_eq!(test.shown(), ["[Tiếng]", "Tài", "ab", "tim"]);
-        // One letter goes on to the next name and starts over at the end.
+        // The next name starts over at the end.
         for expected in [1, 3, 0] {
-            test.act(|browser, cx| browser.jump_to("t", cx));
+            test.act(|browser, cx| browser.jump_to("t", true, cx));
             let selected = test
                 .browser
                 .read_with(test.cx, |browser, _| browser.selected());
             assert_eq!(selected, Some(expected));
         }
+    }
+
+    #[gpui::test]
+    fn a_filter_typed_just_before_a_refresh_still_applies(cx: &mut TestAppContext) {
+        let gate = Gate::default();
+        let mut test = Test::new(Answer::names(&["a", "b"]), cx);
+        test.ready();
+        test.source
+            .set(r"C:\", Answer::names(&["a", "b"]).behind(&gate));
+        test.act(|browser, cx| {
+            browser.set_filter("b", cx);
+            browser.refresh(cx);
+        });
+        test.cx.run_until_parked();
+        assert_eq!(test.shown(), ["b"]);
+        gate.allow(5);
+        test.ready();
+        assert_eq!(test.shown(), ["b"]);
     }
 
     #[gpui::test]

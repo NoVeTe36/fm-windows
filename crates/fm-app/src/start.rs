@@ -1,4 +1,5 @@
-use std::ffi::OsString;
+use std::borrow::Cow;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
@@ -9,7 +10,7 @@ pub fn location(args: &[OsString], home: Option<PathBuf>) -> Result<Location> {
     let path = match args {
         [] => home,
         // As a command line does, `.` means the folder one is in.
-        [path] if !path.is_empty() => Some(std::path::absolute(path)?),
+        [path] if !path.is_empty() => Some(std::path::absolute(without_quote(path))?),
         [_] => None,
         _ => bail!(
             "fm nhận nhiều nhất một đường dẫn. Đường dẫn có dấu cách cần nằm trong dấu ngoặc kép."
@@ -19,6 +20,15 @@ pub fn location(args: &[OsString], home: Option<PathBuf>) -> Result<Location> {
     Ok(path
         .and_then(|path| Location::parse(path.as_os_str()).ok())
         .unwrap_or(Location::Drives))
+}
+
+/// Undoes what Windows makes of `"D:\"`: it takes `\"` for a quote inside the path, which no
+/// path can have.
+fn without_quote(path: &OsStr) -> Cow<'_, OsStr> {
+    match path.to_str().and_then(|path| path.strip_suffix('"')) {
+        Some(path) => Cow::Owned(format!("{path}\\").into()),
+        None => Cow::Borrowed(path),
+    }
 }
 
 #[cfg(test)]
@@ -51,6 +61,17 @@ mod tests {
             start(&["sub"], None).unwrap(),
             Location::Folder(here.join("sub"))
         );
+    }
+
+    /// Windows reads `\"` as a quote that belongs to the path.
+    #[test]
+    fn a_quoted_path_may_end_in_a_backslash() {
+        // Without the backslash, a drive means its current folder.
+        let here = std::env::current_dir().unwrap();
+        let root = here.ancestors().last().unwrap().to_str().unwrap();
+        let quoted = root.replace('\\', "\"");
+        assert_eq!(start(&[&quoted], None).unwrap(), folder(root));
+        assert_eq!(start(&["D:\\x y\""], None).unwrap(), folder(r"D:\x y"));
     }
 
     #[test]
