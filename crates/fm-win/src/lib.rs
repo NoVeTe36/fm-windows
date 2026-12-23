@@ -7,9 +7,11 @@ mod list;
 mod message;
 mod path;
 mod shell;
+mod watch;
 
 pub use collation::WindowsCollation;
 pub use dates::LocalDates;
 pub use list::WindowsSource;
 pub use message::show_error;
 pub use shell::ShellOpener;
+pub use watch::WindowsWatch;

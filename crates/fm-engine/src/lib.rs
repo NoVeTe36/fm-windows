@@ -7,7 +7,11 @@
 
 mod lister;
 mod source;
+mod stop;
 pub mod ui_thread;
 
 pub use lister::{Event, Lister, Listing};
-pub use source::{DateText, DirSource, ListError, OpenError, Opener};
+pub use source::{
+    Change, DateText, DirSource, FolderWatch, ListError, OpenError, Opener, WatchError,
+};
+pub use stop::Stop;

@@ -3,6 +3,8 @@ use std::path::Path;
 
 use fm_core::{EntryTable, Location};
 
+use crate::Stop;
+
 /// Reads the entries of a location.
 pub trait DirSource: Send + Sync {
     /// Hands over the entries in batches until the end or until `batch` breaks off.
@@ -33,6 +35,41 @@ pub enum ListError {
     Unreachable,
     #[error("Windows reported error {code}")]
     Other { code: u32 },
+}
+
+/// Tells when a folder changes, without saying what changed.
+pub trait FolderWatch: Send + Sync {
+    /// Reports changes of the entries of `at` until `stop` or until the folder is lost.
+    ///
+    /// Waits all that time, so it needs a thread of its own.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the folder cannot be watched, now or any more.
+    fn watch(&self, at: &Path, stop: &Stop, on: &mut dyn FnMut(Change)) -> Result<(), WatchError>;
+
+    /// The drives there are, one bit per letter from `A` on. Waits for no device.
+    fn drives(&self) -> u32;
+}
+
+/// What happens to a watched folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Comes first: every change from now on is reported.
+    Ready,
+    /// Something is different. One report can stand for many changes.
+    Changed,
+    /// Comes last: the folder is gone or out of reach.
+    Lost(ListError),
+}
+
+/// Why a folder is not watched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum WatchError {
+    #[error("this place cannot be watched")]
+    NotSupported,
+    #[error(transparent)]
+    Failed(#[from] ListError),
 }
 
 /// Opens files with the application the person has chosen for them.
