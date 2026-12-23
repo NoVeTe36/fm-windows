@@ -1,4 +1,4 @@
-//! Reads another process's memory, CPU time and sockets through Win32. All FFI of this crate is here.
+//! Reads another process's memory, CPU time, sockets and handles through Win32. All FFI of this crate is here.
 
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
@@ -13,8 +13,8 @@ use windows::Win32::NetworkManagement::IpHelper::{
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2};
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    WaitForSingleObject,
+    GR_GDIOBJECTS, GetGuiResources, GetProcessHandleCount, GetProcessTimes, OpenProcess,
+    PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
 use crate::report::Sample;
@@ -50,7 +50,7 @@ impl Drop for Process {
 
 impl Process {
     pub fn open(pid: u32) -> Result<Self, BenchError> {
-        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+        let access = PROCESS_QUERY_INFORMATION | PROCESS_SYNCHRONIZE;
         // SAFETY: takes no pointers; the handle returned is owned by the new `Process`.
         let handle = unsafe { OpenProcess(access, false, pid) }.map_err(|source| {
             use windows::Win32::Foundation::ERROR_INVALID_PARAMETER;
@@ -67,7 +67,7 @@ impl Process {
         Ok(Self { pid, handle })
     }
 
-    /// Measures CPU over `window`, then memory and sockets at its end.
+    /// Measures CPU over `window`, then the rest at its end.
     pub fn sample(&self, window: Duration) -> Result<Sample, BenchError> {
         self.check_running()?;
         let started = Instant::now();
@@ -79,6 +79,8 @@ impl Process {
             private_working_set: self.private_working_set()?,
             cpu_percent: 100.0 * cpu.as_secs_f64() / elapsed.as_secs_f64(),
             sockets: self.sockets()?,
+            handles: self.handles()?,
+            gdi_objects: self.gdi_objects(),
         };
         // The counters of a process that has just exited read as zero.
         self.check_running()?;
@@ -123,6 +125,20 @@ impl Process {
             return Err(BenchError::NoPrivateWorkingSet);
         }
         Ok(counters.PrivateWorkingSetSize as u64)
+    }
+
+    fn handles(&self) -> Result<u32, BenchError> {
+        let mut count = 0;
+        // SAFETY: `handle` is open and `count` is a live u32.
+        unsafe { GetProcessHandleCount(self.handle, &mut count) }
+            .map_err(self.error("GetProcessHandleCount"))?;
+        Ok(count)
+    }
+
+    /// Zero also stands for a process without a window.
+    fn gdi_objects(&self) -> u32 {
+        // SAFETY: `handle` is open. Takes no pointers.
+        unsafe { GetGuiResources(self.handle, GR_GDIOBJECTS) }
     }
 
     fn sockets(&self) -> Result<u32, BenchError> {

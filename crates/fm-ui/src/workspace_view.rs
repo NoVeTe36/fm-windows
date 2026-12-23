@@ -252,7 +252,7 @@ impl WorkspaceView {
         self.change_tabs(window, cx, |tabs| tabs.open(tab));
     }
 
-    fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let here = self.active_view().read(cx).location(cx).clone();
         self.open(here, window, cx);
     }
@@ -294,7 +294,7 @@ impl WorkspaceView {
         self.arrive(window, cx);
     }
 
-    fn select(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn select(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.change_tabs(window, cx, |tabs| tabs.select(ix));
     }
 

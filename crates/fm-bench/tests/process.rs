@@ -51,6 +51,20 @@ fn a_busy_thread_is_about_one_core() {
 }
 
 #[test]
+fn counts_the_handles_a_process_holds() {
+    let handles = || sample(std::process::id(), WINDOW).unwrap().handles;
+    let before = handles();
+    let files: Vec<_> = (0..100)
+        .map(|_| std::fs::File::open(std::env::current_exe().unwrap()).unwrap())
+        .collect();
+    let during = handles();
+    drop(files);
+    // Other tests run at the same time and hold a few.
+    assert!((before + 80..before + 120).contains(&during));
+    assert!(handles() < before + 20);
+}
+
+#[test]
 fn an_exited_process_is_an_error() {
     let mut child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
     let pid = child.id();
