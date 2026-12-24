@@ -8,7 +8,7 @@ use windows::Win32::Storage::FileSystem::{
     COPY_FILE_COPY_SYMLINK, COPY_FILE_FAIL_IF_EXISTS, COPYFILE2_CALLBACK_CHUNK_FINISHED,
     COPYFILE2_EXTENDED_PARAMETERS, COPYFILE2_MESSAGE, COPYFILE2_MESSAGE_ACTION,
     COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE, CREATE_NEW, CopyFile2, DELETE,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FILE_WRITE_ATTRIBUTES, FlushFileBuffers, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, ReOpenFile,
@@ -43,13 +43,31 @@ pub(crate) fn copy(
     if !source_facts.is_still(&WindowsDisk.facts(from)?) {
         return Err(OpError::Changed);
     }
+    let copy_facts = match source_facts.kind {
+        Kind::File => keep_creation_time(&source, temp)?,
+        _ => WindowsDisk.facts(temp)?,
+    };
     Ok(Box::new(WindowsCopied {
         from: from.to_owned(),
         temp: temp.to_owned(),
         source,
         source_facts,
-        copy_facts: WindowsDisk.facts(temp)?,
+        copy_facts,
     }))
+}
+
+/// Windows copies all times but the one when the file was made.
+fn keep_creation_time(source: &File, copy: &Path) -> Result<Facts, OpError> {
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+    let copy = File::open(copy, access.0, share)?;
+    let info: FILE_BASIC_INFO = source.read().map_err(op_error)?;
+    // Zeros leave the rest as it is. A drive that cannot do this has a good copy all the same.
+    let _ = copy.write(&FILE_BASIC_INFO {
+        CreationTime: info.CreationTime,
+        ..Default::default()
+    });
+    copy.facts()
 }
 
 struct WindowsCopied {

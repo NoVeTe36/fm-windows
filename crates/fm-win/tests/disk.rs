@@ -4,10 +4,10 @@
 #![expect(clippy::unwrap_used, reason = "a test may stop at the first surprise")]
 
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, FileTimes, OpenOptions};
 use std::ops::ControlFlow;
 use std::os::windows::ffi::OsStringExt;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::{FileTimesExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Barrier;
@@ -124,7 +124,9 @@ fn a_copy_is_like_its_source() {
     fs::write(folder.join("tệp.txt:extra"), "beside").unwrap();
     let file = OpenOptions::new().write(true).open(&from).unwrap();
     let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-    file.set_modified(time).unwrap();
+    let made = time - std::time::Duration::from_secs(1000);
+    file.set_times(FileTimes::new().set_modified(time).set_created(made))
+        .unwrap();
     drop(file);
     let mut permissions = fs::metadata(&from).unwrap().permissions();
     permissions.set_readonly(true);
@@ -152,6 +154,7 @@ fn a_copy_is_like_its_source() {
     );
     let metadata = fs::metadata(&to).unwrap();
     assert_eq!(metadata.modified().unwrap(), time);
+    assert_eq!(metadata.created().unwrap(), made);
     assert!(metadata.permissions().readonly());
     assert!(fs::metadata(&from).unwrap().permissions().readonly());
 }
