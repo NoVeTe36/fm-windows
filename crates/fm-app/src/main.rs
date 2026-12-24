@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use fm_engine::ops::Jobs;
-use fm_engine::{Lister, Watcher, ui_thread};
+use fm_engine::{Finder, Lister, Watcher, ui_thread};
 use fm_ui::Services;
 use fm_win::{
     LocalDates, ShellIcons, ShellOpener, ShellRecycleBin, WindowsClipboard, WindowsCollation,
@@ -38,6 +38,7 @@ fn run() -> Result<()> {
     let start = start::location(&args, std::env::home_dir())?;
     let services = Services {
         lister: Lister::new(Arc::new(WindowsSource)),
+        finder: Finder::new(Arc::new(WindowsSource)),
         watcher: Watcher::new(Arc::new(WindowsWatch)),
         names: Arc::new(WindowsCollation),
         opener: Arc::new(ShellOpener),

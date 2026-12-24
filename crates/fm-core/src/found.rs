@@ -113,11 +113,13 @@ impl Found {
         self.folders.len()
     }
 
-    pub(crate) fn folders(&self) -> &[PathBuf] {
+    /// All folders, some perhaps without entries and some more than once.
+    pub fn folders(&self) -> &[PathBuf] {
         &self.folders
     }
 
-    pub(crate) fn folder_number(&self, ix: u32) -> Option<u32> {
+    /// The number of the folder that the entry at `ix` is in.
+    pub fn folder_number(&self, ix: u32) -> Option<u32> {
         if ix as usize >= self.table.len() {
             return None;
         }

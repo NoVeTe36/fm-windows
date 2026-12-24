@@ -12,6 +12,7 @@ mod icon_cache;
 mod jobs;
 mod jobs_view;
 mod question_view;
+mod search;
 mod text;
 mod text_input;
 mod theme;

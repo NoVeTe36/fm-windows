@@ -1,18 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use async_channel::Receiver;
 use fm_core::{
-    Collation, Entry, EntryTable, Filter, History, Location, Pick, Selection, Sort, SortBy,
-    Visible, sorted, visible,
+    Collation, Entry, Filter, Found, History, Location, Pick, Selection, Sort, SortBy, Visible,
+    sorted_found, visible, without_nested,
 };
 use fm_engine::ops::{Jobs, OpError};
 use fm_engine::{
-    ClipError, DateText, Event, FileClipboard, Following, IconSource, ListError, Lister, OpenError,
-    Opener, Signal, Watcher,
+    ClipError, DateText, Event, FileClipboard, FindEvent, FindSummary, Finder, Following,
+    IconSource, ListError, Lister, OpenError, Opener, Search, Signal, Watcher,
 };
 use gpui::{AppContext, Context, EventEmitter, Task};
 
@@ -20,6 +21,7 @@ use gpui::{AppContext, Context, EventEmitter, Task};
 #[derive(Clone)]
 pub struct Services {
     pub lister: Lister,
+    pub finder: Finder,
     pub watcher: Watcher,
     pub names: Arc<dyn Collation>,
     pub opener: Arc<dyn Opener>,
@@ -60,6 +62,10 @@ pub enum Notice {
     NoOtherPane,
     /// The list of drives takes no files.
     NoFolder,
+    /// What was found is in many folders, so nothing can be put there.
+    InResults,
+    /// All drives together are not searched.
+    NoSearchHere,
     NothingToPaste,
     Clipboard(ClipError),
     /// It was to get another name.
@@ -74,7 +80,7 @@ pub enum Notice {
 }
 
 /// What the parts of the window around the list need to know.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BrowserEvent {
     /// Another location is shown.
     Moved,
@@ -82,6 +88,26 @@ pub enum BrowserEvent {
     Reveal,
     /// The same location was read again; rows may have moved.
     Refreshed,
+    /// The person wants to go from what was found to another place, if that is given to the
+    /// thing with this name there, and else back to the folder.
+    Leave(Option<(Location, Option<Vec<u16>>)>),
+}
+
+/// How far a search is, or what it left out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Searched {
+    /// Folders looked through so far.
+    pub folders: u64,
+    pub left_out: FindSummary,
+}
+
+/// What reading a folder or searching in it brings.
+enum Step {
+    Rows(Found),
+    Progress(u64),
+    Slow,
+    Done(FindSummary),
+    Failed(ListError),
 }
 
 /// One list: where it is, what it shows, and what is chosen.
@@ -90,9 +116,14 @@ pub enum BrowserEvent {
 pub struct Browser {
     services: Services,
     history: History,
+    /// What the names below the location are to match, when this shows what a search found.
+    search: Option<Filter>,
+    searched: Searched,
     shown: Rows,
     /// The keyboard is at the row with the name that `history` remembers.
     selection: Selection,
+    /// The folder of the row where the keyboard is, since many can hold the same name.
+    focused_in: Option<PathBuf>,
     /// The row of that name, once it turns up, is also chosen.
     chooses_found: bool,
     /// Where the keyboard was, if that row disappeared by itself.
@@ -127,7 +158,7 @@ pub struct Browser {
     resting: Option<Task<()>>,
     is_slow: bool,
     /// Read, but not yet among the shown rows.
-    waiting: Vec<Arc<EntryTable>>,
+    waiting: Vec<Arc<Found>>,
     /// The shown rows are from before a refresh, and the next ones replace them.
     is_outdated: bool,
     /// On the way up from a folder that is gone: skip parents that are gone as well.
@@ -141,7 +172,7 @@ pub struct Browser {
 /// Rows in the order shown, with what is needed to add more or to filter again.
 #[derive(Clone, Default)]
 struct Rows {
-    table: Arc<EntryTable>,
+    table: Arc<Found>,
     /// All rows of the table, ordered by `sort`.
     sorted: Arc<Vec<u32>>,
     sort: Sort,
@@ -172,19 +203,43 @@ impl EventEmitter<BrowserEvent> for Browser {}
 
 impl Browser {
     pub fn new(services: Services, start: Location, cx: &mut Context<Self>) -> Self {
+        Self::start(services, start, None, false, cx)
+    }
+
+    /// A list of everything below `root` with a name that matches.
+    pub fn search(
+        services: Services,
+        root: Location,
+        text: &str,
+        shows_hidden: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::start(services, root, Some(Filter::new(text)), shows_hidden, cx)
+    }
+
+    fn start(
+        services: Services,
+        start: Location,
+        search: Option<Filter>,
+        show_hidden: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let now = cx.background_executor().now();
         let mut browser = Self {
             services,
             history: History::new(start),
+            search,
+            searched: Searched::default(),
             shown: Rows::default(),
             selection: Selection::default(),
+            focused_in: None,
             chooses_found: true,
             gone_from: None,
             awaited: None,
             picks: 0,
             sort: Sort::default(),
             filter: Filter::default(),
-            show_hidden: false,
+            show_hidden,
             notice: None,
             is_visible: true,
             following: None,
@@ -233,7 +288,7 @@ impl Browser {
 
     /// How many entries the location has, shown or not.
     pub fn total(&self) -> usize {
-        self.shown.table.len()
+        self.shown.table.table().len()
     }
 
     /// How many entries are left out for being hidden.
@@ -243,12 +298,67 @@ impl Browser {
 
     pub fn entry(&self, position: usize) -> Option<Entry<'_>> {
         let ix = *self.shown.visible.order.get(position)?;
-        self.shown.table.get(ix)
+        self.shown.table.table().get(ix)
     }
 
-    /// Whether the location has this name, shown or not.
-    pub fn has(&self, name: &[u16]) -> bool {
-        self.shown.table.iter().any(|entry| entry.name() == name)
+    /// Where the entry is: the location, or for what was found, a folder somewhere below it.
+    pub fn place_of(&self, position: usize) -> Option<Location> {
+        let ix = *self.shown.visible.order.get(position)?;
+        let folder = self.shown.table.folder(ix).map(Path::to_owned);
+        Some(folder.map_or(Location::Drives, Location::Folder))
+    }
+
+    /// What the entry stands for.
+    pub fn target_of(&self, position: usize) -> Option<Location> {
+        let name = self.entry(position)?.name();
+        Some(self.place_of(position)?.child(name))
+    }
+
+    /// The folder of something that was found, as seen from where the search began.
+    pub fn found_in(&self, position: usize) -> Option<String> {
+        let ix = *self.shown.visible.order.get(position)?;
+        let root = self.location().path()?;
+        let folder = self.shown.table.folder(ix)?;
+        let below = folder.strip_prefix(root).unwrap_or(folder);
+        Some(below.display().to_string())
+    }
+
+    /// Whether the folder has this name, shown or not.
+    pub fn has(&self, folder: &Path, name: &[u16]) -> bool {
+        let table = &self.shown.table;
+        (0..).zip(table.table().iter()).any(|(ix, entry)| {
+            entry.name() == name && table.folder(ix).is_some_and(|its| its == folder)
+        })
+    }
+
+    /// How far the search is, if this is one.
+    pub fn searched(&self) -> Option<Searched> {
+        self.search.as_ref().map(|_| self.searched)
+    }
+
+    /// The folder that new files here would go to, or why there is none.
+    pub fn folder_for_new(&self) -> Result<&Path, Notice> {
+        if self.search.is_some() {
+            return Err(Notice::InResults);
+        }
+        self.location().path().ok_or(Notice::NoFolder)
+    }
+
+    /// Searches for something else in the same place.
+    pub fn search_for(&mut self, text: &str, cx: &mut Context<Self>) {
+        let wanted = Filter::new(text);
+        if self.search.as_ref() == Some(&wanted) {
+            return;
+        }
+        self.search = Some(wanted);
+        self.start_over(cx);
+    }
+
+    /// Looks whether what was found is still there, after something was done to it.
+    pub fn search_again(&mut self, cx: &mut Context<Self>) {
+        if self.search.is_some() {
+            self.look_again(cx);
+        }
     }
 
     pub fn date(&self, modified: i64) -> String {
@@ -282,19 +392,25 @@ impl Browser {
 
     /// The paths of the chosen rows, which are all on screen or a scroll away. Empty in the
     /// list of drives, where there is nothing to copy or delete.
+    ///
+    /// What is inside a chosen folder goes with it and is left out.
     pub fn chosen(&self) -> Vec<PathBuf> {
-        let at = self.location();
-        if *at == Location::Drives {
+        if *self.location() == Location::Drives {
             return Vec::new();
         }
-        self.selection
+        let paths = self
+            .selection
             .positions()
-            .filter_map(|position| self.entry(position))
-            .filter_map(|entry| match at.child(entry.name()) {
+            .filter_map(|position| match self.target_of(position)? {
                 Location::Folder(path) => Some(path),
                 Location::Drives => None,
             })
-            .collect()
+            .collect();
+        if self.search.is_some() {
+            without_nested(paths)
+        } else {
+            paths
+        }
     }
 
     pub fn sort(&self) -> Sort {
@@ -305,13 +421,12 @@ impl Browser {
         !self.filter.is_empty()
     }
 
-    #[cfg(test)]
     pub fn shows_hidden(&self) -> bool {
         self.show_hidden
     }
 
     pub fn can_go_back(&self) -> bool {
-        self.history.can_go_back()
+        self.search.is_some() || self.history.can_go_back()
     }
 
     pub fn can_go_forward(&self) -> bool {
@@ -320,12 +435,41 @@ impl Browser {
 
     /// Shows another location. For the current one, this is a refresh.
     pub fn go(&mut self, to: Location, cx: &mut Context<Self>) {
+        if self.search.is_some() {
+            cx.emit(BrowserEvent::Leave(Some((to, None))));
+            return;
+        }
         if to == *self.location() {
             self.refresh(cx);
             return;
         }
         self.history.visit(to);
         self.moved(cx);
+    }
+
+    /// Shows the thing with this name in its folder.
+    pub fn go_to_file(&mut self, folder: Location, name: Vec<u16>, cx: &mut Context<Self>) {
+        if folder == *self.location() {
+            self.choose_names(HashSet::from([name]), cx);
+            return;
+        }
+        self.history.visit(folder);
+        self.history.select(Some(name));
+        self.moved(cx);
+    }
+
+    /// Goes from something that was found to the folder it is in.
+    pub fn open_place(&mut self, cx: &mut Context<Self>) {
+        if self.search.is_none() {
+            return;
+        }
+        let Some(position) = self.focused() else {
+            return;
+        };
+        let name = self.entry(position).map(|entry| entry.name().to_vec());
+        if let Some(place) = self.place_of(position) {
+            cx.emit(BrowserEvent::Leave(Some((place, name))));
+        }
     }
 
     /// Goes to a typed path. Returns whether it is one.
@@ -344,6 +488,10 @@ impl Browser {
     }
 
     pub fn back(&mut self, cx: &mut Context<Self>) {
+        if self.search.is_some() {
+            cx.emit(BrowserEvent::Leave(None));
+            return;
+        }
         if self.history.back().is_some() {
             self.moved(cx);
         }
@@ -362,6 +510,10 @@ impl Browser {
         let Some(parent) = self.location().parent() else {
             return;
         };
+        if self.search.is_some() {
+            self.go(parent, cx);
+            return;
+        }
         let is_climbing = matches!(self.outcome, Some(Err(_)));
         let name = self.location().name();
         self.history.visit(parent);
@@ -393,6 +545,8 @@ impl Browser {
             if self.starting.take().is_some() {
                 self.read(cx);
             }
+        } else if self.search.is_some() {
+            // What was found stays until the person asks again.
         } else if self.is_busy() {
             // The watch says when it is ready, and that leads to another read.
             self.follow(cx);
@@ -403,10 +557,13 @@ impl Browser {
 
     /// Opens the folder the keyboard is at here, or the file with its application.
     pub fn open_focused(&mut self, cx: &mut Context<Self>) {
-        let Some(entry) = self.focused().and_then(|position| self.entry(position)) else {
+        let position = self.focused();
+        let (Some(entry), Some(target)) = (
+            position.and_then(|position| self.entry(position)),
+            position.and_then(|position| self.target_of(position)),
+        ) else {
             return;
         };
-        let target = self.location().child(entry.name());
         if entry.is_folder() {
             self.go(target, cx);
             return;
@@ -445,11 +602,20 @@ impl Browser {
         let name = entry.name().to_vec();
         self.history.select(Some(name));
         self.selection.pick(position, how);
+        self.remember_folder();
         self.picked();
         self.gone_from = None;
         self.notice = None;
         cx.emit(BrowserEvent::Reveal);
         cx.notify();
+    }
+
+    fn remember_folder(&mut self) {
+        let focused = self
+            .search
+            .as_ref()
+            .and_then(|_| self.place_of(self.focused()?));
+        self.focused_in = focused.and_then(|place| place.path().map(Path::to_owned));
     }
 
     pub fn choose_all(&mut self, cx: &mut Context<Self>) {
@@ -508,6 +674,7 @@ impl Browser {
                 let first = self.focused().and_then(|position| self.entry(position));
                 let first = first.map(|entry| entry.name().to_vec());
                 self.history.select(first);
+                self.remember_folder();
                 cx.emit(BrowserEvent::Reveal);
             }
         }
@@ -579,11 +746,21 @@ impl Browser {
 
     pub fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
         self.show_hidden = !self.show_hidden;
+        if self.search.is_some() {
+            // What is in hidden folders was not looked for.
+            self.refresh(cx);
+            return;
+        }
         self.rearrange(cx);
     }
 
     /// Starts over for a new current place.
     fn moved(&mut self, cx: &mut Context<Self>) {
+        self.start_over(cx);
+        cx.emit(BrowserEvent::Moved);
+    }
+
+    fn start_over(&mut self, cx: &mut Context<Self>) {
         self.shown = Rows::default();
         self.selection = Selection::default();
         self.gone_from = None;
@@ -592,7 +769,6 @@ impl Browser {
         self.filter = Filter::default();
         self.notice = None;
         self.follow_and_read(false, cx);
-        cx.emit(BrowserEvent::Moved);
         cx.notify();
     }
 
@@ -609,7 +785,7 @@ impl Browser {
     /// Returns whether it could: what is still under way is needed, and so are several chosen
     /// rows, of which only one would be found again.
     pub fn forget_rows(&mut self) -> bool {
-        if self.is_visible || self.is_busy() || self.selection.len() > 1 {
+        if self.search.is_some() || self.is_visible || self.is_busy() || self.selection.len() > 1 {
             return false;
         }
         self.shown = Rows::default();
@@ -625,7 +801,7 @@ impl Browser {
         self.prepare(is_quiet);
         // A new place has no old rows to keep.
         self.is_outdated = is_quiet;
-        if !self.is_visible {
+        if !self.is_visible || self.search.is_some() {
             self.read(cx);
             return;
         }
@@ -739,39 +915,78 @@ impl Browser {
         self.starting = None;
         self.is_stale = false;
         self.began = Some(cx.background_executor().now());
-        let listing = self.services.lister.open(self.location().clone());
-        self.reading = Some(cx.spawn(async move |this, cx| {
+        self.reading = Some(match (&self.search, self.location()) {
+            (Some(filter), Location::Folder(root)) => {
+                let search = Search {
+                    root: root.clone(),
+                    filter: filter.clone(),
+                    shows_hidden: self.show_hidden,
+                };
+                self.searched.folders = 0;
+                let events = self.services.finder.start(search).events;
+                Self::listen(events, cx, |event| match event {
+                    FindEvent::Found(found) => Step::Rows(found),
+                    FindEvent::Progress { folders, .. } => Step::Progress(folders),
+                    FindEvent::Slow => Step::Slow,
+                    FindEvent::Done(summary) => Step::Done(summary),
+                    FindEvent::Failed(error) => Step::Failed(error),
+                })
+            }
+            (_, at) => {
+                let folder = at.path().map(Path::to_owned);
+                let events = self.services.lister.open(at.clone()).events;
+                Self::listen(events, cx, move |event| match event {
+                    Event::Batch(batch) => Step::Rows(Found::in_folder(folder.clone(), batch)),
+                    Event::Slow => Step::Slow,
+                    Event::Done => Step::Done(FindSummary::default()),
+                    Event::Failed(error) => Step::Failed(error),
+                })
+            }
+        });
+    }
+
+    fn listen<E: 'static>(
+        events: Receiver<E>,
+        cx: &mut Context<Self>,
+        step: impl Fn(E) -> Step + 'static,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
             loop {
                 // A reader that stops without a word has crashed.
-                let first = listing.events.recv().await;
-                let first = first.unwrap_or(Event::Failed(ListError::Other { code: 0 }));
-                let mut events = vec![first];
-                while let Ok(event) = listing.events.try_recv() {
-                    events.push(event);
+                let first = events.recv().await;
+                let first = first.map_or(Step::Failed(ListError::Other { code: 0 }), &step);
+                let mut steps = vec![first];
+                while let Ok(event) = events.try_recv() {
+                    steps.push(step(event));
                 }
-                let is_over = this.update(cx, |this, cx| this.take(events, cx));
+                let is_over = this.update(cx, |this, cx| this.take(steps, cx));
                 if is_over.unwrap_or(true) {
                     return;
                 }
             }
-        }));
+        })
     }
 
     /// Takes in what was read. Returns whether that was the end.
-    fn take(&mut self, events: Vec<Event>, cx: &mut Context<Self>) -> bool {
-        for event in events {
-            match event {
-                Event::Batch(batch) => {
+    fn take(&mut self, steps: Vec<Step>, cx: &mut Context<Self>) -> bool {
+        for step in steps {
+            match step {
+                Step::Rows(rows) => {
                     self.is_slow = false;
-                    self.waiting.push(Arc::new(batch));
+                    self.waiting.push(Arc::new(rows));
                 }
-                Event::Slow => self.is_slow = true,
-                Event::Done => {
+                Step::Progress(folders) => {
+                    self.is_slow = false;
+                    self.searched.folders = folders;
+                }
+                Step::Slow => self.is_slow = true,
+                Step::Done(left_out) => {
+                    self.searched.left_out = left_out;
                     self.outcome = Some(Ok(()));
                     self.reading = None;
                 }
-                Event::Failed(error) if self.is_quiet => self.fail_quietly(error),
-                Event::Failed(error) => {
+                Step::Failed(error) if self.is_quiet => self.fail_quietly(error),
+                Step::Failed(error) => {
                     if self.is_climbing
                         && let Some(parent) = self.location().parent()
                     {
@@ -914,8 +1129,14 @@ impl Browser {
     fn find_focused(&self) -> Option<usize> {
         let wanted = self.history.current().selected.as_deref()?;
         let is_drives = *self.location() == Location::Drives;
+        let folder = self.focused_in.as_deref();
         (0..self.len()).find(|&position| {
-            self.entry(position).is_some_and(|entry| {
+            let is_in_place = |&ix: &u32| folder.is_none() || self.shown.table.folder(ix) == folder;
+            let row = self.shown.visible.order.get(position);
+            let entry = self
+                .entry(position)
+                .filter(|_| row.is_some_and(is_in_place));
+            entry.is_some_and(|entry| {
                 // One comes back up from `C:`, and the list says `C: Windows`.
                 entry.name() == wanted || (is_drives && entry.name().starts_with(wanted))
             })
@@ -930,7 +1151,7 @@ impl Moves {
     const GONE: u32 = u32::MAX;
 
     /// Tells rows apart by their number when the table only grew, else by their name.
-    fn between(before: &Rows, after: &Rows, is_same_table: bool) -> Self {
+    fn between<'a>(before: &'a Rows, after: &'a Rows, is_same_table: bool) -> Self {
         let position = |position: usize| u32::try_from(position).unwrap_or(Self::GONE);
         let old = &before.visible.order;
         let new = &after.visible.order;
@@ -938,21 +1159,36 @@ impl Moves {
             return Self(Vec::new());
         }
         if is_same_table {
-            let mut places = vec![Self::GONE; after.table.len()];
+            let mut places = vec![Self::GONE; after.table.table().len()];
             for (at, &row) in new.iter().enumerate() {
                 places[row as usize] = position(at);
             }
             return Self(old.iter().map(|&row| places[row as usize]).collect());
         }
+        // Comparing numbers of folders is quicker than comparing their paths for each row.
+        let mut numbers: HashMap<&Path, usize> = HashMap::new();
+        let mut number_all = |rows: &'a Rows| -> Vec<usize> {
+            let folders = rows.table.folders().iter();
+            folders
+                .map(|folder| {
+                    let next = numbers.len();
+                    *numbers.entry(folder).or_insert(next)
+                })
+                .collect()
+        };
+        let old_folders = number_all(before);
+        let new_folders = number_all(after);
+        let key = |rows: &'a Rows, folders: &[usize], row: u32| {
+            let folder = rows.table.folder_number(row);
+            let folder = folder.and_then(|number| folders.get(number as usize).copied());
+            Some((folder, rows.table.table().get(row)?.name()))
+        };
         let places: HashMap<_, _> = new
             .iter()
             .enumerate()
-            .filter_map(|(at, &row)| Some((after.table.get(row)?.name(), position(at))))
+            .filter_map(|(at, &row)| Some((key(after, &new_folders, row)?, position(at))))
             .collect();
-        let place = |&row: &u32| {
-            let name = before.table.get(row)?.name();
-            places.get(name).copied()
-        };
+        let place = |&row: &u32| places.get(&key(before, &old_folders, row)?).copied();
         Self(
             old.iter()
                 .map(|row| place(row).unwrap_or(Self::GONE))
@@ -971,7 +1207,7 @@ struct Arrange {
     /// What is on screen, to find the same rows again.
     before: Rows,
     base: Rows,
-    batches: Vec<Arc<EntryTable>>,
+    batches: Vec<Arc<Found>>,
     names: Arc<dyn Collation>,
     sort: Sort,
     filter: Filter,
@@ -995,12 +1231,12 @@ impl Arrange {
             }
         }
         if !is_sorted {
-            let order = sorted(&rows.table, self.sort, &*self.names, &cancelled)?;
+            let order = sorted_found(&rows.table, self.sort, &*self.names, &cancelled)?;
             rows.sorted = Arc::new(order);
             rows.sort = self.sort;
         }
         rows.visible = Arc::new(visible(
-            &rows.table,
+            rows.table.table(),
             &rows.sorted,
             &self.filter,
             self.show_hidden,
@@ -1071,6 +1307,7 @@ mod tests {
             let opened = Arc::new(Opened::default());
             let services = Services {
                 lister: Lister::new(source.clone()),
+                finder: Finder::new(source.clone()),
                 watcher: Watcher::new(watch.clone()),
                 names: Arc::new(ByUnit),
                 opener: opened.clone(),

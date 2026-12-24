@@ -15,6 +15,7 @@ use gpui::{
 
 use crate::browser::{Browser, BrowserEvent, Notice, Services, Status};
 use crate::icon_cache::IconCache;
+use crate::search::Searching;
 use crate::text;
 use crate::text_input::{self, Changed, TextInput};
 use crate::theme::Theme;
@@ -62,6 +63,8 @@ actions!(
         LeaveForList,
         Rename,
         NewFolder,
+        FindBelow,
+        OpenPlace,
     ]
 );
 
@@ -99,6 +102,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-up", Up, window),
         KeyBinding::new("f5", Refresh, window),
         KeyBinding::new("ctrl-f", FocusFilter, window),
+        KeyBinding::new("ctrl-shift-f", FindBelow, window),
+        KeyBinding::new("ctrl-shift-enter", OpenPlace, list),
         KeyBinding::new("ctrl-l", FocusAddress, window),
         KeyBinding::new("ctrl-h", ToggleHidden, window),
         KeyBinding::new("escape", Escape, window),
@@ -161,12 +166,13 @@ fn icon_button(
 
 /// The parts of a tab that the keyboard can be in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Part {
+pub(crate) enum Part {
     #[default]
     List,
     Address,
     Filter,
     Naming,
+    Search,
 }
 
 /// A name that is being typed, for something that has one or for a new folder.
@@ -185,22 +191,25 @@ struct Naming {
 
 /// One tab: address, filter, list and status line.
 pub struct BrowserView {
+    /// What the list shows: the folder, or what a search in it found.
     pub(crate) browser: Entity<Browser>,
+    pub(crate) services: Services,
+    pub(crate) searching: Option<Searching>,
     icons: Entity<IconCache>,
     address: Entity<TextInput>,
-    filter: Entity<TextInput>,
-    list_focus: FocusHandle,
+    pub(crate) filter: Entity<TextInput>,
+    pub(crate) list_focus: FocusHandle,
     pub(crate) scroll: UniformListScrollHandle,
     /// Where the rows on screen begin, and their names.
-    seen_from: usize,
-    seen_offset: Pixels,
-    seen: Vec<Vec<u16>>,
+    pub(crate) seen_from: usize,
+    pub(crate) seen_offset: Pixels,
+    pub(crate) seen: Vec<Vec<u16>>,
     typed: TypeAhead,
     /// A Backspace that goes back, unless a letter comes first.
     going_back: Option<Task<()>>,
     naming: Option<Naming>,
     /// Where the keyboard was when the tab was left.
-    left_in: Part,
+    pub(crate) left_in: Part,
     columns: Columns,
     is_split: bool,
     /// Its rows were given back to save memory, and with them the place in the list.
@@ -219,20 +228,11 @@ impl BrowserView {
         start: Location,
         cx: &mut Context<Self>,
     ) -> Self {
-        let browser = cx.new(|cx| Browser::new(services, start, cx));
+        let browser = cx.new(|cx| Browser::new(services.clone(), start, cx));
         let address = cx.new(|cx| TextInput::new(text::ADDRESS, Role::TextInput, cx));
         let filter = cx.new(|cx| TextInput::new(text::FILTER, Role::SearchInput, cx));
-        cx.observe(&browser, |_, _, cx| cx.notify()).detach();
         cx.observe(&icons, |_, _, cx| cx.notify()).detach();
-        cx.subscribe(&browser, |this, _, event, cx| match event {
-            BrowserEvent::Moved => this.moved(cx),
-            BrowserEvent::Reveal => this.reveal_focused(cx),
-            BrowserEvent::Refreshed => {
-                this.keep_place(cx);
-                this.see_whether_named_is_there(cx);
-            }
-        })
-        .detach();
+        Self::follow_browser(&browser, cx);
         cx.subscribe(&filter, |this, filter, _: &Changed, cx| {
             let text = filter.read(cx).text();
             this.browser
@@ -243,6 +243,8 @@ impl BrowserView {
         let list_focus = cx.focus_handle();
         let mut view = Self {
             browser,
+            services,
+            searching: None,
             icons,
             address,
             filter,
@@ -263,11 +265,32 @@ impl BrowserView {
         view
     }
 
+    pub(crate) fn follow_browser(browser: &Entity<Browser>, cx: &mut Context<Self>) {
+        cx.observe(browser, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(browser, |this, browser, event, cx| {
+            // The other one is not on screen.
+            if browser != this.browser {
+                return;
+            }
+            match event {
+                BrowserEvent::Moved => this.moved(cx),
+                BrowserEvent::Reveal => this.reveal_focused(cx),
+                BrowserEvent::Refreshed => {
+                    this.keep_place(cx);
+                    this.see_whether_named_is_there(cx);
+                }
+                BrowserEvent::Leave(to) => this.leave_results(to.clone(), cx),
+            }
+        })
+        .detach();
+    }
+
     /// Brings everything around the list in line with a new location.
     fn moved(&mut self, cx: &mut Context<Self>) {
         self.typed = TypeAhead::default();
         self.going_back = None;
         self.stop_naming();
+        self.stop_searching(cx);
         self.show_address(cx);
         self.filter.update(cx, |filter, cx| filter.set_text("", cx));
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -288,6 +311,10 @@ impl BrowserView {
                 Some(naming) => naming.field.focus_handle(cx),
                 None => self.list_focus.clone(),
             },
+            Part::Search => match &self.searching {
+                Some(searching) => searching.field.focus_handle(cx),
+                None => self.list_focus.clone(),
+            },
         };
         window.focus(&part, cx);
         cx.notify();
@@ -301,6 +328,8 @@ impl BrowserView {
             Part::Filter
         } else if self.is_naming(window, cx) {
             Part::Naming
+        } else if self.is_in_search(window, cx) {
+            Part::Search
         } else {
             Part::List
         };
@@ -325,6 +354,9 @@ impl BrowserView {
     /// Ends all work for this tab, which will not be shown again.
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.browser.update(cx, |browser, _| browser.close());
+        if let Some(folder) = self.searching.take().and_then(|search| search.folder) {
+            folder.browser.update(cx, |browser, _| browser.close());
+        }
         self.want_no_icons(cx);
     }
 
@@ -345,7 +377,7 @@ impl BrowserView {
         let folder = browser
             .entry(position)
             .filter(Entry::is_folder)
-            .map(|entry| browser.location().child(entry.name()));
+            .and_then(|_| browser.target_of(position));
         let is_folder = folder.is_some();
         if let Some(folder) = folder {
             cx.emit(BrowserViewEvent::OpenInTab(folder));
@@ -402,6 +434,19 @@ impl BrowserView {
             self.seen_from = now.saturating_sub(ix);
             self.seen_offset = offset.y;
         }
+    }
+
+    /// Puts another list in the place of this one, `offset` down from its top. Gives back how far
+    /// down the list was before.
+    pub(crate) fn scroll_to(&mut self, from: usize, offset: Pixels, seen: Vec<Vec<u16>>) -> Pixels {
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let mut place = handle.offset();
+        let before = std::mem::replace(&mut place.y, offset);
+        handle.set_offset(place);
+        self.seen_from = from;
+        self.seen_offset = offset;
+        self.seen = seen;
+        before
     }
 
     /// Rows that fit on one page, less one to keep the place.
@@ -463,7 +508,9 @@ impl BrowserView {
         }
         let is_in_address = self.address.focus_handle(cx).is_focused(window);
         self.browser.update(cx, Browser::clear_notice);
-        if !is_in_address {
+        if !is_in_address && self.searching.is_some() {
+            self.stop_searching(cx);
+        } else if !is_in_address {
             self.filter.update(cx, |filter, cx| filter.set_text("", cx));
             self.browser
                 .update(cx, |browser, cx| browser.set_filter("", cx));
@@ -475,6 +522,9 @@ impl BrowserView {
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_naming(window, cx) {
             self.submit_name(window, cx);
+        } else if self.is_in_search(window, cx) {
+            self.search_now(cx);
+            self.leave_for_list(&LeaveForList, window, cx);
         } else if self.address.focus_handle(cx).is_focused(window) {
             let path = self.address.read(cx).text();
             let is_path = self
@@ -502,6 +552,13 @@ impl BrowserView {
         Some((marked, field.text().to_string(), naming.problem.clone()))
     }
 
+    /// How many rows have gone out at the top.
+    #[cfg(test)]
+    pub fn first_row_for_tests(&self) -> usize {
+        let offset = self.scroll.0.borrow().base_handle.offset().y;
+        (-offset / px(ROW_HEIGHT)) as usize
+    }
+
     /// Whether the keyboard is in the field for a new name.
     fn is_naming(&self, window: &Window, cx: &App) -> bool {
         let field = self.naming.as_ref().map(|naming| &naming.field);
@@ -509,7 +566,7 @@ impl BrowserView {
     }
 
     /// Closes the field for a name. If that has the keyboard, the list gets it.
-    fn stop_naming(&mut self) {
+    pub(crate) fn stop_naming(&mut self) {
         if self.naming.take().is_some() {
             self.left_in = Part::List;
         }
@@ -518,7 +575,10 @@ impl BrowserView {
     fn rename(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
         let browser = self.browser.read(cx);
         let row = browser.focused().filter(|&row| browser.is_chosen(row));
-        let Some(entry) = row.and_then(|row| browser.entry(row)) else {
+        let (Some(entry), Some(place)) = (
+            row.and_then(|row| browser.entry(row)),
+            row.and_then(|row| browser.place_of(row)),
+        ) else {
             return;
         };
         let name = entry.display_name();
@@ -527,36 +587,45 @@ impl BrowserView {
             extension => name.len() - extension - 1,
         };
         let old = entry.name().to_vec();
-        self.start_naming(Some(old), name, end, window, cx);
+        let folder = place.path().map(PathBuf::from).ok_or(Notice::NoFolder);
+        self.start_naming(folder, Some(old), name, end, window, cx);
     }
 
     fn new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
         let browser = self.browser.read(cx);
+        let folder = browser.folder_for_new().map(PathBuf::from);
+        let has = |name: &[u16]| {
+            let folder = folder.as_ref();
+            folder.is_ok_and(|folder| browser.has(folder, name))
+        };
         let plain: Vec<u16> = text::NEW_FOLDER_NAME.encode_utf16().collect();
         let mut names = (2..).map(|n| numbered(&plain, n, true));
-        let name = if browser.has(&plain) {
-            names.find(|name| !browser.has(name)).unwrap_or(plain)
+        let name = if has(&plain) {
+            names.find(|name| !has(name)).unwrap_or(plain)
         } else {
             plain
         };
         let name = String::from_utf16_lossy(&name);
         let end = name.len();
-        self.start_naming(None, name, end, window, cx);
+        self.start_naming(folder, None, name, end, window, cx);
     }
 
     fn start_naming(
         &mut self,
+        folder: Result<PathBuf, Notice>,
         renamed: Option<Vec<u16>>,
         before: String,
         marked: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(folder) = self.location(cx).path().map(PathBuf::from) else {
-            self.browser.update(cx, |browser, cx| {
-                browser.show_notice(Notice::NoFolder, cx);
-            });
-            return;
+        let folder = match folder {
+            Ok(folder) => folder,
+            Err(notice) => {
+                self.browser
+                    .update(cx, |browser, cx| browser.show_notice(notice, cx));
+                return;
+            }
         };
         self.browser.update(cx, Browser::clear_notice);
         let label = if renamed.is_some() {
@@ -680,7 +749,7 @@ impl BrowserView {
         let browser = self.browser.read(cx);
         let old = naming.renamed.as_deref();
         // While it gets its new name, it does not have the old one any more.
-        if naming.is_waiting || old.is_none_or(|old| browser.has(old)) {
+        if naming.is_waiting || old.is_none_or(|old| browser.has(&naming.folder, old)) {
             return;
         }
         let name = naming.before.clone();
@@ -880,6 +949,9 @@ impl BrowserView {
             .text_color(theme.muted)
             .font_weight(FontWeight::MEDIUM)
             .child(self.column(SortBy::Name, cx).flex_1())
+            .when(self.shows_results(), |bar| {
+                bar.child(self.column(SortBy::Folder, cx).flex_1())
+            })
             .when(self.columns.modified, |bar| {
                 bar.child(self.column(SortBy::Modified, cx).w(px(DATE_WIDTH)))
             })
@@ -919,11 +991,15 @@ impl BrowserView {
             label.push_str(", ");
             label.push_str(mark);
         }
+        let folder = browser.searched().and_then(|_| browser.found_in(position));
+        if let Some(folder) = folder.as_ref().filter(|folder| !folder.is_empty()) {
+            label.push_str(&text::found_in(folder));
+        }
         label.push_str(&format!(", {} trong {count}", position + 1));
         let icon = self
             .icons
             .read(cx)
-            .find(&icon_key(browser.location(), &entry));
+            .find(&icon_key(&browser.place_of(position)?, &entry));
         let symbol = if entry.drive().is_some() {
             ICON_DRIVE
         } else if entry.is_folder() {
@@ -1037,6 +1113,15 @@ impl BrowserView {
                             .child(icon)
                     })),
             )
+            .children(folder.map(|folder| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .pr_3()
+                    .truncate()
+                    .text_color(theme.muted)
+                    .child(folder)
+            }))
             .when(self.columns.modified, |row| {
                 row.child(cell(DATE_WIDTH, date))
             })
@@ -1058,6 +1143,9 @@ impl BrowserView {
             Status::Ready if browser.is_filtered() => {
                 Some((text::NO_MATCH.to_owned(), theme.muted))
             }
+            Status::Ready if browser.searched().is_some() => {
+                Some((text::NOTHING_FOUND.to_owned(), theme.muted))
+            }
             Status::Ready => Some((text::EMPTY.to_owned(), theme.muted)),
             Status::Loading | Status::Slow => None,
         };
@@ -1074,8 +1162,10 @@ impl BrowserView {
                     .collect();
                 let keys: Vec<_> = range
                     .clone()
-                    .filter_map(|position| browser.entry(position))
-                    .map(|entry| icon_key(browser.location(), &entry))
+                    .filter_map(|position| {
+                        let entry = browser.entry(position)?;
+                        Some(icon_key(&browser.place_of(position)?, &entry))
+                    })
                     .collect();
                 let size = (ICON_SIZE * window.scale_factor()).round() as u32;
                 let who = cx.entity_id();
@@ -1160,7 +1250,11 @@ impl BrowserView {
                     is_filtered: browser.is_filtered(),
                     chosen: browser.chosen_total(),
                 };
-                (text::status(browser.status(), counts), theme.muted)
+                let line = match browser.searched() {
+                    Some(searched) => text::search_status(browser.status(), counts, searched),
+                    None => text::status(browser.status(), counts),
+                };
+                (line, theme.muted)
             }
         };
         div()
@@ -1215,6 +1309,10 @@ impl Render for BrowserView {
                     .update(cx, |address, cx| address.focus_all(window, cx));
                 cx.notify();
             }))
+            .on_action(cx.listener(Self::find_below))
+            .on_action(cx.listener(|this, _: &OpenPlace, _, cx| {
+                this.browser.update(cx, Browser::open_place);
+            }))
             .on_action(cx.listener(Self::escape))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::leave_for_list))
@@ -1229,6 +1327,7 @@ impl Render for BrowserView {
                 cx.listener(move |this, _, _, cx| forward(this, cx)),
             )
             .child(self.bar(cx))
+            .children(self.search_field(cx))
             .child(self.columns(cx))
             .children(self.name_field(cx))
             .child(self.list(window, cx))
@@ -1336,7 +1435,7 @@ mod tests {
 
     use fm_core::Collation;
     use fm_engine::ops::Jobs;
-    use fm_engine::{Change, DateText, Lister, OpenError, Opener, Watcher};
+    use fm_engine::{Change, DateText, Finder, Lister, OpenError, Opener, Watcher};
     use fm_testkit::{Answer, FakeClipboard, FakeDisk, FakeIcons, FakeSource, FakeWatch, folder};
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
 
@@ -1382,6 +1481,7 @@ mod tests {
             let icons = Arc::new(FakeIcons::default());
             let services = Services {
                 lister: Lister::new(source.clone()),
+                finder: Finder::new(source.clone()),
                 watcher: Watcher::new(watch.clone()),
                 names: Arc::new(Plain),
                 opener: Arc::new(Plain),

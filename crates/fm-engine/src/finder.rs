@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
@@ -95,6 +95,12 @@ impl Finder {
             }),
             alarms: Alarms::new(),
         }
+    }
+
+    /// Whether a search in `root` bothers no server. Asks the system, so not on the thread that
+    /// draws the window.
+    pub fn is_near(&self, root: &Path) -> bool {
+        self.places.source.is_near(root)
     }
 
     /// Starts a search and returns at once.
