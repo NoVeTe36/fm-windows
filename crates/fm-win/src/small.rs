@@ -6,7 +6,8 @@ use windows::Wdk::Storage::FileSystem::{
 };
 use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Storage::FileSystem::{
-    CREATE_NEW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
+    CREATE_NEW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_ON_CLOSE,
+    FILE_DISPOSITION_INFO_EX, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAGS_AND_ATTRIBUTES,
     FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
     FileStreamInfo, GetFileInformationByHandleEx, ReadFile, WriteFile,
 };
@@ -30,7 +31,7 @@ pub(crate) fn copy(source: &File, facts: &Facts, temp: &Path) -> Result<Option<F
         return Ok(None);
     }
     let content = read_all(source, facts.size)?;
-    let copy = create(temp, SHARE_ALL)?;
+    let copy = create(temp, SHARE_ALL, FILE_ATTRIBUTE_NORMAL)?;
     fill(&copy, source, &content, temp)?;
     Ok(Some(copy))
 }
@@ -38,9 +39,9 @@ pub(crate) fn copy(source: &File, facts: &Facts, temp: &Path) -> Result<Option<F
 /// Copies such a file right to its real name.
 ///
 /// Renaming a new file makes Windows and its virus scanner look at it once more, and that
-/// takes longer than all the rest. So the copy has its name at once, but is marked to be
-/// erased until it is complete: nobody else can open it, and Windows erases it when this
-/// fails or when the program ends in any way.
+/// takes longer than all the rest. So the copy has its name at once, but from its first
+/// moment until it is complete, Windows erases it when it is closed: when this fails, or
+/// when the program ends in any way.
 pub(crate) fn copy_in_place(from: &Path, to: &Path) -> Result<Option<Facts>, OpError> {
     let share = FILE_SHARE_READ | FILE_SHARE_DELETE;
     let source = File::open(from, FILE_GENERIC_READ.0, share)?;
@@ -49,33 +50,30 @@ pub(crate) fn copy_in_place(from: &Path, to: &Path) -> Result<Option<Facts>, OpE
         return Ok(None);
     }
     let content = read_all(&source, facts.size)?;
-    let copy = create(to, share)?;
-    if let Err(error) = keep(&copy, false) {
-        // What cannot be marked must not stay there, empty as it is.
-        copy.erase()?;
-        return Err(op_error(error));
-    }
+    let copy = create(to, share, FILE_FLAG_DELETE_ON_CLOSE)?;
     fill(&copy, &source, &content, to)?;
     let written = copy.facts()?;
     if written.size != facts.size {
         return Err(OpError::Changed);
     }
-    keep(&copy, true).map_err(op_error)?;
-    Ok(Some(written))
-}
-
-/// Says whether a file stays when nobody has it open any more.
-fn keep(file: &File, stays: bool) -> windows::core::Result<()> {
-    file.write(&FILE_DISPOSITION_INFO { DeleteFile: !stays })
+    let stays = copy.write(&FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_ON_CLOSE,
+    });
+    // Drives with a simple format, such as exFAT, cannot take the mark back.
+    Ok(stays.is_ok().then_some(written))
 }
 
 fn is_small_and_plain(source: &File, facts: &Facts) -> bool {
     facts.size <= LARGEST && is_simple(facts.attributes) && has_only_content(source)
 }
 
-fn create(path: &Path, share: FILE_SHARE_MODE) -> Result<File, OpError> {
+fn create(
+    path: &Path,
+    share: FILE_SHARE_MODE,
+    flags: FILE_FLAGS_AND_ATTRIBUTES,
+) -> Result<File, OpError> {
     let access = GENERIC_WRITE.0 | DELETE.0 | FILE_READ_ATTRIBUTES.0;
-    File::open_with(path, access, share, CREATE_NEW, FILE_ATTRIBUTE_NORMAL)
+    File::open_with(path, access, share, CREATE_NEW, flags)
 }
 
 /// Writes the content, the times and the attributes.

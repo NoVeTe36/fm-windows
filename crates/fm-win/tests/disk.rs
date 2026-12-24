@@ -268,7 +268,7 @@ fn killed_while_copying() {
 
 #[test]
 fn a_killed_copy_leaves_no_part_of_a_file() {
-    for round in 0..10 {
+    for round in 0..30 {
         let folder = TempFolder::new(&format!("killed{round}"));
         let content = vec![7; 200_000];
         fs::write(folder.join("from"), &content).unwrap();
@@ -283,14 +283,15 @@ fn a_killed_copy_leaves_no_part_of_a_file() {
             assert!(start.elapsed().as_secs() < 30, "{:?}", child.try_wait());
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        std::thread::sleep(std::time::Duration::from_millis(3 * round));
+        std::thread::sleep(std::time::Duration::from_millis(round));
         child.kill().unwrap();
         child.wait().unwrap();
         let mut copies = 0;
         for to in folder.names().iter().filter(|name| *name != "from") {
             for copy in fs::read_dir(folder.join(to)).unwrap() {
                 let copy = copy.unwrap().path();
-                assert!(fs::read(&copy).unwrap() == content, "{copy:?}");
+                let found = fs::read(&copy).unwrap();
+                assert!(found == content, "{copy:?}: {}", found.len());
                 copies += 1;
             }
         }
