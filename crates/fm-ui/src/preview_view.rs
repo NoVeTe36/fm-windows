@@ -106,12 +106,17 @@ impl Render for PreviewView {
             }
             Content::Picture { image, original } => {
                 facts = format!("{facts} · {}", text::pixels(*original));
-                img(ImageSource::Render(Arc::clone(image)))
+                // An image by itself says nothing to a screen reader.
+                div()
                     .id("preview picture")
                     .role(Role::Image)
                     .aria_label(text::PREVIEW_PICTURE)
                     .size_full()
-                    .object_fit(ObjectFit::ScaleDown)
+                    .child(
+                        img(ImageSource::Render(Arc::clone(image)))
+                            .size_full()
+                            .object_fit(ObjectFit::ScaleDown),
+                    )
                     .into_any_element()
             }
             Content::Nothing(reason) => {
