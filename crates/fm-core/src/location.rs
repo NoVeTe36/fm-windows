@@ -131,6 +131,13 @@ impl Location {
     }
 }
 
+/// The path of `name` in `folder`, whatever the name holds.
+pub fn child_path(folder: &Path, name: &OsStr) -> PathBuf {
+    let mut path = folder.as_os_str().to_owned();
+    push_name(&mut path, name);
+    path.into()
+}
+
 /// Adds a name at the end whatever it holds; `Path::push` would obey a name like `D:\`.
 fn push_name(path: &mut OsString, name: &OsStr) {
     if path.encode_wide().last() != Some(SEPARATOR) {

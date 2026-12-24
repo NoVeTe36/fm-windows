@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 async-channel.workspace = true
 fm-core.workspace = true
+futures-lite.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

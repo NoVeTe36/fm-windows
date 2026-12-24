@@ -5,14 +5,17 @@
 
 #![forbid(unsafe_code)]
 
+mod clipboard;
 mod icons;
 mod lister;
+pub mod ops;
 mod source;
 mod stop;
 pub mod ui_thread;
 mod volume;
 mod watcher;
 
+pub use clipboard::{Clip, ClipError, FileClipboard, Intent};
 pub use icons::{IconKey, IconLoader, IconPixels, IconSource, LoadedIcon, icon_key};
 pub use lister::{Event, Lister, Listing};
 pub use source::{

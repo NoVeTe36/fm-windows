@@ -2,6 +2,8 @@
 //! their own.
 
 #[cfg(windows)]
+pub mod copy;
+#[cfg(windows)]
 pub mod list;
 #[cfg(windows)]
 pub mod process;

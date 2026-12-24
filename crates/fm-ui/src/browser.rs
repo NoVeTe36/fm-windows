@@ -1,13 +1,18 @@
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use fm_core::{
-    Collation, Entry, EntryTable, Filter, History, Location, Sort, SortBy, Visible, sorted, visible,
+    Collation, Entry, EntryTable, Filter, History, Location, Pick, Selection, Sort, SortBy,
+    Visible, sorted, visible,
 };
+use fm_engine::ops::{Jobs, OpError};
 use fm_engine::{
-    DateText, Event, Following, IconSource, ListError, Lister, OpenError, Opener, Signal, Watcher,
+    ClipError, DateText, Event, FileClipboard, Following, IconSource, ListError, Lister, OpenError,
+    Opener, Signal, Watcher,
 };
 use gpui::{AppContext, Context, EventEmitter, Task};
 
@@ -20,11 +25,16 @@ pub struct Services {
     pub opener: Arc<dyn Opener>,
     pub dates: Arc<dyn DateText>,
     pub icons: Arc<dyn IconSource>,
+    pub jobs: Jobs,
+    pub clipboard: Arc<dyn FileClipboard>,
 }
 
 /// How long a read waits for the watch. Only when the watch is ready first can no change
 /// fall between the two, but a list must not wait for that.
 const WATCH_FIRST: Duration = Duration::from_millis(200);
+
+/// How long new files may take to show up in the list and still be chosen there.
+const ARRIVAL: Duration = Duration::from_secs(5);
 
 /// How far reading the current location has come.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +53,24 @@ pub enum Status {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
     NotAPath,
-    CannotOpen { name: String, error: OpenError },
+    CannotOpen {
+        name: String,
+        error: OpenError,
+    },
+    NoOtherPane,
+    /// The list of drives takes no files.
+    NoFolder,
+    NothingToPaste,
+    Clipboard(ClipError),
+    /// It was to get another name.
+    Gone {
+        name: String,
+    },
+    /// The field for the name is closed already.
+    NotNamed {
+        name: String,
+        error: OpError,
+    },
 }
 
 /// What the parts of the window around the list need to know.
@@ -57,17 +84,23 @@ pub enum BrowserEvent {
     Refreshed,
 }
 
-/// One list: where it is, what it shows, and what is selected.
+/// One list: where it is, what it shows, and what is chosen.
 ///
 /// Sorting and filtering run in the background and replace the shown rows in one step.
 pub struct Browser {
     services: Services,
     history: History,
     shown: Rows,
-    /// Position of the selected row, found by the name that `history` remembers.
-    selected: Option<usize>,
-    /// Where the selected row was, if it disappeared by itself.
+    /// The keyboard is at the row with the name that `history` remembers.
+    selection: Selection,
+    /// The row of that name, once it turns up, is also chosen.
+    chooses_found: bool,
+    /// Where the keyboard was, if that row disappeared by itself.
     gone_from: Option<usize>,
+    /// Names that are to be chosen when they show up, until then.
+    awaited: Option<Awaited>,
+    /// How often the person chose something here.
+    picks: u64,
     sort: Sort,
     filter: Filter,
     show_hidden: bool,
@@ -115,6 +148,14 @@ struct Rows {
     visible: Arc<Visible>,
 }
 
+/// Files that will show up soon.
+struct Awaited {
+    names: HashSet<Vec<u16>>,
+    until: Instant,
+    /// None of them is there yet, so what was chosen before still is.
+    is_first: bool,
+}
+
 /// A running arrangement, which stops when dropped.
 struct Arranging {
     is_cancelled: Arc<AtomicBool>,
@@ -136,8 +177,11 @@ impl Browser {
             services,
             history: History::new(start),
             shown: Rows::default(),
-            selected: None,
+            selection: Selection::default(),
+            chooses_found: true,
             gone_from: None,
+            awaited: None,
+            picks: 0,
             sort: Sort::default(),
             filter: Filter::default(),
             show_hidden: false,
@@ -202,12 +246,55 @@ impl Browser {
         self.shown.table.get(ix)
     }
 
+    /// Whether the location has this name, shown or not.
+    pub fn has(&self, name: &[u16]) -> bool {
+        self.shown.table.iter().any(|entry| entry.name() == name)
+    }
+
     pub fn date(&self, modified: i64) -> String {
         self.services.dates.date(modified)
     }
 
-    pub fn selected(&self) -> Option<usize> {
-        self.selected
+    /// The row the keyboard is at, chosen or not.
+    pub fn focused(&self) -> Option<usize> {
+        self.selection.focus()
+    }
+
+    pub fn is_chosen(&self, position: usize) -> bool {
+        self.selection.contains(position)
+    }
+
+    pub fn has_chosen(&self) -> bool {
+        !self.selection.is_empty()
+    }
+
+    /// How many rows are chosen, and their size unless there is a folder among them.
+    pub fn chosen_total(&self) -> (usize, Option<u64>) {
+        let size = self
+            .selection
+            .positions()
+            .filter_map(|position| self.entry(position))
+            .try_fold(0u64, |sum, entry| {
+                (!entry.is_folder()).then(|| sum.saturating_add(entry.size()))
+            });
+        (self.selection.len(), size)
+    }
+
+    /// The paths of the chosen rows, which are all on screen or a scroll away. Empty in the
+    /// list of drives, where there is nothing to copy or delete.
+    pub fn chosen(&self) -> Vec<PathBuf> {
+        let at = self.location();
+        if *at == Location::Drives {
+            return Vec::new();
+        }
+        self.selection
+            .positions()
+            .filter_map(|position| self.entry(position))
+            .filter_map(|entry| match at.child(entry.name()) {
+                Location::Folder(path) => Some(path),
+                Location::Drives => None,
+            })
+            .collect()
     }
 
     pub fn sort(&self) -> Sort {
@@ -314,9 +401,9 @@ impl Browser {
         }
     }
 
-    /// Opens the selected folder here, or the selected file with its application.
-    pub fn open_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(entry) = self.selected.and_then(|position| self.entry(position)) else {
+    /// Opens the folder the keyboard is at here, or the file with its application.
+    pub fn open_focused(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.focused().and_then(|position| self.entry(position)) else {
             return;
         };
         let target = self.location().child(entry.name());
@@ -344,30 +431,105 @@ impl Browser {
         .detach();
     }
 
-    /// Selects a row; past the end means the last one.
+    /// Chooses a row and nothing else; past the end means the last one.
     pub fn select(&mut self, position: usize, cx: &mut Context<Self>) {
+        self.pick(position, Pick::Only, cx);
+    }
+
+    /// Goes to a row, and changes what is chosen as `how` says.
+    pub fn pick(&mut self, position: usize, how: Pick, cx: &mut Context<Self>) {
         let position = position.min(self.len().saturating_sub(1));
         let Some(entry) = self.entry(position) else {
             return;
         };
         let name = entry.name().to_vec();
         self.history.select(Some(name));
-        self.selected = Some(position);
+        self.selection.pick(position, how);
+        self.picked();
         self.gone_from = None;
         self.notice = None;
         cx.emit(BrowserEvent::Reveal);
         cx.notify();
     }
 
-    /// Moves the selection by some rows; without one, selects the first row. When the selected
-    /// row disappeared, the next one is already in its place.
-    pub fn move_by(&mut self, rows: isize, cx: &mut Context<Self>) {
-        let position = match (self.selected, self.gone_from) {
+    pub fn choose_all(&mut self, cx: &mut Context<Self>) {
+        self.selection.choose_all(self.len());
+        self.picked();
+        self.notice = None;
+        cx.notify();
+    }
+
+    /// The person chose, so nothing else is to be chosen for them.
+    fn picked(&mut self) {
+        self.chooses_found = false;
+        self.awaited = None;
+        self.picks += 1;
+    }
+
+    /// Changes whenever the person chooses something else here.
+    pub fn picks(&self) -> u64 {
+        self.picks
+    }
+
+    /// Chooses these names instead of what is chosen now, some perhaps only once they show up.
+    pub fn choose_names(&mut self, names: HashSet<Vec<u16>>, cx: &mut Context<Self>) {
+        if names.is_empty() {
+            return;
+        }
+        self.awaited = Some(Awaited {
+            names,
+            until: cx.background_executor().now() + ARRIVAL,
+            is_first: true,
+        });
+        self.choose_awaited(cx);
+        cx.notify();
+    }
+
+    fn choose_awaited(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let awaited = self.awaited.take();
+        let Some(mut awaited) = awaited.filter(|awaited| now < awaited.until) else {
+            return;
+        };
+        let found: Vec<_> = (0..self.len())
+            .filter(|&position| {
+                self.entry(position)
+                    .is_some_and(|entry| awaited.names.remove(entry.name()))
+            })
+            .collect();
+        if !found.is_empty() {
+            if awaited.is_first {
+                self.selection = Selection::default();
+                self.chooses_found = false;
+                self.gone_from = None;
+            }
+            self.selection.add(&found);
+            if std::mem::take(&mut awaited.is_first) {
+                let first = self.focused().and_then(|position| self.entry(position));
+                let first = first.map(|entry| entry.name().to_vec());
+                self.history.select(first);
+                cx.emit(BrowserEvent::Reveal);
+            }
+        }
+        if !awaited.names.is_empty() {
+            self.awaited = Some(awaited);
+        }
+    }
+
+    /// Moves by some rows; from nowhere, goes to the first one. When the row the keyboard was
+    /// at disappeared, the next one is already in its place.
+    pub fn move_by(&mut self, rows: isize, how: Pick, cx: &mut Context<Self>) {
+        let position = match (self.focused(), self.gone_from) {
             (Some(position), _) => position.saturating_add_signed(rows),
             (None, Some(gone)) => gone.saturating_add_signed(rows - isize::from(rows > 0)),
             (None, None) => 0,
         };
-        self.select(position, cx);
+        self.pick(position, how, cx);
+    }
+
+    pub fn show_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
+        self.notice = Some(notice);
+        cx.notify();
     }
 
     pub fn clear_notice(&mut self, cx: &mut Context<Self>) {
@@ -380,7 +542,7 @@ impl Browser {
     pub fn jump_to(&mut self, typed: &str, is_next: bool, cx: &mut Context<Self>) {
         let len = self.len();
         let start = self
-            .selected
+            .focused()
             .map(|position| position + usize::from(is_next))
             .or(self.gone_from)
             .unwrap_or(0)
@@ -423,8 +585,10 @@ impl Browser {
     /// Starts over for a new current place.
     fn moved(&mut self, cx: &mut Context<Self>) {
         self.shown = Rows::default();
-        self.selected = None;
+        self.selection = Selection::default();
         self.gone_from = None;
+        self.picked();
+        self.chooses_found = true;
         self.filter = Filter::default();
         self.notice = None;
         self.follow_and_read(false, cx);
@@ -442,13 +606,15 @@ impl Browser {
 
     /// Gives back the memory of a list that nobody sees. It is read again when it is shown.
     ///
-    /// Returns whether it could: what is still under way is needed.
+    /// Returns whether it could: what is still under way is needed, and so are several chosen
+    /// rows, of which only one would be found again.
     pub fn forget_rows(&mut self) -> bool {
-        if self.is_visible || self.is_busy() {
+        if self.is_visible || self.is_busy() || self.selection.len() > 1 {
             return false;
         }
         self.shown = Rows::default();
-        self.selected = None;
+        self.chooses_found = self.selection.is_only_focus();
+        self.selection = Selection::default();
         self.outcome = None;
         self.is_slow = false;
         true
@@ -565,7 +731,7 @@ impl Browser {
         if matches!(error, ListError::NotFound | ListError::NotAFolder) {
             self.is_dirty |= self.arranging.take().is_some();
             self.shown = Rows::default();
-            self.selected = None;
+            self.selection = Selection::default();
         }
     }
 
@@ -642,6 +808,8 @@ impl Browser {
     /// Arranges again from the start, for another order or filter.
     fn rearrange(&mut self, cx: &mut Context<Self>) {
         self.is_dirty = true;
+        // What the person looks for now may be something else.
+        self.awaited = None;
         self.arranging = None;
         self.arrange(cx);
         cx.notify();
@@ -666,6 +834,7 @@ impl Browser {
         }
         let taken = batches.len();
         let work = Arrange {
+            before: self.shown.clone(),
             base: if replaces {
                 Rows::default()
             } else {
@@ -680,9 +849,9 @@ impl Browser {
         let is_changed = std::mem::take(&mut self.is_dirty);
         let is_cancelled = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&is_cancelled);
-        let arranged = cx.background_spawn(async move { work.run(&cancelled) });
+        let arranged = cx.background_spawn(async move { work.run(replaces, &cancelled) });
         let task = cx.spawn(async move |this, cx| {
-            let Some(rows) = arranged.await else {
+            let Some((rows, moves)) = arranged.await else {
                 return;
             };
             // Fails only when the window is gone.
@@ -692,7 +861,7 @@ impl Browser {
                 if replaces {
                     this.is_outdated = false;
                 }
-                this.show(rows, is_changed, cx);
+                this.show(rows, &moves, is_changed, cx);
                 if replaces {
                     cx.emit(BrowserEvent::Refreshed);
                 }
@@ -706,24 +875,43 @@ impl Browser {
         });
     }
 
-    fn show(&mut self, rows: Rows, is_changed: bool, cx: &mut Context<Self>) {
+    /// Puts other rows on screen. `moves` has the new position of each old row.
+    fn show(&mut self, rows: Rows, moves: &Moves, is_changed: bool, cx: &mut Context<Self>) {
         self.shown = rows;
-        let before = self.selected.take();
-        let had_selection = before.is_some();
-        self.selected = self.find_selected();
-        self.gone_from = if self.selected.is_some() || is_changed {
+        let before = self.focused();
+        let was_only = self.selection.is_only_focus();
+        self.selection = self.selection.moved(|position| moves.get(position));
+        if self.focused().is_none() {
+            if before.is_some() {
+                // A file that a program replaces is gone for a moment, and is the same one
+                // when it comes back. One that the person filtered out is not to be touched
+                // before they choose it again.
+                self.chooses_found = was_only && !is_changed;
+            }
+            if let Some(found) = self.find_focused() {
+                let how = if self.chooses_found && self.selection.is_empty() {
+                    Pick::Only
+                } else {
+                    Pick::Visit
+                };
+                self.selection.pick(found, how);
+            }
+        }
+        let is_there = self.focused().is_some();
+        self.gone_from = if is_there || is_changed {
             None
         } else {
             before.or(self.gone_from)
         };
-        if self.selected.is_some() && (is_changed || !had_selection && !self.is_quiet) {
+        if is_there && (is_changed || before.is_none() && !self.is_quiet) {
             cx.emit(BrowserEvent::Reveal);
         }
+        self.choose_awaited(cx);
         cx.notify();
     }
 
-    /// Finds the row with the name that should be selected.
-    fn find_selected(&self) -> Option<usize> {
+    /// Finds the row with the name where the keyboard was.
+    fn find_focused(&self) -> Option<usize> {
         let wanted = self.history.current().selected.as_deref()?;
         let is_drives = *self.location() == Location::Drives;
         (0..self.len()).find(|&position| {
@@ -735,8 +923,53 @@ impl Browser {
     }
 }
 
+/// Where each row went when the rows changed.
+struct Moves(Vec<u32>);
+
+impl Moves {
+    const GONE: u32 = u32::MAX;
+
+    /// Tells rows apart by their number when the table only grew, else by their name.
+    fn between(before: &Rows, after: &Rows, is_same_table: bool) -> Self {
+        let position = |position: usize| u32::try_from(position).unwrap_or(Self::GONE);
+        let old = &before.visible.order;
+        let new = &after.visible.order;
+        if old.is_empty() {
+            return Self(Vec::new());
+        }
+        if is_same_table {
+            let mut places = vec![Self::GONE; after.table.len()];
+            for (at, &row) in new.iter().enumerate() {
+                places[row as usize] = position(at);
+            }
+            return Self(old.iter().map(|&row| places[row as usize]).collect());
+        }
+        let places: HashMap<_, _> = new
+            .iter()
+            .enumerate()
+            .filter_map(|(at, &row)| Some((after.table.get(row)?.name(), position(at))))
+            .collect();
+        let place = |&row: &u32| {
+            let name = before.table.get(row)?.name();
+            places.get(name).copied()
+        };
+        Self(
+            old.iter()
+                .map(|row| place(row).unwrap_or(Self::GONE))
+                .collect(),
+        )
+    }
+
+    fn get(&self, position: usize) -> Option<usize> {
+        let to = *self.0.get(position)?;
+        (to != Self::GONE).then_some(to as usize)
+    }
+}
+
 /// Everything an arrangement needs, so that it can run anywhere.
 struct Arrange {
+    /// What is on screen, to find the same rows again.
+    before: Rows,
     base: Rows,
     batches: Vec<Arc<EntryTable>>,
     names: Arc<dyn Collation>,
@@ -747,7 +980,7 @@ struct Arrange {
 
 impl Arrange {
     /// Gives nothing when cancelled.
-    fn run(self, is_cancelled: &AtomicBool) -> Option<Rows> {
+    fn run(self, replaces: bool, is_cancelled: &AtomicBool) -> Option<(Rows, Moves)> {
         let cancelled = || is_cancelled.load(Ordering::Relaxed);
         let mut rows = self.base;
         let is_sorted = self.batches.is_empty() && rows.sort == self.sort;
@@ -773,18 +1006,22 @@ impl Arrange {
             self.show_hidden,
             &cancelled,
         )?);
-        Some(rows)
+        let moves = Moves::between(&self.before, &rows, !replaces);
+        Some((rows, moves))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::Mutex;
 
     use fm_core::RawEntry;
     use fm_engine::{Change, OpenError};
-    use fm_testkit::{Answer, FakeIcons, FakeSource, FakeWatch, Gate, WatchAnswer, folder};
+    use fm_testkit::{
+        Answer, FakeClipboard, FakeDisk, FakeIcons, FakeSource, FakeWatch, Gate, WatchAnswer,
+        folder,
+    };
     use gpui::{Entity, TestAppContext};
 
     use super::*;
@@ -839,6 +1076,8 @@ mod tests {
                 opener: opened.clone(),
                 dates: Arc::new(NoDates),
                 icons: Arc::new(FakeIcons::default()),
+                jobs: Jobs::new(Arc::new(FakeDisk::new()), Arc::new(FakeDisk::new())),
+                clipboard: Arc::new(FakeClipboard::default()),
             };
             let browser = cx.new(|cx| Browser::new(services, folder(r"C:\"), cx));
             Self {
@@ -885,7 +1124,7 @@ mod tests {
                 (0..browser.len())
                     .map(|position| {
                         let name = browser.entry(position).unwrap().display_name();
-                        if browser.selected() == Some(position) {
+                        if browser.focused() == Some(position) {
                             format!("[{name}]")
                         } else {
                             name
@@ -898,6 +1137,15 @@ mod tests {
         fn select(&mut self, name: &str) {
             let position = self.shown().iter().position(|shown| shown == name).unwrap();
             self.act(|browser, cx| browser.select(position, cx));
+        }
+
+        fn chosen(&mut self) -> Vec<String> {
+            self.browser.read_with(self.cx, |browser, _| {
+                let names = browser.chosen().into_iter();
+                names
+                    .map(|path| path.strip_prefix(r"C:\").unwrap().display().to_string())
+                    .collect()
+            })
         }
 
         fn location(&mut self) -> Location {
@@ -958,7 +1206,7 @@ mod tests {
         test.source.set(r"C:\sub", Answer::names(&["x"]));
         test.ready();
         test.select("sub");
-        test.act(|browser, cx| browser.open_selected(cx));
+        test.act(|browser, cx| browser.open_focused(cx));
         test.ready();
         assert_eq!(test.shown(), ["x"]);
 
@@ -1020,6 +1268,72 @@ mod tests {
         test.act(|browser, cx| browser.refresh(cx));
         test.ready();
         assert_eq!(test.shown(), ["a"]);
+    }
+
+    #[gpui::test]
+    fn a_refresh_keeps_the_chosen_names(cx: &mut TestAppContext) {
+        let mut test = Test::new(Answer::names(&["a", "c", "e", "g"]), cx);
+        test.ready();
+        test.act(|browser, cx| {
+            browser.pick(0, Pick::Only, cx);
+            browser.pick(2, Pick::Toggle, cx);
+            browser.pick(3, Pick::Toggle, cx);
+        });
+        assert_eq!(test.chosen(), ["a", "e", "g"]);
+
+        test.source
+            .set(r"C:\", Answer::names(&["b", "a", "e", "c", "d"]));
+        test.watch.report(r"C:\", Change::Changed);
+        test.until("the change", |browser| browser.len() == 5);
+        assert_eq!(test.chosen(), ["a", "e"]);
+
+        test.act(|browser, cx| browser.sort_by(SortBy::Name, cx));
+        test.ready();
+        assert_eq!(test.chosen(), ["e", "a"]);
+    }
+
+    #[gpui::test]
+    fn a_row_hidden_by_the_filter_is_no_longer_chosen(cx: &mut TestAppContext) {
+        let mut test = Test::new(Answer::names(&["a", "b", "c"]), cx);
+        test.ready();
+        test.act(|browser, cx| {
+            browser.pick(1, Pick::Only, cx);
+            browser.pick(0, Pick::Toggle, cx);
+        });
+        assert_eq!(test.chosen(), ["a", "b"]);
+        for (filter, chosen) in [
+            ("b", vec!["b"]),
+            ("", vec!["b"]),
+            ("c", vec![]),
+            ("", vec![]),
+        ] {
+            test.act(|browser, cx| browser.set_filter(filter, cx));
+            test.ready();
+            assert_eq!(test.chosen(), chosen, "{filter}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_file_that_is_replaced_stays_chosen(cx: &mut TestAppContext) {
+        let mut test = Test::new(Answer::names(&["a", "b"]), cx);
+        test.ready();
+        test.select("b");
+        for names in [&["a"][..], &["a", "b"]] {
+            test.source.set(r"C:\", Answer::names(names));
+            test.act(|browser, cx| browser.refresh(cx));
+            test.ready();
+        }
+        assert_eq!(test.chosen(), ["b"]);
+    }
+
+    #[gpui::test]
+    fn drives_are_never_chosen_for_anything(cx: &mut TestAppContext) {
+        let mut test = Test::new(Answer::names(&["a"]), cx);
+        test.ready();
+        test.act(|browser, cx| browser.up(cx));
+        test.ready();
+        test.act(|browser, cx| browser.choose_all(cx));
+        assert_eq!(test.chosen(), [""; 0]);
     }
 
     #[gpui::test]
@@ -1091,12 +1405,12 @@ mod tests {
     fn enter_on_a_file_opens_it_once(cx: &mut TestAppContext) {
         let mut test = Test::new(Answer::names(&["a.txt", "broken.txt"]), cx);
         test.ready();
-        test.act(|browser, cx| browser.open_selected(cx));
+        test.act(|browser, cx| browser.open_focused(cx));
         test.cx.run_until_parked();
         assert!(test.opened.0.lock().unwrap().is_empty());
 
         test.select("a.txt");
-        test.act(|browser, cx| browser.open_selected(cx));
+        test.act(|browser, cx| browser.open_focused(cx));
         test.cx.run_until_parked();
         assert_eq!(*test.opened.0.lock().unwrap(), [PathBuf::from(r"C:\a.txt")]);
         assert_eq!(test.location(), folder(r"C:\"));
@@ -1104,7 +1418,7 @@ mod tests {
             .read_with(test.cx, |browser, _| assert_eq!(browser.notice(), None));
 
         test.select("broken.txt");
-        test.act(|browser, cx| browser.open_selected(cx));
+        test.act(|browser, cx| browser.open_focused(cx));
         test.cx.run_until_parked();
         test.browser.read_with(test.cx, |browser, _| {
             assert!(matches!(
@@ -1125,12 +1439,12 @@ mod tests {
         test.ready();
         for _ in 0..2 {
             test.act(|browser, cx| {
-                browser.move_by(1, cx);
-                browser.move_by(-10, cx);
+                browser.move_by(1, Pick::Only, cx);
+                browser.move_by(-10, Pick::Only, cx);
                 browser.select(0, cx);
                 browser.select(usize::MAX, cx);
                 browser.jump_to("a", true, cx);
-                browser.open_selected(cx);
+                browser.open_focused(cx);
             });
             assert_eq!(test.shown(), [""; 0]);
             test.source.set(r"C:\", Answer::default());
@@ -1143,13 +1457,13 @@ mod tests {
     fn moving_stops_at_both_ends(cx: &mut TestAppContext) {
         let mut test = Test::new(Answer::names(&["a", "b", "c"]), cx);
         test.ready();
-        test.act(|browser, cx| browser.move_by(1, cx));
+        test.act(|browser, cx| browser.move_by(1, Pick::Only, cx));
         assert_eq!(test.shown(), ["[a]", "b", "c"]);
-        test.act(|browser, cx| browser.move_by(-5, cx));
+        test.act(|browser, cx| browser.move_by(-5, Pick::Only, cx));
         assert_eq!(test.shown(), ["[a]", "b", "c"]);
-        test.act(|browser, cx| browser.move_by(1, cx));
+        test.act(|browser, cx| browser.move_by(1, Pick::Only, cx));
         assert_eq!(test.shown(), ["a", "[b]", "c"]);
-        test.act(|browser, cx| browser.move_by(isize::MAX, cx));
+        test.act(|browser, cx| browser.move_by(isize::MAX, Pick::Only, cx));
         assert_eq!(test.shown(), ["a", "b", "[c]"]);
     }
 
@@ -1165,7 +1479,7 @@ mod tests {
             test.until("the change", |browser| browser.len() == 4);
             assert_eq!(test.shown(), ["a", "b", "d", "e"]);
 
-            test.act(|browser, cx| browser.move_by(rows, cx));
+            test.act(|browser, cx| browser.move_by(rows, Pick::Only, cx));
             assert!(test.shown().contains(&expected.to_owned()), "{rows}");
         }
     }
@@ -1198,7 +1512,7 @@ mod tests {
             test.act(|browser, cx| browser.jump_to("t", true, cx));
             let selected = test
                 .browser
-                .read_with(test.cx, |browser, _| browser.selected());
+                .read_with(test.cx, |browser, _| browser.focused());
             assert_eq!(selected, Some(expected));
         }
     }
@@ -1313,7 +1627,7 @@ mod tests {
         test.select("broken.txt");
         test.act(|browser, cx| browser.set_filter("b", cx));
         test.ready();
-        test.act(|browser, cx| browser.open_selected(cx));
+        test.act(|browser, cx| browser.open_focused(cx));
         test.until("the message", |browser| browser.notice().is_some());
 
         test.source

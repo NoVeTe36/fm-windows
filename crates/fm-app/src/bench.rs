@@ -28,12 +28,20 @@ pub fn split(args: Vec<OsString>) -> Result<(Vec<OsString>, Bench)> {
             Some("--trace") => bench.trace = Some(PathBuf::from(value()?)),
             Some("--switch-tab") => bench.switches_tab = true,
             Some("--new-file") => bench.new_file = Some(PathBuf::from(value()?)),
+            Some("--copy") => {
+                let from = PathBuf::from(value()?);
+                bench.copy = Some((from, PathBuf::from(value()?)));
+            }
             _ => rest.push(arg),
         }
     }
     anyhow::ensure!(
         bench.frames.is_none() || bench.autoscroll.is_some(),
         "--frames needs --autoscroll"
+    );
+    anyhow::ensure!(
+        bench.copy.is_none() || bench.frames.is_some(),
+        "--copy needs --frames"
     );
     anyhow::ensure!(
         bench.trace.is_some() || !(bench.switches_tab || bench.new_file.is_some()),

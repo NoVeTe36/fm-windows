@@ -1384,6 +1384,7 @@ dependencies = [
  "async-channel",
  "fm-core",
  "fm-testkit",
+ "futures-lite",
  "thiserror 2.0.21",
 ]
 
@@ -1417,6 +1418,7 @@ dependencies = [
  "fm-core",
  "fm-engine",
  "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]

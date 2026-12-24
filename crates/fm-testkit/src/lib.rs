@@ -14,6 +14,12 @@ use fm_engine::{
     Change, DirSource, FolderWatch, IconKey, IconPixels, IconSource, ListError, Stop, WatchError,
 };
 
+mod clipboard;
+mod disk;
+
+pub use clipboard::FakeClipboard;
+pub use disk::{FakeDisk, FakePerson, Fault};
+
 const FOLDER: u32 = 0x10;
 
 /// What a made-up folder answers.
@@ -90,7 +96,8 @@ impl Gate {
         changed.notify_all();
     }
 
-    fn pass(&self) {
+    /// Waits for a step.
+    pub fn pass(&self) {
         let (allowed, changed) = &*self.0;
         let mut allowed = changed
             .wait_while(allowed.lock().unwrap(), |allowed| *allowed == 0)

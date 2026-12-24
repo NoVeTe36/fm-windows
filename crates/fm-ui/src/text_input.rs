@@ -113,6 +113,25 @@ impl TextInput {
         self.select_all(&SelectAll, window, cx);
     }
 
+    /// Moves the keyboard here with a part of the text selected.
+    pub fn focus_part(&mut self, part: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        self.move_to(part.start, window, cx);
+        self.select_to(part.end, window, cx);
+    }
+
+    /// Keeps the letters that an input method is still putting together. Returns whether
+    /// there were any.
+    pub fn end_composition(&mut self, cx: &mut Context<Self>) -> bool {
+        cx.notify();
+        self.marked_range.take().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn selected(&self) -> &str {
+        &self.content[self.selected_range.clone()]
+    }
+
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             self.move_to(self.previous_boundary(self.cursor_offset()), window, cx);

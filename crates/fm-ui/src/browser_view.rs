@@ -1,16 +1,19 @@
+use std::collections::HashSet;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::time::Duration;
 
-use fm_core::{Entry, Location, SortBy};
+use fm_core::{Entry, Location, Pick, SortBy, check_new_name, numbered};
 use fm_engine::icon_key;
+use fm_engine::ops::{OpError, Request, Summary};
 use gpui::{
-    App, Bounds, ClickEvent, Context, ElementInputHandler, Entity, EntityInputHandler,
+    Action, App, Bounds, ClickEvent, Context, ElementInputHandler, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, FontWeight, ImageSource, KeyBinding, MouseButton,
     NavigationDirection, Pixels, Point, Render, Role, ScrollStrategy, Task, UTF16Selection,
     UniformListScrollHandle, Window, actions, canvas, div, img, prelude::*, px, uniform_list,
 };
 
-use crate::browser::{Browser, BrowserEvent, Services, Status};
+use crate::browser::{Browser, BrowserEvent, Notice, Services, Status};
 use crate::icon_cache::IconCache;
 use crate::text;
 use crate::text_input::{self, Changed, TextInput};
@@ -34,16 +37,16 @@ const ICON_FILE: &str = "\u{E8A5}";
 const ICON_DRIVE: &str = "\u{EDA2}";
 const ICON_LINK: &str = "\u{E71B}";
 const ICON_CLOUD: &str = "\u{E753}";
+const ICON_COPY: &str = "\u{E8C8}";
+const ICON_MOVE: &str = "\u{E8DE}";
 
 actions!(
     browser,
     [
-        Previous,
-        Next,
-        PageUp,
-        PageDown,
-        First,
-        Last,
+        CopyAcross,
+        MoveAcross,
+        ToggleChosen,
+        ChooseAll,
         Open,
         OpenInTab,
         BackspaceInList,
@@ -57,20 +60,36 @@ actions!(
         Escape,
         Submit,
         LeaveForList,
+        Rename,
+        NewFolder,
     ]
 );
+
+/// Where the keyboard goes in the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum To {
+    Previous,
+    Next,
+    PageUp,
+    PageDown,
+    First,
+    Last,
+}
+
+/// Goes to another row, which changes what is chosen.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = browser, no_json)]
+struct Go(To, Pick);
 
 pub fn bind_keys(cx: &mut App) {
     let list = Some("List");
     let window = Some("Browser");
     let input = Some("Browser > TextInput");
     cx.bind_keys([
-        KeyBinding::new("up", Previous, list),
-        KeyBinding::new("down", Next, list),
-        KeyBinding::new("pageup", PageUp, list),
-        KeyBinding::new("pagedown", PageDown, list),
-        KeyBinding::new("home", First, list),
-        KeyBinding::new("end", Last, list),
+        KeyBinding::new("f2", Rename, list),
+        KeyBinding::new("ctrl-shift-n", NewFolder, window),
+        KeyBinding::new("ctrl-space", ToggleChosen, list),
+        KeyBinding::new("ctrl-a", ChooseAll, list),
         KeyBinding::new("enter", Open, list),
         KeyBinding::new("ctrl-enter", OpenInTab, list),
         KeyBinding::new("backspace", BackspaceInList, list),
@@ -86,6 +105,20 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Submit, input),
         KeyBinding::new("down", LeaveForList, input),
     ]);
+    for (key, with_shift, with_ctrl, to) in [
+        ("up", "shift-up", "ctrl-up", To::Previous),
+        ("down", "shift-down", "ctrl-down", To::Next),
+        ("pageup", "shift-pageup", "ctrl-pageup", To::PageUp),
+        ("pagedown", "shift-pagedown", "ctrl-pagedown", To::PageDown),
+        ("home", "shift-home", "ctrl-home", To::First),
+        ("end", "shift-end", "ctrl-end", To::Last),
+    ] {
+        cx.bind_keys([
+            KeyBinding::new(key, Go(to, Pick::Only), list),
+            KeyBinding::new(with_shift, Go(to, Pick::Extend), list),
+            KeyBinding::new(with_ctrl, Go(to, Pick::Visit), list),
+        ]);
+    }
     text_input::bind_keys(cx);
 }
 
@@ -95,6 +128,35 @@ pub enum BrowserViewEvent {
     /// Another location is shown.
     Moved,
     OpenInTab(Location),
+    /// Something is to get the name that a person typed.
+    /// [`BrowserView::named`] takes the outcome.
+    Name(Request),
+}
+
+fn icon_button(
+    id: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    is_enabled: bool,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let theme = Theme::of(cx);
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .size(px(30.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .font_family(ICONS)
+        .text_color(if is_enabled { theme.text } else { theme.border })
+        .when(is_enabled, |button| {
+            button.hover(|button| button.bg(theme.hovered))
+        })
+        .child(icon)
 }
 
 /// The parts of a tab that the keyboard can be in.
@@ -104,6 +166,21 @@ enum Part {
     List,
     Address,
     Filter,
+    Naming,
+}
+
+/// A name that is being typed, for something that has one or for a new folder.
+struct Naming {
+    /// The old name.
+    renamed: Option<Vec<u16>>,
+    folder: PathBuf,
+    /// What the field held in the beginning.
+    before: String,
+    field: Entity<TextInput>,
+    /// Why the name was not taken.
+    problem: Option<String>,
+    /// The drive has not answered yet.
+    is_waiting: bool,
 }
 
 /// One tab: address, filter, list and status line.
@@ -121,9 +198,11 @@ pub struct BrowserView {
     typed: TypeAhead,
     /// A Backspace that goes back, unless a letter comes first.
     going_back: Option<Task<()>>,
+    naming: Option<Naming>,
     /// Where the keyboard was when the tab was left.
     left_in: Part,
     columns: Columns,
+    is_split: bool,
     /// Its rows were given back to save memory, and with them the place in the list.
     has_forgotten: bool,
 }
@@ -147,8 +226,11 @@ impl BrowserView {
         cx.observe(&icons, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&browser, |this, _, event, cx| match event {
             BrowserEvent::Moved => this.moved(cx),
-            BrowserEvent::Reveal => this.reveal_selected(cx),
-            BrowserEvent::Refreshed => this.keep_place(cx),
+            BrowserEvent::Reveal => this.reveal_focused(cx),
+            BrowserEvent::Refreshed => {
+                this.keep_place(cx);
+                this.see_whether_named_is_there(cx);
+            }
         })
         .detach();
         cx.subscribe(&filter, |this, filter, _: &Changed, cx| {
@@ -171,8 +253,10 @@ impl BrowserView {
             seen: Vec::new(),
             typed: TypeAhead::default(),
             going_back: None,
+            naming: None,
             left_in: Part::default(),
             columns: workspace::columns(f32::MAX),
+            is_split: false,
             has_forgotten: false,
         };
         view.moved(cx);
@@ -183,6 +267,7 @@ impl BrowserView {
     fn moved(&mut self, cx: &mut Context<Self>) {
         self.typed = TypeAhead::default();
         self.going_back = None;
+        self.stop_naming();
         self.show_address(cx);
         self.filter.update(cx, |filter, cx| filter.set_text("", cx));
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -199,6 +284,10 @@ impl BrowserView {
             Part::List => self.list_focus.clone(),
             Part::Address => self.address.focus_handle(cx),
             Part::Filter => self.filter.focus_handle(cx),
+            Part::Naming => match &self.naming {
+                Some(naming) => naming.field.focus_handle(cx),
+                None => self.list_focus.clone(),
+            },
         };
         window.focus(&part, cx);
         cx.notify();
@@ -210,6 +299,8 @@ impl BrowserView {
             Part::Address
         } else if self.filter.focus_handle(cx).is_focused(window) {
             Part::Filter
+        } else if self.is_naming(window, cx) {
+            Part::Naming
         } else {
             Part::List
         };
@@ -243,8 +334,10 @@ impl BrowserView {
     }
 
     /// Leaves out columns that have no room. Called for each frame before this is drawn.
-    pub fn set_width(&mut self, width: f32) {
+    /// `is_split` says that there is another pane beside it.
+    pub fn set_width(&mut self, width: f32, is_split: bool) {
         self.columns = workspace::columns(width);
+        self.is_split = is_split;
     }
 
     fn open_in_tab(&mut self, position: usize, cx: &mut Context<Self>) -> bool {
@@ -267,8 +360,8 @@ impl BrowserView {
             .update(cx, |address, cx| address.set_text(path, cx));
     }
 
-    fn reveal_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(position) = self.browser.read(cx).selected() {
+    fn reveal_focused(&mut self, cx: &mut Context<Self>) {
+        if let Some(position) = self.browser.read(cx).focused() {
             self.scroll
                 .scroll_to_item(position, ScrollStrategy::Nearest);
         }
@@ -317,14 +410,30 @@ impl BrowserView {
         ((height / px(ROW_HEIGHT)) as isize - 1).max(1)
     }
 
-    fn move_by(&mut self, rows: isize, cx: &mut Context<Self>) {
+    fn move_by(&mut self, rows: isize, how: Pick, cx: &mut Context<Self>) {
         self.browser
-            .update(cx, |browser, cx| browser.move_by(rows, cx));
+            .update(cx, |browser, cx| browser.move_by(rows, how, cx));
+    }
+
+    fn go(&mut self, to: To, how: Pick, cx: &mut Context<Self>) {
+        match to {
+            To::Previous => self.move_by(-1, how, cx),
+            To::Next => self.move_by(1, how, cx),
+            To::PageUp => self.move_by(-self.page(), how, cx),
+            To::PageDown => self.move_by(self.page(), how, cx),
+            To::First => self
+                .browser
+                .update(cx, |browser, cx| browser.pick(0, how, cx)),
+            To::Last => self
+                .browser
+                .update(cx, |browser, cx| browser.pick(usize::MAX, how, cx)),
+        }
     }
 
     /// Goes back to the list, where a half-typed address is of no use any more.
     fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.list_focus, cx);
+        self.stop_naming();
         self.show_address(cx);
         cx.notify();
     }
@@ -348,6 +457,10 @@ impl BrowserView {
 
     /// Takes back one thing: a half-typed address, else the filter.
     fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.naming.is_some() {
+            self.focus_list(window, cx);
+            return;
+        }
         let is_in_address = self.address.focus_handle(cx).is_focused(window);
         self.browser.update(cx, Browser::clear_notice);
         if !is_in_address {
@@ -358,9 +471,11 @@ impl BrowserView {
         self.focus_list(window, cx);
     }
 
-    /// Enter in one of the two text fields.
+    /// Enter in one of the text fields.
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
-        if self.address.focus_handle(cx).is_focused(window) {
+        if self.is_naming(window, cx) {
+            self.submit_name(window, cx);
+        } else if self.address.focus_handle(cx).is_focused(window) {
             let path = self.address.read(cx).text();
             let is_path = self
                 .browser
@@ -373,11 +488,251 @@ impl BrowserView {
         }
     }
 
+    #[cfg(test)]
+    pub fn name_field_for_tests(&self) -> Option<Entity<TextInput>> {
+        Some(self.naming.as_ref()?.field.clone())
+    }
+
+    /// What is marked in the field for a name, all it holds, and what is wrong with it.
+    #[cfg(test)]
+    pub fn naming_for_tests(&self, cx: &App) -> Option<(String, String, Option<String>)> {
+        let naming = self.naming.as_ref()?;
+        let field = naming.field.read(cx);
+        let marked = field.selected().to_owned();
+        Some((marked, field.text().to_string(), naming.problem.clone()))
+    }
+
+    /// Whether the keyboard is in the field for a new name.
+    fn is_naming(&self, window: &Window, cx: &App) -> bool {
+        let field = self.naming.as_ref().map(|naming| &naming.field);
+        field.is_some_and(|field| field.focus_handle(cx).is_focused(window))
+    }
+
+    /// Closes the field for a name. If that has the keyboard, the list gets it.
+    fn stop_naming(&mut self) {
+        if self.naming.take().is_some() {
+            self.left_in = Part::List;
+        }
+    }
+
+    fn rename(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
+        let browser = self.browser.read(cx);
+        let row = browser.focused().filter(|&row| browser.is_chosen(row));
+        let Some(entry) = row.and_then(|row| browser.entry(row)) else {
+            return;
+        };
+        let name = entry.display_name();
+        let end = match String::from_utf16_lossy(entry.extension()).len() {
+            0 => name.len(),
+            extension => name.len() - extension - 1,
+        };
+        let old = entry.name().to_vec();
+        self.start_naming(Some(old), name, end, window, cx);
+    }
+
+    fn new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
+        let browser = self.browser.read(cx);
+        let plain: Vec<u16> = text::NEW_FOLDER_NAME.encode_utf16().collect();
+        let mut names = (2..).map(|n| numbered(&plain, n, true));
+        let name = if browser.has(&plain) {
+            names.find(|name| !browser.has(name)).unwrap_or(plain)
+        } else {
+            plain
+        };
+        let name = String::from_utf16_lossy(&name);
+        let end = name.len();
+        self.start_naming(None, name, end, window, cx);
+    }
+
+    fn start_naming(
+        &mut self,
+        renamed: Option<Vec<u16>>,
+        before: String,
+        marked: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder) = self.location(cx).path().map(PathBuf::from) else {
+            self.browser.update(cx, |browser, cx| {
+                browser.show_notice(Notice::NoFolder, cx);
+            });
+            return;
+        };
+        self.browser.update(cx, Browser::clear_notice);
+        let label = if renamed.is_some() {
+            text::new_name_of(&before)
+        } else {
+            text::NEW_FOLDER.to_owned()
+        };
+        let field = cx.new(|cx| {
+            let mut field = TextInput::new(label, Role::TextInput, cx);
+            field.set_text(before.clone(), cx);
+            field.focus_part(0..marked, window, cx);
+            field
+        });
+        // What was wrong is being corrected.
+        cx.subscribe(&field, |this, field, _: &Changed, cx| {
+            if let Some(naming) = &mut this.naming
+                && naming.field == field
+            {
+                naming.problem = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        self.naming = Some(Naming {
+            renamed,
+            folder,
+            before,
+            field,
+            problem: None,
+            is_waiting: false,
+        });
+        cx.notify();
+    }
+
+    fn submit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(naming) = &mut self.naming else {
+            return;
+        };
+        let is_composing = naming
+            .field
+            .update(cx, |field, cx| field.end_composition(cx));
+        if is_composing || naming.is_waiting {
+            return;
+        }
+        let name = naming.field.read(cx).text();
+        if naming.renamed.is_some() && *name == naming.before {
+            self.focus_list(window, cx);
+            return;
+        }
+        let units: Vec<u16> = name.encode_utf16().collect();
+        if let Err(error) = check_new_name(&units) {
+            naming.problem = Some(text::name_error(error).to_owned());
+            cx.notify();
+            return;
+        }
+        naming.problem = None;
+        naming.is_waiting = true;
+        let name = name.to_string().into();
+        let folder = Location::Folder(naming.folder.clone());
+        let request = match (
+            &naming.renamed,
+            folder.child(naming.renamed.as_deref().unwrap_or(&[])),
+        ) {
+            (Some(_), Location::Folder(item)) => Request::Rename { item, name },
+            _ => Request::NewFolder {
+                parent: naming.folder.clone(),
+                name,
+            },
+        };
+        cx.emit(BrowserViewEvent::Name(request));
+        cx.notify();
+    }
+
+    /// Takes in what became of a name that was asked for.
+    pub fn named(
+        &mut self,
+        request: &Request,
+        summary: &Summary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let error = summary.failed.first().map(|failure| failure.error);
+        let error = error.or(summary.added.is_empty().then_some(OpError::Stopped));
+        let (Request::Rename { name, .. } | Request::NewFolder { name, .. }) = request else {
+            return;
+        };
+        let name = name.to_string_lossy().into_owned();
+        let Some(naming) = self.naming.as_mut().filter(|naming| naming.is_waiting) else {
+            if let Some(error) = error {
+                self.browser.update(cx, |browser, cx| {
+                    browser.show_notice(Notice::NotNamed { name, error }, cx);
+                });
+            }
+            return;
+        };
+        naming.is_waiting = false;
+        match error {
+            None => {
+                if self.is_naming(window, cx) {
+                    self.focus_list(window, cx);
+                } else {
+                    self.stop_naming();
+                }
+                let added = summary.added.iter();
+                let names: HashSet<_> = added
+                    .map(|path| Location::Folder(path.clone()).name())
+                    .collect();
+                self.browser
+                    .update(cx, |browser, cx| browser.choose_names(names, cx));
+            }
+            Some(error) => naming.problem = Some(text::op_error(error)),
+        }
+        cx.notify();
+    }
+
+    /// Closes the field when what should get the name is gone.
+    fn see_whether_named_is_there(&mut self, cx: &mut Context<Self>) {
+        let Some(naming) = &self.naming else {
+            return;
+        };
+        let browser = self.browser.read(cx);
+        let old = naming.renamed.as_deref();
+        // While it gets its new name, it does not have the old one any more.
+        if naming.is_waiting || old.is_none_or(|old| browser.has(old)) {
+            return;
+        }
+        let name = naming.before.clone();
+        self.stop_naming();
+        self.browser.update(cx, |browser, cx| {
+            browser.show_notice(Notice::Gone { name }, cx);
+        });
+    }
+
+    /// The field for a name, above the list so that no scrolling and no refresh moves it.
+    fn name_field(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let naming = self.naming.as_ref()?;
+        let theme = Theme::of(cx);
+        let label = match naming.renamed {
+            Some(_) => text::new_name_of(&naming.before),
+            None => text::NEW_FOLDER.to_owned(),
+        };
+        let (line, color) = match &naming.problem {
+            Some(problem) => (problem.clone(), theme.error),
+            None => (text::NAMING_HINT.to_owned(), theme.muted),
+        };
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .bg(theme.bar)
+                .border_b_1()
+                .border_color(theme.border)
+                .child(div().truncate().child(label))
+                .child(naming.field.clone())
+                .child(
+                    div()
+                        .id("naming")
+                        .role(Role::Status)
+                        .aria_label(line.clone())
+                        .text_color(color)
+                        .child(line),
+                ),
+        )
+    }
+
     fn leave_for_list(&mut self, _: &LeaveForList, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_naming(window, cx) {
+            return;
+        }
         self.focus_list(window, cx);
         self.browser.update(cx, |browser, cx| {
-            if browser.selected().is_none() {
-                browser.select(0, cx);
+            if !browser.has_chosen() {
+                browser.select(browser.focused().unwrap_or(0), cx);
             }
         });
     }
@@ -400,27 +755,26 @@ impl BrowserView {
         cx: &mut Context<Self>,
         act: fn(&mut Browser, &mut Context<Browser>),
     ) -> impl IntoElement + use<> {
-        let theme = Theme::of(cx);
-        div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label)
-            .size(px(30.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(4.0))
-            .font_family(ICONS)
-            .text_color(if is_enabled { theme.text } else { theme.border })
-            .when(is_enabled, |button| {
-                button
-                    .hover(|button| button.bg(theme.hovered))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.browser.update(cx, act);
-                    }))
-            })
-            .child(icon)
+        icon_button(id, icon, label, is_enabled, cx).when(is_enabled, |button| {
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                this.browser.update(cx, act);
+            }))
+        })
+    }
+
+    /// A button for what is chosen here and the other pane.
+    fn across(
+        &self,
+        id: &'static str,
+        icon: &'static str,
+        label: &'static str,
+        action: Box<dyn Action>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let is_chosen = self.browser.read(cx).has_chosen();
+        icon_button(id, icon, label, is_chosen, cx).when(is_chosen, |button| {
+            button.on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+        })
     }
 
     fn bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -453,6 +807,22 @@ impl BrowserView {
                 Browser::forward,
             ))
             .child(self.button("up", ICON_UP, text::UP, can_go_up, cx, Browser::up))
+            .when(self.is_split, |bar| {
+                bar.child(self.across(
+                    "copy across",
+                    ICON_COPY,
+                    text::COPY_ACROSS,
+                    Box::new(CopyAcross),
+                    cx,
+                ))
+                .child(self.across(
+                    "move across",
+                    ICON_MOVE,
+                    text::MOVE_ACROSS,
+                    Box::new(MoveAcross),
+                    cx,
+                ))
+            })
             .child(
                 div()
                     .id("address")
@@ -533,7 +903,8 @@ impl BrowserView {
         let browser = self.browser.read(cx);
         let entry = browser.entry(position)?;
         let count = browser.len();
-        let is_selected = browser.selected() == Some(position);
+        let is_chosen = browser.is_chosen(position);
+        let is_here = browser.focused() == Some(position);
         let name = entry.display_name();
         let kind = text::kind(&entry);
         let mark = text::mark(&entry);
@@ -588,30 +959,43 @@ impl BrowserView {
             .aria_label(label)
             .aria_position_in_set(position + 1)
             .aria_size_of_set(count)
-            .aria_selected(is_selected)
-            .when(is_selected, |row| row.aria_active_descendant())
+            .aria_selected(is_chosen)
+            .when(is_here, |row| row.aria_active_descendant())
             .h(px(ROW_HEIGHT))
             .w_full()
             .flex()
             .items_center()
             .px_3()
-            .when(is_selected, |row| {
+            .when(is_chosen, |row| {
                 row.bg(if is_focused {
                     theme.selected
                 } else {
                     theme.selected_inactive
                 })
             })
-            .when(!is_selected, |row| row.hover(|row| row.bg(theme.hovered)))
+            .when(!is_chosen, |row| row.hover(|row| row.bg(theme.hovered)))
+            // Without a color of its own, one has to see where the keyboard is.
+            .when(is_here && is_focused && !is_chosen, |row| {
+                row.border_1().border_color(theme.accent)
+            })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.focus_list(window, cx);
                 this.browser.update(cx, |browser, cx| {
                     // The first click selected the row; a list that changed in between
                     // must not open something else.
-                    if event.click_count() == 2 && browser.selected() == Some(position) {
-                        browser.open_selected(cx);
+                    let held = event.modifiers();
+                    let how = match (held.shift, held.control) {
+                        (true, _) => Pick::Extend,
+                        (false, true) => Pick::Toggle,
+                        (false, false) => Pick::Only,
+                    };
+                    if how == Pick::Only
+                        && event.click_count() == 2
+                        && browser.focused() == Some(position)
+                    {
+                        browser.open_focused(cx);
                     } else {
-                        browser.select(position, cx);
+                        browser.pick(position, how, cx);
                     }
                 });
             }))
@@ -722,24 +1106,24 @@ impl BrowserView {
             .aria_label(text::FILES)
             .key_context("List")
             .track_focus(&self.list_focus)
-            .on_action(cx.listener(|this, _: &Previous, _, cx| this.move_by(-1, cx)))
-            .on_action(cx.listener(|this, _: &Next, _, cx| this.move_by(1, cx)))
-            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.move_by(-this.page(), cx)))
-            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.move_by(this.page(), cx)))
-            .on_action(cx.listener(|this, _: &First, _, cx| {
-                this.browser.update(cx, |browser, cx| browser.select(0, cx));
+            .on_action(cx.listener(|this, go: &Go, _, cx| this.go(go.0, go.1, cx)))
+            .on_action(cx.listener(|this, _: &ToggleChosen, _, cx| {
+                this.browser.update(cx, |browser, cx| {
+                    if let Some(position) = browser.focused() {
+                        browser.pick(position, Pick::Toggle, cx);
+                    }
+                });
             }))
-            .on_action(cx.listener(|this, _: &Last, _, cx| {
-                this.browser
-                    .update(cx, |browser, cx| browser.select(usize::MAX, cx));
+            .on_action(cx.listener(|this, _: &ChooseAll, _, cx| {
+                this.browser.update(cx, Browser::choose_all);
             }))
             .on_action(cx.listener(|this, _: &Open, _, cx| {
-                this.browser.update(cx, Browser::open_selected);
+                this.browser.update(cx, Browser::open_focused);
             }))
             .on_action(cx.listener(|this, _: &OpenInTab, _, cx| {
-                let selected = this.browser.read(cx).selected();
+                let selected = this.browser.read(cx).focused();
                 if !selected.is_some_and(|position| this.open_in_tab(position, cx)) {
-                    this.browser.update(cx, Browser::open_selected);
+                    this.browser.update(cx, Browser::open_focused);
                 }
             }))
             .on_action(cx.listener(Self::backspace_in_list))
@@ -774,6 +1158,7 @@ impl BrowserView {
                     total: browser.total(),
                     hidden: browser.hidden(),
                     is_filtered: browser.is_filtered(),
+                    chosen: browser.chosen_total(),
                 };
                 (text::status(browser.status(), counts), theme.muted)
             }
@@ -833,6 +1218,8 @@ impl Render for BrowserView {
             .on_action(cx.listener(Self::escape))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::leave_for_list))
+            .on_action(cx.listener(Self::rename))
+            .on_action(cx.listener(Self::new_folder))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(move |this, _, _, cx| back(this, cx)),
@@ -843,6 +1230,7 @@ impl Render for BrowserView {
             )
             .child(self.bar(cx))
             .child(self.columns(cx))
+            .children(self.name_field(cx))
             .child(self.list(window, cx))
             .child(self.status_line(cx))
     }
@@ -947,9 +1335,10 @@ mod tests {
     use std::time::Instant;
 
     use fm_core::Collation;
+    use fm_engine::ops::Jobs;
     use fm_engine::{Change, DateText, Lister, OpenError, Opener, Watcher};
-    use fm_testkit::{Answer, FakeIcons, FakeSource, FakeWatch, folder};
-    use gpui::{TestAppContext, VisualTestContext};
+    use fm_testkit::{Answer, FakeClipboard, FakeDisk, FakeIcons, FakeSource, FakeWatch, folder};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
 
     use super::*;
     use crate::browser::Status;
@@ -998,6 +1387,8 @@ mod tests {
                 opener: Arc::new(Plain),
                 dates: Arc::new(Plain),
                 icons: icons.clone(),
+                jobs: Jobs::new(Arc::new(FakeDisk::new()), Arc::new(FakeDisk::new())),
+                clipboard: Arc::new(FakeClipboard::default()),
             };
             let (view, cx) = cx.add_window_view(|window, cx| {
                 let icons = cx.new(|cx| IconCache::new(Arc::clone(&services.icons), cx));
@@ -1038,10 +1429,19 @@ mod tests {
             self.ready();
         }
 
-        fn selected(&mut self) -> Option<String> {
+        fn focused(&mut self) -> Option<String> {
             self.read(|view, cx| {
                 let browser = view.browser.read(cx);
-                Some(browser.entry(browser.selected()?)?.display_name())
+                Some(browser.entry(browser.focused()?)?.display_name())
+            })
+        }
+
+        fn chosen(&mut self) -> Vec<usize> {
+            self.read(|view, cx| {
+                let browser = view.browser.read(cx);
+                (0..browser.len())
+                    .filter(|&position| browser.is_chosen(position))
+                    .collect()
             })
         }
 
@@ -1064,21 +1464,50 @@ mod tests {
         let mut test = Test::new(cx);
         assert_eq!(test.names(), ["Ảnh", "báo cáo.txt", "bảng.txt", "z"]);
         test.keys("down");
-        assert_eq!(test.selected().as_deref(), Some("Ảnh"));
+        assert_eq!(test.focused().as_deref(), Some("Ảnh"));
         test.keys("end");
-        assert_eq!(test.selected().as_deref(), Some("z"));
+        assert_eq!(test.focused().as_deref(), Some("z"));
         test.keys("home enter");
         assert_eq!(test.names(), ["1.jpg"]);
         assert_eq!(test.address(), r"C:\Ảnh");
 
         test.keys("alt-up");
-        assert_eq!(test.selected().as_deref(), Some("Ảnh"));
+        assert_eq!(test.focused().as_deref(), Some("Ảnh"));
         test.keys("alt-left");
         assert_eq!(test.names(), ["1.jpg"]);
         test.keys("alt-right");
         assert_eq!(test.address(), r"C:\");
         test.keys("backspace");
         assert_eq!(test.names(), ["1.jpg"]);
+    }
+
+    #[gpui::test]
+    fn several_rows_can_be_chosen(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        for (keys, chosen) in [
+            ("home shift-down", vec![0, 1]),
+            ("shift-end", vec![0, 1, 2, 3]),
+            ("shift-up", vec![0, 1, 2]),
+            ("ctrl-down", vec![0, 1, 2]),
+            ("ctrl-home ctrl-space", vec![1, 2]),
+            ("down", vec![1]),
+            ("ctrl-a", vec![0, 1, 2, 3]),
+            ("ctrl-f ctrl-a", vec![0, 1, 2, 3]),
+        ] {
+            test.keys(keys);
+            assert_eq!(test.chosen(), chosen, "{keys}");
+        }
+
+        let mut click = |row: usize, modifiers: Modifiers| {
+            let list = test.read(|view, _| view.scroll.0.borrow().base_handle.bounds());
+            let at = list.origin + point(px(40.0), px((row as f32 + 0.5) * ROW_HEIGHT));
+            test.cx.simulate_click(at, modifiers);
+            test.chosen()
+        };
+        assert_eq!(click(1, Modifiers::none()), [1]);
+        assert_eq!(click(3, Modifiers::control()), [1, 3]);
+        assert_eq!(click(1, Modifiers::control()), [3]);
+        assert_eq!(click(2, Modifiers::shift()), [1, 2]);
     }
 
     #[gpui::test]
@@ -1091,10 +1520,10 @@ mod tests {
 
         // Enter goes to the list and the first match.
         test.keys("enter");
-        assert_eq!(test.selected().as_deref(), Some("báo cáo.txt"));
+        assert_eq!(test.focused().as_deref(), Some("báo cáo.txt"));
         test.keys("escape");
         assert_eq!(test.names().len(), 4);
-        assert_eq!(test.selected().as_deref(), Some("báo cáo.txt"));
+        assert_eq!(test.focused().as_deref(), Some("báo cáo.txt"));
         assert_eq!(test.read(|view, cx| view.filter.read(cx).text()), "");
 
         test.keys("ctrl-f");
@@ -1103,7 +1532,7 @@ mod tests {
         test.keys("escape");
         test.keys("down");
         assert_eq!(test.names().len(), 4);
-        assert_eq!(test.selected().as_deref(), Some("bảng.txt"));
+        assert_eq!(test.focused().as_deref(), Some("bảng.txt"));
     }
 
     #[gpui::test]
@@ -1128,7 +1557,7 @@ mod tests {
 
         // The list has the keyboard again.
         test.keys("down");
-        assert_eq!(test.selected().as_deref(), Some("1.jpg"));
+        assert_eq!(test.focused().as_deref(), Some("1.jpg"));
 
         // A path that is none stays there to be corrected.
         test.keys("ctrl-l");
@@ -1143,11 +1572,11 @@ mod tests {
     fn typing_in_the_list_jumps_to_a_name(cx: &mut TestAppContext) {
         let mut test = Test::new(cx);
         test.cx.simulate_input("ban");
-        assert_eq!(test.selected().as_deref(), Some("bảng.txt"));
+        assert_eq!(test.focused().as_deref(), Some("bảng.txt"));
         // While typing, Backspace takes back a letter instead of leaving the folder.
         test.keys("backspace");
         assert_eq!(test.address(), r"C:\");
-        assert_eq!(test.selected().as_deref(), Some("bảng.txt"));
+        assert_eq!(test.focused().as_deref(), Some("bảng.txt"));
     }
 
     /// UniKey types "dd" as d, Backspace, đ. Its Backspace must not leave the folder, no
@@ -1163,7 +1592,7 @@ mod tests {
         test.cx.executor().advance_clock(Duration::from_secs(3));
         test.ready();
         assert_eq!(test.address(), r"C:\");
-        assert_eq!(test.selected().as_deref(), Some("bảng.txt"));
+        assert_eq!(test.focused().as_deref(), Some("bảng.txt"));
 
         // Without a letter right behind it, Backspace means back.
         test.cx.simulate_keystrokes("backspace");
@@ -1181,11 +1610,11 @@ mod tests {
         test.cx.simulate_input("d");
         test.keys("backspace");
         test.cx.simulate_input("đ");
-        assert_eq!(test.selected().as_deref(), Some("Đồng A"));
+        assert_eq!(test.focused().as_deref(), Some("Đồng A"));
 
         // The same letter again goes on to the next name.
         test.cx.simulate_input("đ");
-        assert_eq!(test.selected().as_deref(), Some("Đồng B"));
+        assert_eq!(test.focused().as_deref(), Some("Đồng B"));
     }
 
     #[gpui::test]
@@ -1223,7 +1652,7 @@ mod tests {
         test.keys("f5");
         test.keys("up down pageup pagedown home end enter a");
         assert_eq!(test.names(), [""; 0]);
-        assert_eq!(test.selected(), None);
+        assert_eq!(test.focused(), None);
     }
 
     #[gpui::test]

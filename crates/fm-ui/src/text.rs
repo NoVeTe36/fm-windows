@@ -1,7 +1,10 @@
 //! Every word a person reads in the window.
 
-use fm_core::{DriveKind, Entry, SortBy};
-use fm_engine::{ListError, OpenError};
+use std::path::{Path, PathBuf};
+
+use fm_core::{DriveKind, Entry, NameError, SortBy};
+use fm_engine::ops::{Facts, Failure, Kind, OpError, Progress, Question, Reply, Request, Summary};
+use fm_engine::{ClipError, ListError, OpenError};
 
 use crate::browser::{Notice, Status};
 
@@ -17,6 +20,20 @@ pub const TABS: &str = "Các tab";
 pub const NEW_TAB: &str = "Mở tab mới";
 pub const DIVIDER: &str = "Vạch chia hai khung";
 pub const NO_MATCH: &str = "Không có tên nào khớp";
+pub const COPY_ACROSS: &str = "Chép sang khung kia";
+pub const MOVE_ACROSS: &str = "Chuyển sang khung kia";
+pub const NEW_FOLDER: &str = "Tên thư mục mới";
+/// What a new folder is called unless a person says something else.
+pub const NEW_FOLDER_NAME: &str = "Thư mục mới";
+pub const NAMING_HINT: &str = "Enter để xong, Esc để thôi";
+pub const JOBS: &str = "Các tác vụ";
+pub const PAUSE: &str = "Tạm dừng";
+pub const RESUME: &str = "Chạy tiếp";
+pub const STOP: &str = "Hủy";
+pub const CLOSE: &str = "Đóng";
+pub const SHOW_ERRORS: &str = "Xem lỗi";
+pub const RETRY: &str = "Thử lại mục lỗi";
+pub const FOR_ALL: &str = "Làm vậy với mọi trường hợp giống thế này trong tác vụ";
 
 pub fn close_tab(name: &str) -> String {
     format!("Đóng tab {name}")
@@ -106,6 +123,8 @@ pub struct Counts {
     pub total: usize,
     pub hidden: usize,
     pub is_filtered: bool,
+    /// How many are chosen, and their size when that is known.
+    pub chosen: (usize, Option<u64>),
 }
 
 pub fn status(status: Status, counts: Counts) -> String {
@@ -125,6 +144,17 @@ pub fn status(status: Status, counts: Counts) -> String {
     text.push_str(" mục");
     if counts.hidden > 0 {
         text.push_str(&format!(", {} mục đang ẩn", count(counts.hidden as u64)));
+    }
+    match counts.chosen {
+        (0, _) => {}
+        (chosen, None) => text.push_str(&format!(", đã chọn {}", count(chosen as u64))),
+        (chosen, Some(bytes)) => {
+            text.push_str(&format!(
+                ", đã chọn {}, {}",
+                count(chosen as u64),
+                size(bytes)
+            ));
+        }
     }
     text
 }
@@ -156,6 +186,347 @@ pub fn notice(notice: &Notice) -> String {
             };
             format!("Không mở được {name}: {reason}")
         }
+        Notice::NoOtherPane => "Chưa có khung thứ hai. Bấm Ctrl+\\ để mở".to_owned(),
+        Notice::Gone { name } => format!("{name} không còn ở đó nên không đổi tên nữa"),
+        Notice::NotNamed { name, error } => {
+            format!("Không đặt được tên {name}: {}", op_error(*error))
+        }
+        Notice::NoFolder => "Hãy mở một ổ đĩa trước, trang này không chứa file".to_owned(),
+        Notice::NothingToPaste => "Clipboard không có file nào để dán".to_owned(),
+        Notice::Clipboard(error) => match error {
+            ClipError::Busy => "Ứng dụng khác đang giữ clipboard, hãy thử lại".to_owned(),
+            ClipError::Broken => "Danh sách file trên clipboard bị hỏng".to_owned(),
+            ClipError::Other { code } => {
+                format!("Không dùng được clipboard, Windows báo lỗi {code}")
+            }
+        },
+    }
+}
+
+/// The last part of a path, or all of it for a drive.
+pub fn name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
+fn items(paths: &[PathBuf]) -> String {
+    match paths {
+        [one] => name(one),
+        many => format!("{} mục", count(many.len() as u64)),
+    }
+}
+
+/// What a job does.
+pub fn job(request: &Request) -> String {
+    match request {
+        Request::Copy { items: what, to } => {
+            format!("Chép {} sang {}", items(what), to.display())
+        }
+        Request::Move { items: what, to } => {
+            format!("Chuyển {} sang {}", items(what), to.display())
+        }
+        Request::Recycle { items: what } => format!("Bỏ {} vào Thùng rác", items(what)),
+        Request::Erase { items: what } => format!("Xóa hẳn {}", items(what)),
+        Request::Rename { item, name: to } => {
+            format!("Đổi tên {} thành {}", name(item), to.to_string_lossy())
+        }
+        Request::NewFolder { name, .. } => {
+            format!("Tạo thư mục {}", name.to_string_lossy())
+        }
+    }
+}
+
+pub fn not_started(request: &Request) -> String {
+    format!("Windows không cho chạy: {}", job(request))
+}
+
+/// How far a job is: percent, if that can be said, and words.
+pub fn progress(progress: &Progress, is_paused: bool, is_stopping: bool) -> (Option<u8>, String) {
+    let Progress {
+        files_done,
+        files,
+        bytes_done,
+        bytes,
+        ..
+    } = *progress;
+    let (done, all) = if bytes > 0 {
+        (bytes_done, bytes)
+    } else {
+        (files_done, files)
+    };
+    let percent = (!progress.is_counting && all > 0)
+        // At most 100, so it fits.
+        .then(|| (u128::from(done.min(all)) * 100 / u128::from(all)) as u8);
+    let line = if is_stopping {
+        "Đang dừng".to_owned()
+    } else if progress.is_waiting {
+        "Chờ tác vụ trước".to_owned()
+    } else if progress.is_counting {
+        format!("Đang đếm, {} file", count(files))
+    } else if let Some(percent) = percent {
+        let amount = if bytes > 0 {
+            format!("{} / {}", size(bytes_done.min(bytes)), size(bytes))
+        } else {
+            format!("{} / {} mục", count(files_done), count(files))
+        };
+        format!("{percent}%, {amount}")
+    } else {
+        "Đang bắt đầu".to_owned()
+    };
+    if is_paused && !is_stopping {
+        return (percent, format!("Đang nghỉ, {line}"));
+    }
+    (percent, line)
+}
+
+/// How a job went.
+pub fn ended(request: &Request, summary: &Summary) -> String {
+    let number = |number: usize| count(number as u64);
+    let done = number(summary.done);
+    let mut line = match request {
+        _ if summary.done == 0 && summary.is_cancelled => format!("Đã dừng: {}", job(request)),
+        _ if summary.done == 0 && summary.failed.is_empty() && summary.skipped > 0 => {
+            format!("Không có gì thay đổi: {}", job(request))
+        }
+        _ if summary.done == 0 && summary.failed.is_empty() => format!("Đã xong: {}", job(request)),
+        _ if summary.done == 0 => format!("Không làm được: {}", job(request)),
+        Request::Copy { to, .. } => format!("Đã chép {done} mục sang {}", to.display()),
+        Request::Move { to, .. } => format!("Đã chuyển {done} mục sang {}", to.display()),
+        Request::Recycle { .. } => format!("Đã bỏ {done} mục vào Thùng rác"),
+        Request::Erase { .. } => format!("Đã xóa hẳn {done} mục"),
+        Request::Rename { .. } | Request::NewFolder { .. } => format!("Đã xong: {}", job(request)),
+    };
+    if summary.done > 0 && summary.is_cancelled {
+        line.push_str(" rồi dừng");
+    }
+    for (how_many, what) in [
+        (summary.failed.len(), "mục lỗi"),
+        (summary.skipped, "mục bỏ qua"),
+        (summary.erased, "mục đã bị Windows xóa hẳn"),
+        (summary.lost_streams, "bản chép thiếu dữ liệu đi kèm"),
+        (summary.left_behind.len(), "file tạm còn sót"),
+    ] {
+        if how_many > 0 {
+            line.push_str(&format!(", {} {what}", number(how_many)));
+        }
+    }
+    line
+}
+
+pub fn new_name_of(name: &str) -> String {
+    format!("Tên mới của {name}")
+}
+
+pub fn name_error(error: NameError) -> &'static str {
+    match error {
+        NameError::Empty => "Hãy gõ một tên",
+        NameError::TooLong => "Tên dài quá 255 ký tự",
+        NameError::BadCharacter => "Tên không được có các ký tự < > : \" / \\ | ? *",
+        NameError::BadEnd => "Tên không được kết thúc bằng dấu chấm hoặc dấu cách",
+        NameError::Device => "Windows giữ tên này cho thiết bị",
+    }
+}
+
+pub fn op_error(error: OpError) -> String {
+    match error {
+        OpError::NotFound => "không còn ở đó",
+        OpError::Exists => "tên này đã có",
+        OpError::Changed => "đã bị thay đổi trong lúc làm",
+        OpError::AccessDenied => "bạn không có quyền",
+        OpError::InUse => "chương trình khác đang dùng",
+        OpError::DiskFull => "ổ đĩa đã đầy",
+        OpError::Disconnected => "ổ đĩa hoặc máy chủ không trả lời",
+        OpError::OtherVolume => "nơi đến nằm trên ổ khác",
+        OpError::TooLarge => "file quá lớn đối với ổ đích",
+        OpError::NameNotAllowed => "Windows không cho đặt tên này",
+        OpError::IntoItself => "không thể đưa thư mục vào chính nó",
+        OpError::NotEmpty => "thư mục chưa trống",
+        OpError::NotSupported => "ổ đĩa không làm được việc này",
+        OpError::Stopped => "đã dừng",
+        OpError::Other { code } => return format!("Windows báo lỗi {code}"),
+    }
+    .to_owned()
+}
+
+/// Something to decide, in words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prompt {
+    pub title: String,
+    pub lines: Vec<String>,
+    /// The first one is the harmless one.
+    pub buttons: Vec<Choice>,
+    /// Whether the answer can stand for others like it.
+    pub can_repeat: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub label: &'static str,
+    /// Something is gone afterwards.
+    pub is_dangerous: bool,
+}
+
+impl Choice {
+    fn safe(label: &'static str) -> Self {
+        Self {
+            label,
+            is_dangerous: false,
+        }
+    }
+
+    fn dangerous(label: &'static str) -> Self {
+        Self {
+            label,
+            is_dangerous: true,
+        }
+    }
+}
+
+impl Prompt {
+    /// Everything there is to read before deciding.
+    pub fn whole(&self) -> String {
+        let mut whole = self.title.clone();
+        for line in &self.lines {
+            whole.push_str(". ");
+            whole.push_str(line);
+        }
+        whole
+    }
+}
+
+/// One question of a job, with a button for each of its replies.
+pub fn question(question: &Question, date: impl Fn(i64) -> String) -> Prompt {
+    let (title, lines) = match question {
+        Question::SameName {
+            from,
+            ours,
+            to,
+            theirs,
+        } => {
+            let folder = to.parent().unwrap_or(to).display();
+            let what = |facts: &Facts| match facts.kind {
+                Kind::File => format!("{}, sửa {}", size(facts.size), date(facts.modified)),
+                Kind::Folder => "thư mục".to_owned(),
+                _ => "liên kết".to_owned(),
+            };
+            let mut lines = vec![
+                format!("Đang có ở đó: {}", what(theirs)),
+                format!("Đưa đến từ {}: {}", from.display(), what(ours)),
+            ];
+            if question.replies().contains(&Reply::Merge) {
+                lines.push("Nếu gộp, file trùng tên bên trong vẫn được hỏi riêng".to_owned());
+            }
+            (format!("{} đã có trong {folder}", name(to)), lines)
+        }
+        Question::LosesStreams { item } => (
+            format!("Chuyển {} sẽ làm mất dữ liệu đi kèm", name(item)),
+            vec![
+                "Bản ở nơi đến không giữ được thông tin mà chương trình lưu kèm. Nội dung chính \
+                 vẫn đủ"
+                    .to_owned(),
+                item.display().to_string(),
+            ],
+        ),
+        Question::Erase {
+            items: what,
+            instead_of_recycling,
+        } => {
+            const NAMED: usize = 5;
+            let mut lines = Vec::new();
+            if *instead_of_recycling {
+                lines.push("Thùng rác không nhận được, nên chỉ có thể xóa hẳn".to_owned());
+            }
+            lines.push("Xóa hẳn rồi thì không lấy lại được".to_owned());
+            if what.len() > 1 {
+                lines.extend(what.iter().take(NAMED).map(|item| name(item)));
+                if what.len() > NAMED {
+                    lines.push(more(what.len() - NAMED));
+                }
+            }
+            (format!("Xóa hẳn {}?", items(what)), lines)
+        }
+        Question::NoSpace { needed, free } => (
+            "Nơi đến không đủ chỗ".to_owned(),
+            vec![format!(
+                "Cần {}, chỉ còn trống {}",
+                size(*needed),
+                size(*free)
+            )],
+        ),
+        Question::Stuck { at, error } => (
+            match error {
+                OpError::DiskFull => "Ổ đĩa đã đầy".to_owned(),
+                OpError::Disconnected => "Ổ đĩa hoặc máy chủ không trả lời".to_owned(),
+                other => format!("Không làm tiếp được: {}", op_error(*other)),
+            },
+            vec![
+                format!("Đang dừng ở {}", at.display()),
+                "Khắc phục xong thì bấm Thử lại, tác vụ sẽ làm tiếp từ đây".to_owned(),
+            ],
+        ),
+    };
+    Prompt {
+        title,
+        lines,
+        buttons: question
+            .replies()
+            .iter()
+            .map(|&reply| choice(question, reply))
+            .collect(),
+        can_repeat: question.can_repeat(),
+    }
+}
+
+fn choice(question: &Question, reply: Reply) -> Choice {
+    match (reply, question) {
+        (Reply::KeepBoth, _) => Choice::safe("Giữ cả hai"),
+        (Reply::Skip, _) => Choice::safe("Bỏ qua"),
+        (Reply::Replace, _) => Choice::dangerous("Thay thế"),
+        (Reply::Merge, _) => Choice::safe("Gộp"),
+        (Reply::Erase, _) => Choice::dangerous("Xóa hẳn"),
+        (Reply::GoOn, Question::LosesStreams { .. }) => Choice::dangerous("Vẫn chuyển"),
+        (Reply::GoOn, _) => Choice::safe("Vẫn chép"),
+        (Reply::Retry, _) => Choice::safe("Thử lại"),
+        (Reply::Cancel, Question::Erase { .. }) => Choice::safe("Không xóa"),
+        (Reply::Cancel, Question::NoSpace { .. }) => Choice::safe("Không chép"),
+        (Reply::Cancel, _) => Choice::safe("Dừng tác vụ"),
+    }
+}
+
+fn more(how_many: usize) -> String {
+    format!("và {} mục khác", count(how_many as u64))
+}
+
+/// Before the window closes on running jobs.
+pub fn closing(running: usize) -> Prompt {
+    Prompt {
+        title: format!("Còn {} tác vụ đang chạy", count(running as u64)),
+        lines: vec!["Nếu dừng, file dở được dọn đi và file đã xong được giữ lại".to_owned()],
+        buttons: vec![Choice::safe("Để chạy tiếp"), Choice::safe("Dừng và đóng")],
+        can_repeat: false,
+    }
+}
+
+/// Everything that went wrong in a job.
+pub fn errors(summary: &Summary) -> Prompt {
+    /// More than anyone reads, and few enough to draw.
+    const SHOWN: usize = 200;
+    let failed = summary
+        .failed
+        .iter()
+        .map(|Failure { item, error, .. }| format!("{}: {}", item.display(), op_error(*error)));
+    let left = summary.left_behind.iter();
+    let left = left.map(|file| format!("File tạm còn sót: {}", file.display()));
+    let mut lines: Vec<_> = failed.chain(left).take(SHOWN).collect();
+    let total = summary.failed.len() + summary.left_behind.len();
+    if total > SHOWN {
+        lines.push(more(total - SHOWN));
+    }
+    Prompt {
+        title: format!("{} mục có lỗi", count(total as u64)),
+        lines,
+        buttons: vec![Choice::safe(CLOSE)],
+        can_repeat: false,
     }
 }
 
@@ -202,6 +573,7 @@ mod tests {
             total: 1240,
             hidden: 6,
             is_filtered: false,
+            chosen: (0, Some(0)),
         };
         assert_eq!(status(Status::Ready, ready), "1.234 mục, 6 mục đang ẩn");
         let filtered = Counts {
@@ -218,12 +590,191 @@ mod tests {
             total: 5,
             hidden: 0,
             is_filtered: false,
+            chosen: (0, Some(0)),
         };
         assert_eq!(status(Status::Ready, whole), "5 mục");
+        for (chosen, expected) in [
+            ((2, Some(2048)), "5 mục, đã chọn 2, 2 KB"),
+            ((3, None), "5 mục, đã chọn 3"),
+        ] {
+            let counts = Counts { chosen, ..whole };
+            assert_eq!(status(Status::Ready, counts), expected);
+        }
         assert_eq!(status(Status::Loading, whole), "Đang đọc, 5 mục");
         assert_eq!(
             status(Status::Outdated(ListError::Unreachable), whole),
             "Mất kết nối, danh sách cũ, 5 mục"
         );
+    }
+
+    #[test]
+    fn progress_says_what_is_known() {
+        let copy = Progress {
+            files_done: 3,
+            files: 10,
+            bytes_done: 1536,
+            bytes: 4096,
+            ..Progress::default()
+        };
+        let delete = Progress {
+            bytes_done: 0,
+            bytes: 0,
+            ..copy
+        };
+        // A file that grew while it was copied.
+        let grown = Progress {
+            bytes_done: 5000,
+            ..copy
+        };
+        let counting = Progress {
+            is_counting: true,
+            ..copy
+        };
+        let waiting = Progress {
+            is_waiting: true,
+            ..Progress::default()
+        };
+        for (now, is_paused, is_stopping, percent, line) in [
+            (copy, false, false, Some(37), "37%, 1,5 KB / 4 KB"),
+            (copy, true, false, Some(37), "Đang nghỉ, 37%, 1,5 KB / 4 KB"),
+            (copy, true, true, Some(37), "Đang dừng"),
+            (delete, false, false, Some(30), "30%, 3 / 10 mục"),
+            (grown, false, false, Some(100), "100%, 4 KB / 4 KB"),
+            (counting, false, false, None, "Đang đếm, 10 file"),
+            (waiting, false, false, None, "Chờ tác vụ trước"),
+            (Progress::default(), false, false, None, "Đang bắt đầu"),
+        ] {
+            assert_eq!(
+                progress(&now, is_paused, is_stopping),
+                (percent, line.to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_job_hides_nothing() {
+        let copy = Request::Copy {
+            items: vec![r"C:\a".into(), r"C:\b".into()],
+            to: r"D:\Ảnh".into(),
+        };
+        let recycle = Request::Recycle {
+            items: vec![r"C:\a.txt".into()],
+        };
+        let failure = Failure {
+            item: r"C:\a".into(),
+            to: None,
+            error: OpError::InUse,
+        };
+        let summary = Summary::default;
+        for (request, summary, expected) in [
+            (
+                &copy,
+                Summary {
+                    done: 1204,
+                    ..summary()
+                },
+                r"Đã chép 1.204 mục sang D:\Ảnh",
+            ),
+            (
+                &copy,
+                Summary {
+                    done: 98,
+                    skipped: 1,
+                    lost_streams: 3,
+                    failed: vec![failure.clone(), failure.clone()],
+                    left_behind: vec![r"D:\x.tmp".into()],
+                    is_cancelled: true,
+                    ..summary()
+                },
+                "Đã chép 98 mục sang D:\\Ảnh rồi dừng, 2 mục lỗi, 1 mục bỏ qua, \
+                 3 bản chép thiếu dữ liệu đi kèm, 1 file tạm còn sót",
+            ),
+            // Two empty folders, for which there is nothing to count.
+            (&copy, summary(), r"Đã xong: Chép 2 mục sang D:\Ảnh"),
+            (
+                &recycle,
+                Summary {
+                    erased: 1,
+                    ..summary()
+                },
+                "Đã xong: Bỏ a.txt vào Thùng rác, 1 mục đã bị Windows xóa hẳn",
+            ),
+            (
+                &recycle,
+                Summary {
+                    failed: vec![failure],
+                    ..summary()
+                },
+                "Không làm được: Bỏ a.txt vào Thùng rác, 1 mục lỗi",
+            ),
+        ] {
+            assert_eq!(ended(request, &summary), expected);
+        }
+    }
+
+    #[test]
+    fn questions_say_what_is_at_stake() {
+        let file = |size| Facts {
+            id: None,
+            kind: Kind::File,
+            size,
+            modified: 7,
+            attributes: 0,
+        };
+        let same_name = Question::SameName {
+            from: r"C:\a.txt".into(),
+            ours: file(2048),
+            to: r"D:\Ảnh\a.txt".into(),
+            theirs: file(1024),
+        };
+        let prompt = question(&same_name, |date| format!("ngày {date}"));
+        assert_eq!(prompt.title, r"a.txt đã có trong D:\Ảnh");
+        assert_eq!(
+            prompt.lines,
+            [
+                "Đang có ở đó: 1 KB, sửa ngày 7",
+                r"Đưa đến từ C:\a.txt: 2 KB, sửa ngày 7"
+            ]
+        );
+        let erase = Question::Erase {
+            items: (0..7).map(|ix| format!(r"C:\{ix}").into()).collect(),
+            instead_of_recycling: true,
+        };
+        let prompt = question(&erase, |_| String::new());
+        assert_eq!(prompt.title, "Xóa hẳn 7 mục?");
+        assert_eq!(prompt.lines.len(), 8);
+        assert_eq!(prompt.lines[7], "và 2 mục khác");
+        // The first button is what Enter means, so it must be harmless whatever is asked.
+        for asked in [
+            same_name,
+            erase,
+            Question::LosesStreams { item: "a".into() },
+            Question::NoSpace { needed: 2, free: 1 },
+            Question::Stuck {
+                at: "a".into(),
+                error: OpError::DiskFull,
+            },
+        ] {
+            let prompt = question(&asked, |_| String::new());
+            assert!(!prompt.buttons[0].is_dangerous, "{prompt:?}");
+            assert_eq!(prompt.buttons.len(), asked.replies().len());
+        }
+    }
+
+    #[test]
+    fn many_errors_do_not_fill_the_screen() {
+        let failure = |ix| Failure {
+            item: format!(r"C:\{ix}").into(),
+            to: None,
+            error: OpError::AccessDenied,
+        };
+        let summary = Summary {
+            failed: (0..1000).map(failure).collect(),
+            ..Summary::default()
+        };
+        let prompt = errors(&summary);
+        assert_eq!(prompt.title, "1.000 mục có lỗi");
+        assert_eq!(prompt.lines.len(), 201);
+        assert_eq!(prompt.lines[200], "và 800 mục khác");
     }
 }
