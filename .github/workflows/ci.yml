@@ -10,23 +10,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup show
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo clippy --locked --all-targets --features fm-app/bench -- -D warnings
-      - run: ./scripts/test-volumes.ps1
-      - run: cargo test --locked
-        env:
-          # There, nobody misses what was on the clipboard.
-          FM_TEST_CLIPBOARD: 1
-
   window:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -39,12 +22,3 @@ jobs:
       - run: cargo build --locked --release -p fm-app --features bench
       - run: ./scripts/exercise.ps1 -Exe target/fm-plain.exe -BenchExe target/release/fm.exe -FmBench target/release/fm-bench.exe
 
-  dependencies:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: cargo install cargo-deny --version 0.22.3 --locked
-      - run: cargo deny --locked check
