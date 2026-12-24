@@ -40,6 +40,8 @@ struct State {
     ahead: Vec<(String, Arc<dyn Fn() + Send + Sync>)>,
     is_gone: bool,
     cuts_copies: bool,
+    is_unplugged: bool,
+    shaken: Option<u64>,
     locked: Vec<u128>,
     recycled: Vec<PathBuf>,
 }
@@ -104,6 +106,16 @@ impl FakeDisk {
             let same = state.drives[drive].clone();
             state.drives.insert(letter.to_owned(), same);
         });
+    }
+
+    /// Every call fails with [`OpError::Disconnected`] while the drives are unplugged.
+    pub fn unplug(&self, is_unplugged: bool) {
+        self.with(|state| state.is_unplugged = is_unplugged);
+    }
+
+    /// Lets threads come in another order for each `seed`.
+    pub fn shake(&self, seed: u64) {
+        self.with(|state| state.shaken = Some(seed));
     }
 
     /// From now on every copy lacks its second half, and nothing says so.
@@ -230,7 +242,7 @@ impl FakeDisk {
 
     /// Counts a call and lets it go wrong if it should.
     fn call(&self, name: &str, path: &Path) -> Outcome<()> {
-        let (fault, ahead, is_gone) = self.with(|state| {
+        let (fault, ahead, is_gone, pause) = self.with(|state| {
             let last = path.file_name().unwrap_or(path.as_os_str());
             state
                 .calls
@@ -238,13 +250,23 @@ impl FakeDisk {
             let n = state.calls.len();
             let ahead = state.ahead.iter().position(|(ahead, _)| ahead == name);
             let ahead = ahead.map(|ix| state.ahead.remove(ix).1);
-            (state.faults.remove(&n), ahead, state.is_gone)
+            // A cheap way to unlike numbers for every call and seed.
+            let pause = state.shaken.map_or(0, |seed| {
+                (seed + n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60
+            });
+            (state.faults.remove(&n), ahead, state.is_gone, pause)
         });
+        for _ in 0..pause {
+            std::thread::yield_now();
+        }
         if is_gone {
             return Err(OpError::Other { code: 0 });
         }
         if let Some(act) = ahead {
             act();
+        }
+        if self.with(|state| state.is_unplugged) {
+            return Err(OpError::Disconnected);
         }
         match fault {
             None => Ok(()),

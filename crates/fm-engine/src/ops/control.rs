@@ -13,6 +13,8 @@ pub struct Progress {
     pub bytes: u64,
     /// The totals are still growing.
     pub is_counting: bool,
+    /// An older job still uses the drive.
+    pub is_waiting: bool,
 }
 
 /// The handle on a running job, for the window: watch it, hold it, end it.
@@ -22,6 +24,7 @@ pub struct Control {
     is_paused: Mutex<bool>,
     changed: Condvar,
     is_counting: AtomicBool,
+    is_waiting: AtomicBool,
     files: AtomicU64,
     files_done: AtomicU64,
     bytes: AtomicU64,
@@ -75,6 +78,7 @@ impl Control {
             bytes_done: read(&self.bytes_done),
             bytes: read(&self.bytes),
             is_counting: self.is_counting.load(Ordering::Relaxed),
+            is_waiting: self.is_waiting.load(Ordering::Relaxed),
         }
     }
 
@@ -96,8 +100,12 @@ impl Control {
         }
     }
 
-    pub(super) fn count(&self, is_counting: bool) {
+    pub(super) fn set_counting(&self, is_counting: bool) {
         self.is_counting.store(is_counting, Ordering::Relaxed);
+    }
+
+    pub(super) fn set_waiting(&self, is_waiting: bool) {
+        self.is_waiting.store(is_waiting, Ordering::Relaxed);
     }
 
     pub(super) fn expect(&self, bytes: u64) {

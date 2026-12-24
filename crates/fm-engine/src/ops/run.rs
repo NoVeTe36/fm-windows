@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::hash::{BuildHasher, RandomState};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use fm_core::{check_new_name, child_path, numbered};
@@ -115,6 +115,7 @@ pub fn run(
         control,
         summary: Mutex::default(),
         answers: Mutex::default(),
+        retries: AtomicU64::new(0),
     };
     match request {
         Request::Copy { items, to } => work.transfer(items, to, false),
@@ -123,6 +124,11 @@ pub fn run(
         Request::Erase { items } => work.erase(items, false),
         Request::Rename { item, name } => work.rename(item, name),
         Request::NewFolder { parent, name } => work.make_folder(parent, name),
+    }
+    // A drive that was away for a moment may be back by now.
+    let left_behind = std::mem::take(&mut work.summary().left_behind);
+    for temp in left_behind {
+        work.clean(&temp);
     }
     let mut summary = work
         .summary
@@ -199,19 +205,16 @@ struct Folder {
     is_whole: AtomicBool,
 }
 
-#[derive(Default)]
-struct Answers {
-    for_all: HashMap<Sort, Reply>,
-    /// How often the person said to try again after everything had come to a halt.
-    retries: u64,
-}
-
 struct Work<'a> {
     disk: &'a dyn Disk,
     ask: &'a dyn Ask,
     control: &'a Control,
     summary: Mutex<Summary>,
-    answers: Mutex<Answers>,
+    /// What the person said once for all. Held while they are being asked, so that there is
+    /// only one question at a time.
+    answers: Mutex<HashMap<Sort, Reply>>,
+    /// How often the person said to try again after everything had come to a halt.
+    retries: AtomicU64,
 }
 
 /// Hands files to other threads, or handles them right here.
@@ -222,7 +225,7 @@ impl Work<'_> {
         self.summary.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn answers(&self) -> MutexGuard<'_, Answers> {
+    fn answers(&self) -> MutexGuard<'_, HashMap<Sort, Reply>> {
         self.answers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -245,12 +248,12 @@ impl Work<'_> {
         self.ask_with(&mut answers, question)
     }
 
-    fn ask_with(&self, answers: &mut Answers, question: Question) -> Reply {
+    fn ask_with(&self, answers: &mut HashMap<Sort, Reply>, question: Question) -> Reply {
         if self.control.is_stopped() {
             return Reply::Cancel;
         }
         let sort = question.sort();
-        if let Some(reply) = sort.and_then(|sort| answers.for_all.get(&sort)) {
+        if let Some(reply) = sort.and_then(|sort| answers.get(&sort)) {
             return *reply;
         }
         let allowed = question.replies();
@@ -260,7 +263,7 @@ impl Work<'_> {
             return Reply::Cancel;
         }
         if let Some(sort) = sort.filter(|_| answer.for_all) {
-            answers.for_all.insert(sort, answer.reply);
+            answers.insert(sort, answer.reply);
         }
         answer.reply
     }
@@ -269,13 +272,13 @@ impl Work<'_> {
     /// of retries before the failed attempt: a later one has already cleared the way.
     fn is_worth_another_try(&self, at: &Path, error: OpError, seen: u64) -> bool {
         let mut answers = self.answers();
-        if answers.retries != seen {
+        if self.retries.load(Ordering::Acquire) != seen {
             return !self.control.is_stopped();
         }
         let at = at.to_owned();
         let reply = self.ask_with(&mut answers, Question::Stuck { at, error });
         if reply == Reply::Retry {
-            answers.retries += 1;
+            self.retries.fetch_add(1, Ordering::Release);
         }
         reply == Reply::Retry
     }
@@ -290,7 +293,7 @@ impl Work<'_> {
             if self.control.go_on().is_break() {
                 return Err(OpError::Stopped);
             }
-            let seen = self.answers().retries;
+            let seen = self.retries.load(Ordering::Acquire);
             match attempt() {
                 Err(error) if error.stops_everything() => {
                     if !self.is_worth_another_try(at, error, seen) {
@@ -441,7 +444,7 @@ impl Work<'_> {
     fn patiently_named(&self, step: &Step) -> Result<Named, Halt> {
         let mut way = step.way;
         loop {
-            let seen = self.answers().retries;
+            let seen = self.retries.load(Ordering::Acquire);
             if self.control.go_on().is_break() {
                 return Err(OpError::Stopped.into());
             }
@@ -458,7 +461,7 @@ impl Work<'_> {
 
     /// Adds up what there is to copy.
     fn count(&self, steps: &[Step]) -> u64 {
-        self.control.count(true);
+        self.control.set_counting(true);
         let mut needed = 0u64;
         let mut folders = Vec::new();
         let mut take = |path: PathBuf, facts: &Facts, folders: &mut Vec<PathBuf>| {
@@ -482,7 +485,7 @@ impl Work<'_> {
                 break;
             }
         }
-        self.control.count(false);
+        self.control.set_counting(false);
         needed
     }
 
@@ -499,15 +502,22 @@ impl Work<'_> {
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 let files = files.clone();
-                scope.spawn(move || {
-                    while let Ok(step) = files.recv_blocking() {
-                        self.file(mode, step, volume);
-                    }
-                });
+                // With fewer threads it only takes longer.
+                let _ = std::thread::Builder::new()
+                    .name("change file".to_owned())
+                    .spawn_scoped(scope, move || {
+                        while let Ok(step) = files.recv_blocking() {
+                            self.file(mode, step, volume);
+                        }
+                    });
             }
             drop(files);
-            // Fails only when every worker has crashed, which the scope passes on.
-            let submit = |step| drop(sender.send_blocking(step));
+            let submit = |step| {
+                // Without any thread, nobody holds the other end.
+                if let Err(refused) = sender.send_blocking(step) {
+                    self.file(mode, refused.0, volume);
+                }
+            };
             self.go_through(mode, steps, &submit);
             drop(sender);
         });
@@ -721,7 +731,7 @@ impl Work<'_> {
             if self.control.go_on().is_break() {
                 return Err(OpError::Stopped.into());
             }
-            let seen = self.answers().retries;
+            let seen = self.retries.load(Ordering::Acquire);
             match self.copy_once(step, &mut way, is_move) {
                 Err(Halt::Failed(error)) if error.stops_everything() => {
                     if !self.is_worth_another_try(&step.to, error, seen) {

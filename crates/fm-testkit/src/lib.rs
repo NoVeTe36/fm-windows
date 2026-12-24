@@ -94,7 +94,8 @@ impl Gate {
         changed.notify_all();
     }
 
-    fn pass(&self) {
+    /// Waits for a step.
+    pub fn pass(&self) {
         let (allowed, changed) = &*self.0;
         let mut allowed = changed
             .wait_while(allowed.lock().unwrap(), |allowed| *allowed == 0)
