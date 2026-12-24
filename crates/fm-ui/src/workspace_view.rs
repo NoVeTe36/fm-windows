@@ -250,6 +250,11 @@ impl WorkspaceView {
         workspace
     }
 
+    #[cfg(feature = "bench")]
+    pub(crate) fn jobs(&self) -> &Entity<JobList> {
+        &self.jobs
+    }
+
     pub(crate) fn active_view(&self) -> &Entity<BrowserView> {
         self.panes[self.active].view()
     }

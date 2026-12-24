@@ -1,6 +1,7 @@
 //! `fm-bench watch` samples a running process and `fm-bench frames` reads a frame log, both
 //! judged against limits. `fm-bench tree` makes a folder with many files, and
-//! `fm-bench list` times reading, sorting and filtering it.
+//! `fm-bench list` times reading, sorting and filtering it. `fm-bench copy` times copying many
+//! files beside `robocopy`, in a folder of its own next to the result.
 //! Exit code: 0 for a pass, 1 for a fail, 2 when nothing could be measured.
 
 use std::path::{Path, PathBuf};
@@ -16,7 +17,8 @@ const USAGE: &str = "usage:
                  [--max-mb <N> --max-cpu <percent of one core> --max-sockets <N>]
   fm-bench frames <frames.csv> --refresh-hz <N>
   fm-bench tree <new or empty folder> --count <N> --seed <N>
-  fm-bench list <folder> --runs <N> --out <result.json>";
+  fm-bench list <folder> --runs <N> --out <result.json>
+  fm-bench copy --files <N> --size <bytes> --out <result.json>";
 
 fn main() -> ExitCode {
     match run() {
@@ -65,6 +67,12 @@ fn run() -> Result<bool> {
         ["list", _, "--runs", runs, "--out", _] => {
             let runs = runs.parse().context("--runs is not a whole number")?;
             list(Path::new(&args[1]), runs, Path::new(&args[5]))?;
+            Ok(true)
+        }
+        ["copy", "--files", files, "--size", size, "--out", _] => {
+            let files = files.parse().context("--files is not a whole number")?;
+            let size = size.parse().context("--size is not a whole number")?;
+            copy(files, size, Path::new(&args[6]))?;
             Ok(true)
         }
         _ => bail!("unknown arguments\n{USAGE}"),
@@ -149,6 +157,24 @@ fn list(folder: &Path, runs: u32, out: &Path) -> Result<()> {
     std::fs::write(out, &json).with_context(|| format!("cannot write {}", out.display()))?;
     print!("{json}");
     Ok(())
+}
+
+#[cfg(windows)]
+fn copy(files: u32, size: usize, out: &Path) -> Result<()> {
+    let out =
+        std::path::absolute(out).with_context(|| format!("cannot resolve {}", out.display()))?;
+    let work = out.with_extension("work");
+    let json = fm_bench::copy::CopyTimes::measure(&work, files, size)
+        .context("cannot measure copying")?
+        .to_json();
+    std::fs::write(&out, &json).with_context(|| format!("cannot write {}", out.display()))?;
+    print!("{json}");
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn copy(_files: u32, _size: usize, _out: &Path) -> Result<()> {
+    bail!("copy works on Windows only")
 }
 
 #[cfg(not(windows))]

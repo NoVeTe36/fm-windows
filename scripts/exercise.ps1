@@ -36,6 +36,22 @@ function Assert-Count($what, $type, $count) {
     throw "wrong number: $what ($found of type $type instead of $count)"
 }
 
+# What the window says is not enough where files change.
+function Assert-File($what, $path, $content) {
+    foreach ($try in 1..20) {
+        if ($null -eq $content) {
+            if (-not (Test-Path -LiteralPath $path)) { "ok: $what"; return }
+        }
+        elseif ((Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue) -eq $content) {
+            "ok: $what"; return
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    Get-ChildItem $work -Recurse | ForEach-Object FullName
+    '--- the window holds:'; Get-Names
+    throw "wrong on the disk: $what ($path)"
+}
+
 function Send-Keys($keys) {
     [System.Windows.Forms.SendKeys]::SendWait($keys)
 }
@@ -141,6 +157,55 @@ try {
     if ($app.HasExited) { throw "the program stopped with exit code $($app.ExitCode)" }
     $app.Kill()
 
+    # Two panes, with a file of the same name in both.
+    $from = "$work\ops\from"; $to = "$work\ops\to"
+    New-Item -ItemType Directory $from, $to | Out-Null
+    foreach ($name in 'a.txt', 'b.txt', 'c.txt', 'd.txt') { Set-Content "$from\$name" "new $name" -NoNewline }
+    Set-Content "$to\a.txt" 'old a.txt' -NoNewline
+    Open-Window $from
+    Assert-Name 'the files to copy' 'd\.txt, TXT, 4 trong 4'
+    Send-Keys '^\'
+    Assert-Count 'a pane to copy to' 'List' 2
+    Send-Keys '^l'
+    Send-Keys '^a'
+    [System.Windows.Forms.SendKeys]::SendWait(($to -replace '([+^%~(){}\[\]])', '{$1}'))
+    Send-Keys '{ENTER}'
+    Assert-Name 'the other folder' 'a\.txt, TXT, 1 trong 1'
+    Send-Keys '{F6}'
+    Send-Keys '{HOME}+{DOWN}+{DOWN}'
+    Assert-Name 'three files are chosen' 'đã chọn 3'
+    Send-Keys '^+c'
+    Assert-Name 'a question about the same name' 'Button \| Thay thế'
+    Assert-File 'nothing was replaced unasked' "$to\a.txt" 'old a.txt'
+    Send-Keys '{TAB}{TAB}{ENTER}'
+    foreach ($name in 'a.txt', 'b.txt', 'c.txt') { Assert-File "$name was copied" "$to\$name" "new $name" }
+    Assert-File 'the original stays' "$from\a.txt" 'new a.txt'
+    Assert-Name 'the copies show in the other pane' 'c\.txt, TXT, 3 trong 3'
+
+    Send-Keys '{HOME}{DELETE}'
+    Assert-File 'a.txt left its folder' "$from\a.txt" $null
+    $bin = Join-Path (Split-Path -Qualifier $work) "\`$Recycle.Bin\$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
+    $kept = Get-ChildItem -LiteralPath $bin -Force -Filter '$R*.txt' | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -eq 'new a.txt' }
+    if (-not $kept) { throw 'a.txt is not in the Recycle Bin' }
+    'ok: a.txt is in the Recycle Bin'
+
+    Assert-Name 'three files are left' 'd\.txt, TXT, 3 trong 3'
+    Send-Keys '{HOME}{F2}'
+    Assert-Name 'a field for the name' 'Tên mới của b\.txt'
+    Send-Keys 'renamed{ENTER}'
+    Assert-File 'the new name' "$from\renamed.txt" 'new b.txt'
+    Assert-File 'the old name is gone' "$from\b.txt" $null
+
+    Send-Keys '^+n'
+    Assert-Name 'a field for the new folder' 'Tên thư mục mới'
+    Send-Keys 'made{ENTER}'
+    Assert-Name 'the new folder' 'made, Thư mục, 1 trong 4'
+    if (-not (Test-Path "$from\made" -PathType Container)) { throw 'the new folder is not on the disk' }
+    $left = (Get-ChildItem $from, $to -Force).Name | Sort-Object
+    if ("$left" -ne 'a.txt b.txt c.txt c.txt d.txt made renamed.txt') { throw "something else is there: $left" }
+    'ok: nothing else changed'
+    $app.Kill()
+
     Open-Window 'C:\there is no such folder'
     Assert-Name 'error for a missing folder' 'không tồn tại'
     Send-Keys '%{UP}'
@@ -157,6 +222,18 @@ try {
     if (Test-Path "$work/many/zz-new.txt") { throw 'the measured file was left behind' }
     & $FmBench frames "$work/frames.csv" --refresh-hz 60
     if ($LASTEXITCODE -eq 2) { throw 'no frames were measured' }
+    & $FmBench tree "$work/copied" --count 10000 --seed 2
+    New-Item -ItemType Directory "$work/target" | Out-Null
+    $run = Start-Process $BenchExe -PassThru -ArgumentList "`"$work\many`"", '--autoscroll', '5', '--frames', "$work/copying.csv", '--copy', "`"$work\copied`"", "`"$work\target`""
+    if (-not $run.WaitForExit(120000)) { $run.Kill(); throw 'copying while scrolling did not finish' }
+    $copied = (Get-ChildItem "$work/target/copied" -Force).Count
+    if ($copied -ne 10000) { throw "only $copied files were copied while scrolling" }
+    '--- frames while copying 10000 files'
+    & $FmBench frames "$work/copying.csv" --refresh-hz 60
+    if ($LASTEXITCODE -eq 2) { throw 'no frames were measured while copying' }
+    & $FmBench copy --files 1000 --size 4096 --out "$work/copy.json"
+    if ($LASTEXITCODE -ne 0) { throw 'copying was not measured' }
+
     & $FmBench list "$work/many" --runs 3 --out "$work/list.json"
     if ($LASTEXITCODE -ne 0) { throw 'listing was not measured' }
 }

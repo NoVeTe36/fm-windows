@@ -731,7 +731,7 @@ impl BrowserView {
         }
         self.focus_list(window, cx);
         self.browser.update(cx, |browser, cx| {
-            if browser.chosen_total().0 == 0 {
+            if !browser.has_chosen() {
                 browser.select(browser.focused().unwrap_or(0), cx);
             }
         });
@@ -771,7 +771,7 @@ impl BrowserView {
         action: Box<dyn Action>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let is_chosen = self.browser.read(cx).chosen_total().0 > 0;
+        let is_chosen = self.browser.read(cx).has_chosen();
         icon_button(id, icon, label, is_chosen, cx).when(is_chosen, |button| {
             button.on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
         })

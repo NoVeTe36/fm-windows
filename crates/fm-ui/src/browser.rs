@@ -264,6 +264,10 @@ impl Browser {
         self.selection.contains(position)
     }
 
+    pub fn has_chosen(&self) -> bool {
+        !self.selection.is_empty()
+    }
+
     /// How many rows are chosen, and their size unless there is a folder among them.
     pub fn chosen_total(&self) -> (usize, Option<u64>) {
         let size = self

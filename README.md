@@ -8,14 +8,21 @@ A native file manager for Windows 11, written in Rust. `fm` is a working name.
 
 ## What it does today
 
-It browses folders and never changes them: no copying, moving, renaming or deleting yet.
-`fm.exe` opens the folder given on the command line, or your own folder without one.
+It browses folders, copies, moves, renames and deletes. `fm.exe` opens the folder given on the command line, or your own folder without one.
 
 | Key | |
 | --- | --- |
 | Arrows, Page Up, Page Down, Home, End | Move the selection |
+| The same with Shift, or with Ctrl | Choose everything up to there, or only move the keyboard |
+| Ctrl+Space, Ctrl+A | Choose or leave out one, choose all that is shown |
 | Letters | Jump to a name that starts with them |
 | Enter | Open the folder, or the file with its application |
+| Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut and paste files, also from and to Explorer |
+| Ctrl+Shift+C, Ctrl+Shift+X | Copy or move to the other pane |
+| Delete | To the Recycle Bin |
+| Shift+Delete | Erase for good, after a question |
+| F2, Ctrl+Shift+N | Rename, make a folder |
+| Tab, Esc | To the running jobs, back to the list |
 | Backspace, Alt+Left / Alt+Right | Back / forward |
 | Alt+Up | Parent folder |
 | Ctrl+L | Type an address |
@@ -30,6 +37,9 @@ It browses folders and never changes them: no copying, moving, renaming or delet
 
 A list follows its folder by itself. On drives that can be unplugged it looks again now and then
 instead, since an open folder would keep Windows from letting go of the drive.
+
+Nothing is replaced or erased without a question, and a file gets its name only once it is
+complete. A program that is killed while it copies can leave a file `~fm-….tmp` where it copied to.
 
 ## Crates
 

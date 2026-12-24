@@ -7,12 +7,14 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use fm_core::Location;
+use fm_engine::ops::Request;
 use gpui::{
     AnyWindowHandle, App, AsyncWindowContext, Entity, Task, UniformListScrollHandle, Window, point,
     px,
 };
 
 use crate::browser::{Browser, Services, Status};
+use crate::jobs::JobList;
 use crate::workspace_view::{WorkspaceView, open_view};
 
 /// Startup work must not count as part of what is measured.
@@ -28,6 +30,8 @@ pub struct Bench {
     pub autoscroll: Option<Duration>,
     /// Where to write the time between frames while scrolling.
     pub frames: Option<PathBuf>,
+    /// Copy the first into the second while scrolling, which goes on until that is done.
+    pub copy: Option<(PathBuf, PathBuf)>,
     /// Where to write how long the folder took to open.
     pub trace: Option<PathBuf>,
     /// Trace also how long it takes to return to the folder from a second tab.
@@ -58,10 +62,16 @@ pub fn open_window(
             let view = workspace.active_view().read(cx);
             let scroll = view.scroll.clone();
             let browser = view.browser.clone();
-            let scroll = move |window: &mut Window| {
-                if let Some(length) = bench.autoscroll {
-                    AutoScroll::start(scroll, length, bench.frames, window);
+            let jobs = workspace.jobs().clone();
+            let scroll = move |window: &mut Window, cx: &mut App| {
+                let Some(length) = bench.autoscroll else {
+                    return;
+                };
+                if let Some((from, to)) = bench.copy {
+                    let items = vec![from];
+                    jobs.update(cx, |jobs, cx| jobs.start(Request::Copy { items, to }, cx));
                 }
+                AutoScroll::start(scroll, jobs, length, bench.frames, window);
             };
             match (traced, bench.trace) {
                 (Some(folder), Some(out)) => {
@@ -78,7 +88,7 @@ pub fn open_window(
                                 let _ = writeln!(log, "new_file,{ms:.3}");
                             }
                             write(&out, &log);
-                            cx.update(|window, _| scroll(window))
+                            cx.update(scroll)
                         };
                         window
                             .spawn(cx, async move |cx| {
@@ -90,7 +100,7 @@ pub fn open_window(
                     };
                     trace(&browser, folder, next, window, cx);
                 }
-                _ => scroll(window),
+                _ => scroll(window, cx),
             }
         })?;
         Ok(window.into())
@@ -212,6 +222,7 @@ fn write(out: &PathBuf, text: &str) {
 /// Scrolls one step per frame, then writes the log and quits.
 struct AutoScroll {
     scroll: UniformListScrollHandle,
+    jobs: Entity<JobList>,
     started: Instant,
     length: Duration,
     last: Instant,
@@ -222,6 +233,7 @@ struct AutoScroll {
 impl AutoScroll {
     fn start(
         scroll: UniformListScrollHandle,
+        jobs: Entity<JobList>,
         length: Duration,
         out: Option<PathBuf>,
         window: &mut Window,
@@ -231,6 +243,7 @@ impl AutoScroll {
             let now = Instant::now();
             let run = Self {
                 scroll,
+                jobs,
                 started: now,
                 length,
                 last: now,
@@ -250,7 +263,7 @@ impl AutoScroll {
         }
         self.last = now;
         let progress = now.duration_since(self.started).as_secs_f64() / self.length.as_secs_f64();
-        if progress >= 1.0 {
+        if progress >= 1.0 && self.jobs.read(cx).running() == 0 {
             if let Some(out) = &self.out {
                 write(out, &self.log);
             }
@@ -259,7 +272,10 @@ impl AutoScroll {
         }
         let handle = self.scroll.0.borrow().base_handle.clone();
         let end = handle.max_offset().y;
-        handle.set_offset(point(px(0.0), -end * there_and_back(progress) as f32));
+        handle.set_offset(point(
+            px(0.0),
+            -end * there_and_back(progress.fract()) as f32,
+        ));
         window.refresh();
         window.on_next_frame(|window, cx| self.step(window, cx));
     }
