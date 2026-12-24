@@ -106,6 +106,8 @@ pub struct Counts {
     pub total: usize,
     pub hidden: usize,
     pub is_filtered: bool,
+    /// How many are chosen, and their size when that is known.
+    pub chosen: (usize, Option<u64>),
 }
 
 pub fn status(status: Status, counts: Counts) -> String {
@@ -125,6 +127,17 @@ pub fn status(status: Status, counts: Counts) -> String {
     text.push_str(" mục");
     if counts.hidden > 0 {
         text.push_str(&format!(", {} mục đang ẩn", count(counts.hidden as u64)));
+    }
+    match counts.chosen {
+        (0, _) => {}
+        (chosen, None) => text.push_str(&format!(", đã chọn {}", count(chosen as u64))),
+        (chosen, Some(bytes)) => {
+            text.push_str(&format!(
+                ", đã chọn {}, {}",
+                count(chosen as u64),
+                size(bytes)
+            ));
+        }
     }
     text
 }
@@ -202,6 +215,7 @@ mod tests {
             total: 1240,
             hidden: 6,
             is_filtered: false,
+            chosen: (0, Some(0)),
         };
         assert_eq!(status(Status::Ready, ready), "1.234 mục, 6 mục đang ẩn");
         let filtered = Counts {
@@ -218,8 +232,16 @@ mod tests {
             total: 5,
             hidden: 0,
             is_filtered: false,
+            chosen: (0, Some(0)),
         };
         assert_eq!(status(Status::Ready, whole), "5 mục");
+        for (chosen, expected) in [
+            ((2, Some(2048)), "5 mục, đã chọn 2, 2 KB"),
+            ((3, None), "5 mục, đã chọn 3"),
+        ] {
+            let counts = Counts { chosen, ..whole };
+            assert_eq!(status(Status::Ready, counts), expected);
+        }
         assert_eq!(status(Status::Loading, whole), "Đang đọc, 5 mục");
         assert_eq!(
             status(Status::Outdated(ListError::Unreachable), whole),

@@ -742,7 +742,7 @@ mod tests {
         let name = |position| browser.entry(position).unwrap().display_name();
         (0..browser.len())
             .map(|position| {
-                if browser.selected() == Some(position) {
+                if browser.focused() == Some(position) {
                     format!("[{}]", name(position))
                 } else {
                     name(position)
@@ -907,7 +907,7 @@ mod tests {
         assert_eq!(
             test.workspace.read_with(test.cx, |workspace, cx| {
                 let browser = browser(workspace, cx);
-                (browser.len(), browser.selected())
+                (browser.len(), browser.focused())
             }),
             (60_000, Some(59_998))
         );

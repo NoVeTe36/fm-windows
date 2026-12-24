@@ -1,10 +1,10 @@
 use std::ops::Range;
 use std::time::Duration;
 
-use fm_core::{Entry, Location, SortBy};
+use fm_core::{Entry, Location, Pick, SortBy};
 use fm_engine::icon_key;
 use gpui::{
-    App, Bounds, ClickEvent, Context, ElementInputHandler, Entity, EntityInputHandler,
+    Action, App, Bounds, ClickEvent, Context, ElementInputHandler, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, FontWeight, ImageSource, KeyBinding, MouseButton,
     NavigationDirection, Pixels, Point, Render, Role, ScrollStrategy, Task, UTF16Selection,
     UniformListScrollHandle, Window, actions, canvas, div, img, prelude::*, px, uniform_list,
@@ -38,12 +38,8 @@ const ICON_CLOUD: &str = "\u{E753}";
 actions!(
     browser,
     [
-        Previous,
-        Next,
-        PageUp,
-        PageDown,
-        First,
-        Last,
+        ToggleChosen,
+        ChooseAll,
         Open,
         OpenInTab,
         BackspaceInList,
@@ -60,17 +56,29 @@ actions!(
     ]
 );
 
+/// Where the keyboard goes in the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum To {
+    Previous,
+    Next,
+    PageUp,
+    PageDown,
+    First,
+    Last,
+}
+
+/// Goes to another row, which changes what is chosen.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = browser, no_json)]
+struct Go(To, Pick);
+
 pub fn bind_keys(cx: &mut App) {
     let list = Some("List");
     let window = Some("Browser");
     let input = Some("Browser > TextInput");
     cx.bind_keys([
-        KeyBinding::new("up", Previous, list),
-        KeyBinding::new("down", Next, list),
-        KeyBinding::new("pageup", PageUp, list),
-        KeyBinding::new("pagedown", PageDown, list),
-        KeyBinding::new("home", First, list),
-        KeyBinding::new("end", Last, list),
+        KeyBinding::new("ctrl-space", ToggleChosen, list),
+        KeyBinding::new("ctrl-a", ChooseAll, list),
         KeyBinding::new("enter", Open, list),
         KeyBinding::new("ctrl-enter", OpenInTab, list),
         KeyBinding::new("backspace", BackspaceInList, list),
@@ -86,6 +94,20 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Submit, input),
         KeyBinding::new("down", LeaveForList, input),
     ]);
+    for (key, with_shift, with_ctrl, to) in [
+        ("up", "shift-up", "ctrl-up", To::Previous),
+        ("down", "shift-down", "ctrl-down", To::Next),
+        ("pageup", "shift-pageup", "ctrl-pageup", To::PageUp),
+        ("pagedown", "shift-pagedown", "ctrl-pagedown", To::PageDown),
+        ("home", "shift-home", "ctrl-home", To::First),
+        ("end", "shift-end", "ctrl-end", To::Last),
+    ] {
+        cx.bind_keys([
+            KeyBinding::new(key, Go(to, Pick::Only), list),
+            KeyBinding::new(with_shift, Go(to, Pick::Extend), list),
+            KeyBinding::new(with_ctrl, Go(to, Pick::Visit), list),
+        ]);
+    }
     text_input::bind_keys(cx);
 }
 
@@ -147,7 +169,7 @@ impl BrowserView {
         cx.observe(&icons, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&browser, |this, _, event, cx| match event {
             BrowserEvent::Moved => this.moved(cx),
-            BrowserEvent::Reveal => this.reveal_selected(cx),
+            BrowserEvent::Reveal => this.reveal_focused(cx),
             BrowserEvent::Refreshed => this.keep_place(cx),
         })
         .detach();
@@ -267,8 +289,8 @@ impl BrowserView {
             .update(cx, |address, cx| address.set_text(path, cx));
     }
 
-    fn reveal_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(position) = self.browser.read(cx).selected() {
+    fn reveal_focused(&mut self, cx: &mut Context<Self>) {
+        if let Some(position) = self.browser.read(cx).focused() {
             self.scroll
                 .scroll_to_item(position, ScrollStrategy::Nearest);
         }
@@ -317,9 +339,24 @@ impl BrowserView {
         ((height / px(ROW_HEIGHT)) as isize - 1).max(1)
     }
 
-    fn move_by(&mut self, rows: isize, cx: &mut Context<Self>) {
+    fn move_by(&mut self, rows: isize, how: Pick, cx: &mut Context<Self>) {
         self.browser
-            .update(cx, |browser, cx| browser.move_by(rows, cx));
+            .update(cx, |browser, cx| browser.move_by(rows, how, cx));
+    }
+
+    fn go(&mut self, to: To, how: Pick, cx: &mut Context<Self>) {
+        match to {
+            To::Previous => self.move_by(-1, how, cx),
+            To::Next => self.move_by(1, how, cx),
+            To::PageUp => self.move_by(-self.page(), how, cx),
+            To::PageDown => self.move_by(self.page(), how, cx),
+            To::First => self
+                .browser
+                .update(cx, |browser, cx| browser.pick(0, how, cx)),
+            To::Last => self
+                .browser
+                .update(cx, |browser, cx| browser.pick(usize::MAX, how, cx)),
+        }
     }
 
     /// Goes back to the list, where a half-typed address is of no use any more.
@@ -376,8 +413,8 @@ impl BrowserView {
     fn leave_for_list(&mut self, _: &LeaveForList, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_list(window, cx);
         self.browser.update(cx, |browser, cx| {
-            if browser.selected().is_none() {
-                browser.select(0, cx);
+            if browser.chosen_total().0 == 0 {
+                browser.select(browser.focused().unwrap_or(0), cx);
             }
         });
     }
@@ -533,7 +570,8 @@ impl BrowserView {
         let browser = self.browser.read(cx);
         let entry = browser.entry(position)?;
         let count = browser.len();
-        let is_selected = browser.selected() == Some(position);
+        let is_chosen = browser.is_chosen(position);
+        let is_here = browser.focused() == Some(position);
         let name = entry.display_name();
         let kind = text::kind(&entry);
         let mark = text::mark(&entry);
@@ -588,30 +626,43 @@ impl BrowserView {
             .aria_label(label)
             .aria_position_in_set(position + 1)
             .aria_size_of_set(count)
-            .aria_selected(is_selected)
-            .when(is_selected, |row| row.aria_active_descendant())
+            .aria_selected(is_chosen)
+            .when(is_here, |row| row.aria_active_descendant())
             .h(px(ROW_HEIGHT))
             .w_full()
             .flex()
             .items_center()
             .px_3()
-            .when(is_selected, |row| {
+            .when(is_chosen, |row| {
                 row.bg(if is_focused {
                     theme.selected
                 } else {
                     theme.selected_inactive
                 })
             })
-            .when(!is_selected, |row| row.hover(|row| row.bg(theme.hovered)))
+            .when(!is_chosen, |row| row.hover(|row| row.bg(theme.hovered)))
+            // Without a color of its own, one has to see where the keyboard is.
+            .when(is_here && is_focused && !is_chosen, |row| {
+                row.border_1().border_color(theme.accent)
+            })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.focus_list(window, cx);
                 this.browser.update(cx, |browser, cx| {
                     // The first click selected the row; a list that changed in between
                     // must not open something else.
-                    if event.click_count() == 2 && browser.selected() == Some(position) {
-                        browser.open_selected(cx);
+                    let held = event.modifiers();
+                    let how = match (held.shift, held.control) {
+                        (true, _) => Pick::Extend,
+                        (false, true) => Pick::Toggle,
+                        (false, false) => Pick::Only,
+                    };
+                    if how == Pick::Only
+                        && event.click_count() == 2
+                        && browser.focused() == Some(position)
+                    {
+                        browser.open_focused(cx);
                     } else {
-                        browser.select(position, cx);
+                        browser.pick(position, how, cx);
                     }
                 });
             }))
@@ -722,24 +773,24 @@ impl BrowserView {
             .aria_label(text::FILES)
             .key_context("List")
             .track_focus(&self.list_focus)
-            .on_action(cx.listener(|this, _: &Previous, _, cx| this.move_by(-1, cx)))
-            .on_action(cx.listener(|this, _: &Next, _, cx| this.move_by(1, cx)))
-            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.move_by(-this.page(), cx)))
-            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.move_by(this.page(), cx)))
-            .on_action(cx.listener(|this, _: &First, _, cx| {
-                this.browser.update(cx, |browser, cx| browser.select(0, cx));
+            .on_action(cx.listener(|this, go: &Go, _, cx| this.go(go.0, go.1, cx)))
+            .on_action(cx.listener(|this, _: &ToggleChosen, _, cx| {
+                this.browser.update(cx, |browser, cx| {
+                    if let Some(position) = browser.focused() {
+                        browser.pick(position, Pick::Toggle, cx);
+                    }
+                });
             }))
-            .on_action(cx.listener(|this, _: &Last, _, cx| {
-                this.browser
-                    .update(cx, |browser, cx| browser.select(usize::MAX, cx));
+            .on_action(cx.listener(|this, _: &ChooseAll, _, cx| {
+                this.browser.update(cx, Browser::choose_all);
             }))
             .on_action(cx.listener(|this, _: &Open, _, cx| {
-                this.browser.update(cx, Browser::open_selected);
+                this.browser.update(cx, Browser::open_focused);
             }))
             .on_action(cx.listener(|this, _: &OpenInTab, _, cx| {
-                let selected = this.browser.read(cx).selected();
+                let selected = this.browser.read(cx).focused();
                 if !selected.is_some_and(|position| this.open_in_tab(position, cx)) {
-                    this.browser.update(cx, Browser::open_selected);
+                    this.browser.update(cx, Browser::open_focused);
                 }
             }))
             .on_action(cx.listener(Self::backspace_in_list))
@@ -774,6 +825,7 @@ impl BrowserView {
                     total: browser.total(),
                     hidden: browser.hidden(),
                     is_filtered: browser.is_filtered(),
+                    chosen: browser.chosen_total(),
                 };
                 (text::status(browser.status(), counts), theme.muted)
             }
@@ -949,7 +1001,7 @@ mod tests {
     use fm_core::Collation;
     use fm_engine::{Change, DateText, Lister, OpenError, Opener, Watcher};
     use fm_testkit::{Answer, FakeIcons, FakeSource, FakeWatch, folder};
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
 
     use super::*;
     use crate::browser::Status;
@@ -1038,10 +1090,19 @@ mod tests {
             self.ready();
         }
 
-        fn selected(&mut self) -> Option<String> {
+        fn focused(&mut self) -> Option<String> {
             self.read(|view, cx| {
                 let browser = view.browser.read(cx);
-                Some(browser.entry(browser.selected()?)?.display_name())
+                Some(browser.entry(browser.focused()?)?.display_name())
+            })
+        }
+
+        fn chosen(&mut self) -> Vec<usize> {
+            self.read(|view, cx| {
+                let browser = view.browser.read(cx);
+                (0..browser.len())
+                    .filter(|&position| browser.is_chosen(position))
+                    .collect()
             })
         }
 
@@ -1064,21 +1125,50 @@ mod tests {
         let mut test = Test::new(cx);
         assert_eq!(test.names(), ["Ảnh", "báo cáo.txt", "bảng.txt", "z"]);
         test.keys("down");
-        assert_eq!(test.selected().as_deref(), Some("Ảnh"));
+        assert_eq!(test.focused().as_deref(), Some("Ảnh"));
         test.keys("end");
-        assert_eq!(test.selected().as_deref(), Some("z"));
+        assert_eq!(test.focused().as_deref(), Some("z"));
         test.keys("home enter");
         assert_eq!(test.names(), ["1.jpg"]);
         assert_eq!(test.address(), r"C:\Ảnh");
 
         test.keys("alt-up");
-        assert_eq!(test.selected().as_deref(), Some("Ảnh"));
+        assert_eq!(test.focused().as_deref(), Some("Ảnh"));
         test.keys("alt-left");
         assert_eq!(test.names(), ["1.jpg"]);
         test.keys("alt-right");
         assert_eq!(test.address(), r"C:\");
         test.keys("backspace");
         assert_eq!(test.names(), ["1.jpg"]);
+    }
+
+    #[gpui::test]
+    fn several_rows_can_be_chosen(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        for (keys, chosen) in [
+            ("home shift-down", vec![0, 1]),
+            ("shift-end", vec![0, 1, 2, 3]),
+            ("shift-up", vec![0, 1, 2]),
+            ("ctrl-down", vec![0, 1, 2]),
+            ("ctrl-home ctrl-space", vec![1, 2]),
+            ("down", vec![1]),
+            ("ctrl-a", vec![0, 1, 2, 3]),
+            ("ctrl-f ctrl-a", vec![0, 1, 2, 3]),
+        ] {
+            test.keys(keys);
+            assert_eq!(test.chosen(), chosen, "{keys}");
+        }
+
+        let mut click = |row: usize, modifiers: Modifiers| {
+            let list = test.read(|view, _| view.scroll.0.borrow().base_handle.bounds());
+            let at = list.origin + point(px(40.0), px((row as f32 + 0.5) * ROW_HEIGHT));
+            test.cx.simulate_click(at, modifiers);
+            test.chosen()
+        };
+        assert_eq!(click(1, Modifiers::none()), [1]);
+        assert_eq!(click(3, Modifiers::control()), [1, 3]);
+        assert_eq!(click(1, Modifiers::control()), [3]);
+        assert_eq!(click(2, Modifiers::shift()), [1, 2]);
     }
 
     #[gpui::test]
@@ -1091,10 +1181,10 @@ mod tests {
 
         // Enter goes to the list and the first match.
         test.keys("enter");
-        assert_eq!(test.selected().as_deref(), Some("báo cáo.txt"));
+        assert_eq!(test.focused().as_deref(), Some("báo cáo.txt"));
         test.keys("escape");
         assert_eq!(test.names().len(), 4);
-        assert_eq!(test.selected().as_deref(), Some("báo cáo.txt"));
+        assert_eq!(test.focused().as_deref(), Some("báo cáo.txt"));
         assert_eq!(test.read(|view, cx| view.filter.read(cx).text()), "");
 
         test.keys("ctrl-f");
@@ -1103,7 +1193,7 @@ mod tests {
         test.keys("escape");
         test.keys("down");
         assert_eq!(test.names().len(), 4);
-        assert_eq!(test.selected().as_deref(), Some("bảng.txt"));
+        assert_eq!(test.focused().as_deref(), Some("bảng.txt"));
     }
 
     #[gpui::test]
@@ -1128,7 +1218,7 @@ mod tests {
 
         // The list has the keyboard again.
         test.keys("down");
-        assert_eq!(test.selected().as_deref(), Some("1.jpg"));
+        assert_eq!(test.focused().as_deref(), Some("1.jpg"));
 
         // A path that is none stays there to be corrected.
         test.keys("ctrl-l");
@@ -1143,11 +1233,11 @@ mod tests {
     fn typing_in_the_list_jumps_to_a_name(cx: &mut TestAppContext) {
         let mut test = Test::new(cx);
         test.cx.simulate_input("ban");
-        assert_eq!(test.selected().as_deref(), Some("bảng.txt"));
+        assert_eq!(test.focused().as_deref(), Some("bảng.txt"));
         // While typing, Backspace takes back a letter instead of leaving the folder.
         test.keys("backspace");
         assert_eq!(test.address(), r"C:\");
-        assert_eq!(test.selected().as_deref(), Some("bảng.txt"));
+        assert_eq!(test.focused().as_deref(), Some("bảng.txt"));
     }
 
     /// UniKey types "dd" as d, Backspace, đ. Its Backspace must not leave the folder, no
@@ -1163,7 +1253,7 @@ mod tests {
         test.cx.executor().advance_clock(Duration::from_secs(3));
         test.ready();
         assert_eq!(test.address(), r"C:\");
-        assert_eq!(test.selected().as_deref(), Some("bảng.txt"));
+        assert_eq!(test.focused().as_deref(), Some("bảng.txt"));
 
         // Without a letter right behind it, Backspace means back.
         test.cx.simulate_keystrokes("backspace");
@@ -1181,11 +1271,11 @@ mod tests {
         test.cx.simulate_input("d");
         test.keys("backspace");
         test.cx.simulate_input("đ");
-        assert_eq!(test.selected().as_deref(), Some("Đồng A"));
+        assert_eq!(test.focused().as_deref(), Some("Đồng A"));
 
         // The same letter again goes on to the next name.
         test.cx.simulate_input("đ");
-        assert_eq!(test.selected().as_deref(), Some("Đồng B"));
+        assert_eq!(test.focused().as_deref(), Some("Đồng B"));
     }
 
     #[gpui::test]
@@ -1223,7 +1313,7 @@ mod tests {
         test.keys("f5");
         test.keys("up down pageup pagedown home end enter a");
         assert_eq!(test.names(), [""; 0]);
-        assert_eq!(test.selected(), None);
+        assert_eq!(test.focused(), None);
     }
 
     #[gpui::test]
