@@ -14,8 +14,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, FileFullDirectoryInfo,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAGS_AND_ATTRIBUTES, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, FileFullDirectoryInfo,
     GetFileInformationByHandleEx, OPEN_EXISTING,
 };
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
@@ -40,25 +40,33 @@ impl DirSource for WindowsSource {
         batch: &mut dyn FnMut(EntryTable) -> ControlFlow<()>,
     ) -> Result<(), ListError> {
         ui_thread::assert_not_here();
-        // An empty card reader is an answer for the list, not a reason for a dialog box.
-        // SAFETY: Changes a setting of the current thread and nothing else. If it fails,
-        // Windows may show that dialog box, which is no reason to give up.
-        let _ = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, None) };
+        no_dialogs();
         match at {
-            Location::Drives => {
-                let _ = batch(drives().map_err(too_many)?);
-                Ok(())
-            }
+            Location::Drives => drives(batch).map_err(too_many),
             Location::Folder(path) => list_folder(path, batch),
         }
     }
 }
 
+/// Keeps Windows from showing a box when, for example, a card reader is empty. That is an
+/// answer for the list.
+pub(crate) fn no_dialogs() {
+    // SAFETY: Changes a setting of the current thread and nothing else. If it fails,
+    // Windows may show that dialog box, which is no reason to give up.
+    let _ = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, None) };
+}
+
 /// An open folder, closed when dropped.
-struct Folder(HANDLE);
+pub(crate) struct Folder(HANDLE);
 
 impl Folder {
-    fn open(path: &Path) -> windows::core::Result<Self> {
+    /// Opens a folder, with `flags` besides those every folder needs.
+    pub(crate) fn open(path: &Path, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Result<Self, ListError> {
+        let has_null = path.as_os_str().encode_wide().any(|unit| unit == 0);
+        if has_null {
+            // Windows would stop reading there and open something else.
+            return Err(ListError::NotFound);
+        }
         // SAFETY: The path is null-terminated and outlives the call.
         let handle = unsafe {
             CreateFileW(
@@ -68,11 +76,16 @@ impl Folder {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 None,
                 OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_BACKUP_SEMANTICS | flags,
                 None,
             )
-        }?;
-        Ok(Self(handle))
+        };
+        handle.map(Self).map_err(list_error)
+    }
+
+    /// The handle, open for as long as this folder is.
+    pub(crate) fn handle(&self) -> HANDLE {
+        self.0
     }
 
     fn is_folder(&self) -> windows::core::Result<bool> {
@@ -120,12 +133,7 @@ fn list_folder(
     path: &Path,
     batch: &mut dyn FnMut(EntryTable) -> ControlFlow<()>,
 ) -> Result<(), ListError> {
-    let has_null = path.as_os_str().encode_wide().any(|unit| unit == 0);
-    if has_null {
-        // Windows would stop reading there and open something else.
-        return Err(ListError::NotFound);
-    }
-    let folder = Folder::open(path).map_err(list_error)?;
+    let folder = Folder::open(path, FILE_FLAGS_AND_ATTRIBUTES(0))?;
     let mut buffer = vec![0_u64; BUFFER_LEN];
     let mut is_first = true;
     loop {
@@ -220,7 +228,7 @@ fn too_many(_: TableFull) -> ListError {
     }
 }
 
-fn list_error(error: windows::core::Error) -> ListError {
+pub(crate) fn list_error(error: windows::core::Error) -> ListError {
     match WIN32_ERROR::from_error(&error) {
         Some(
             ERROR_FILE_NOT_FOUND

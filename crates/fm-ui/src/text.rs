@@ -13,7 +13,14 @@ pub const BACK: &str = "Lùi";
 pub const FORWARD: &str = "Tới";
 pub const UP: &str = "Lên thư mục cha";
 pub const EMPTY: &str = "Thư mục trống";
+pub const TABS: &str = "Các tab";
+pub const NEW_TAB: &str = "Mở tab mới";
+pub const DIVIDER: &str = "Vạch chia hai khung";
 pub const NO_MATCH: &str = "Không có tên nào khớp";
+
+pub fn close_tab(name: &str) -> String {
+    format!("Đóng tab {name}")
+}
 
 pub fn column(by: SortBy) -> &'static str {
     match by {
@@ -108,6 +115,8 @@ pub fn status(status: Status, counts: Counts) -> String {
         Status::Ready => String::new(),
         Status::Failed(_) if counts.total == 0 => return String::new(),
         Status::Failed(_) => "Đọc chưa hết, ".to_owned(),
+        Status::Outdated(ListError::Unreachable) => "Mất kết nối, danh sách cũ, ".to_owned(),
+        Status::Outdated(_) => "Không đọc lại được, danh sách cũ, ".to_owned(),
     };
     if counts.is_filtered {
         text.push_str(&format!("{} trong ", count(counts.shown as u64)));
@@ -212,5 +221,9 @@ mod tests {
         };
         assert_eq!(status(Status::Ready, whole), "5 mục");
         assert_eq!(status(Status::Loading, whole), "Đang đọc, 5 mục");
+        assert_eq!(
+            status(Status::Outdated(ListError::Unreachable), whole),
+            "Mất kết nối, danh sách cũ, 5 mục"
+        );
     }
 }

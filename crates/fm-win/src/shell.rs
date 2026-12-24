@@ -10,9 +10,6 @@ use windows::Win32::Foundation::{
     ERROR_NO_ASSOCIATION, ERROR_PATH_NOT_FOUND, WIN32_ERROR,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
-};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     SEE_MASK_FLAG_NO_UI, SEE_MASK_IDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHParseDisplayName,
@@ -21,6 +18,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{Error, HSTRING, PCWSTR, w};
 
+use crate::com::Apartment;
 use crate::path::{survives_clean_up, verbatim};
 
 /// Opens files as a double click in Explorer does, with the same safety prompts.
@@ -45,31 +43,10 @@ impl Opener for ShellOpener {
     }
 }
 
-/// COM for the current thread, until dropped.
-struct Apartment;
-
-impl Apartment {
-    fn enter() -> Result<Self, OpenError> {
-        // SAFETY: The thread is new, so no other apartment is in the way, and `drop`
-        // balances this call on the same thread.
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
-            .ok()
-            .map_err(|error| OpenError::Other {
-                code: error.code().0 as u32,
-            })?;
-        Ok(Self)
-    }
-}
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        // SAFETY: `enter` succeeded on this thread; the type is only used as a local.
-        unsafe { CoUninitialize() };
-    }
-}
-
 fn open_in_apartment(path: &Path) -> Result<(), OpenError> {
-    let _apartment = Apartment::enter()?;
+    let _apartment = Apartment::enter().map_err(|error| OpenError::Other {
+        code: error.code().0 as u32,
+    })?;
     match execute(path, PCWSTR::null()) {
         // Lets the person pick an application, as Explorer does.
         Err(ERROR_NO_ASSOCIATION) => execute(path, w!("openas")),

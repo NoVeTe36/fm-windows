@@ -4,6 +4,7 @@ const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
@@ -27,7 +28,7 @@ pub struct RawEntry<'a> {
 }
 
 /// What a drive letter stands for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DriveKind {
     Fixed,
     Removable,
@@ -183,7 +184,11 @@ impl<'a> Entry<'a> {
 
     /// Whether reading the content would download it first, as with OneDrive.
     pub fn is_cloud_only(&self) -> bool {
-        self.has(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN)
+        self.has(
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                | FILE_ATTRIBUTE_OFFLINE,
+        )
     }
 
     /// Whether this only points at another file or folder.
@@ -303,7 +308,12 @@ mod tests {
 
     #[test]
     fn cloud_only_means_reading_would_download() {
-        for (attributes, cloud) in [(0, false), (0x0040_0000, true), (0x0004_0000, true)] {
+        for (attributes, cloud) in [
+            (0, false),
+            (0x0040_0000, true),
+            (0x0004_0000, true),
+            (0x1000, true),
+        ] {
             let table = table_with(raw(&[65], attributes));
             assert_eq!(table.get(0).unwrap().is_cloud_only(), cloud);
         }

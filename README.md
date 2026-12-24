@@ -22,6 +22,14 @@ It browses folders and never changes them: no copying, moving, renaming or delet
 | Ctrl+F, Esc | Filter by name, clear the filter |
 | Ctrl+H | Show or leave out hidden files |
 | F5 | Read the folder again |
+| Ctrl+T, Ctrl+W, Ctrl+Shift+T | New tab, close it, open the last closed one again |
+| Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1 to Ctrl+9 | Other tabs |
+| Ctrl+Enter, middle click | Open the folder in a new tab |
+| Ctrl+\\ | Show or close the second pane |
+| F6 | The other pane |
+
+A list follows its folder by itself. On drives that can be unplugged it looks again now and then
+instead, since an open folder would keep Windows from letting go of the drive.
 
 ## Crates
 

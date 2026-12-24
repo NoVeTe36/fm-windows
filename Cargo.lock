@@ -1400,10 +1400,13 @@ name = "fm-ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "fm-core",
  "fm-engine",
  "fm-testkit",
  "gpui",
+ "image",
+ "smallvec",
  "unicode-segmentation",
 ]
 

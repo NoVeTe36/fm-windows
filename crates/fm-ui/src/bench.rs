@@ -2,18 +2,24 @@
 
 use std::cell::Cell;
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use fm_core::Location;
-use gpui::{AnyWindowHandle, App, Entity, Task, UniformListScrollHandle, Window, point, px};
+use gpui::{
+    AnyWindowHandle, App, AsyncWindowContext, Entity, Task, UniformListScrollHandle, Window, point,
+    px,
+};
 
 use crate::browser::{Browser, Services, Status};
-use crate::browser_view::{BrowserView, open_view};
+use crate::workspace_view::{WorkspaceView, open_view};
 
 /// Startup work must not count as part of what is measured.
 const SETTLE: Duration = Duration::from_secs(2);
+
+/// Something that takes longer is broken.
+const PATIENCE: Duration = Duration::from_secs(20);
 
 /// What to measure. Without anything set, the window behaves as always.
 #[derive(Debug, Default)]
@@ -24,6 +30,11 @@ pub struct Bench {
     pub frames: Option<PathBuf>,
     /// Where to write how long the folder took to open.
     pub trace: Option<PathBuf>,
+    /// Trace also how long it takes to return to the folder from a second tab.
+    pub switches_tab: bool,
+    /// Trace also how long this file takes to show after it was made. It has to be in the
+    /// folder and must not exist; it is deleted afterwards.
+    pub new_file: Option<PathBuf>,
 }
 
 /// Opens the window; to trace, on the list of drives, and moves to `start` from there.
@@ -43,32 +54,56 @@ pub fn open_window(
     cx.spawn(async move |cx| {
         let window = window.await?;
         cx.background_executor().timer(SETTLE).await;
-        window.update(cx, |view, window, cx| {
+        window.update(cx, |workspace, window, cx| {
+            let view = workspace.active_view().read(cx);
             let scroll = view.scroll.clone();
-            let next = move |window: &mut Window, _: &mut App| {
+            let browser = view.browser.clone();
+            let scroll = move |window: &mut Window| {
                 if let Some(length) = bench.autoscroll {
                     AutoScroll::start(scroll, length, bench.frames, window);
                 }
             };
             match (traced, bench.trace) {
                 (Some(folder), Some(out)) => {
-                    trace(&view.browser.clone(), folder, out, next, window, cx);
+                    let workspace = cx.entity();
+                    let list = browser.clone();
+                    let next = move |mut log: String, window: &mut Window, cx: &mut App| {
+                        let more = async move |cx: &mut AsyncWindowContext| {
+                            if bench.switches_tab {
+                                let ms = switch_tab(&workspace, cx).await?;
+                                let _ = writeln!(log, "switch_tab,{ms:.3}");
+                            }
+                            if let Some(file) = &bench.new_file {
+                                let ms = show_new_file(&list, file, cx).await?;
+                                let _ = writeln!(log, "new_file,{ms:.3}");
+                            }
+                            write(&out, &log);
+                            cx.update(|window, _| scroll(window))
+                        };
+                        window
+                            .spawn(cx, async move |cx| {
+                                if let Err(error) = more(cx).await {
+                                    eprintln!("cannot measure: {error:#}");
+                                }
+                            })
+                            .detach();
+                    };
+                    trace(&browser, folder, next, window, cx);
                 }
-                _ => next(window, cx),
+                _ => scroll(window),
             }
         })?;
         Ok(window.into())
     })
 }
 
-/// Opens `folder` and writes when its first rows and all of them were on screen.
+/// Opens `folder` and logs when its first rows and all of them were on screen.
 fn trace(
     browser: &Entity<Browser>,
     folder: Location,
-    out: PathBuf,
-    next: impl FnOnce(&mut Window, &mut App) + 'static,
+    next: impl FnOnce(String, &mut Window, &mut App) + 'static,
     window: &mut Window,
-    cx: &mut gpui::Context<BrowserView>,
+    cx: &mut gpui::Context<WorkspaceView>,
 ) {
     let start = Instant::now();
     browser.update(cx, |browser, cx| browser.go(folder, cx));
@@ -83,7 +118,7 @@ fn trace(
         for (happened, event) in [(is_first, "first_row"), (is_over, "complete")] {
             if happened && next.is_some() {
                 let log = Rc::clone(&log);
-                window.on_next_frame(move |_, _| {
+                after_drawing(window, move |_, _| {
                     let mut text = log.take();
                     let ms = start.elapsed().as_secs_f64() * 1000.0;
                     // Writing to a string cannot fail.
@@ -93,14 +128,79 @@ fn trace(
             }
         }
         if is_over && let Some(next) = next.take() {
-            let (log, out) = (Rc::clone(&log), out.clone());
-            window.on_next_frame(move |window, cx| {
-                write(&out, &log.take());
-                next(window, cx);
-            });
+            let log = Rc::clone(&log);
+            after_drawing(window, move |window, cx| next(log.take(), window, cx));
         }
     })
     .detach();
+}
+
+/// Runs `then` once what has changed is on screen: GPUI calls back before it draws a frame, so
+/// only the one after that is sure to come later.
+fn after_drawing(window: &mut Window, then: impl FnOnce(&mut Window, &mut App) + 'static) {
+    window.refresh();
+    window.on_next_frame(|window, _| window.on_next_frame(then));
+}
+
+/// Draws frames until one shows what `is_there` waits for.
+async fn shown(
+    cx: &mut AsyncWindowContext,
+    mut is_there: impl FnMut(&mut App) -> bool,
+) -> anyhow::Result<()> {
+    let start = Instant::now();
+    loop {
+        let was_there = cx.update(|_, cx| is_there(cx))?;
+        let (drawn, next_frame) = async_channel::bounded(1);
+        cx.update(|window, _| {
+            after_drawing(window, move |_, _| {
+                let _ = drawn.try_send(());
+            });
+        })?;
+        next_frame.recv().await?;
+        if was_there {
+            return Ok(());
+        }
+        anyhow::ensure!(start.elapsed() < PATIENCE, "nothing came");
+    }
+}
+
+/// How long the way back from a new tab with the same folder takes.
+async fn switch_tab(
+    workspace: &Entity<WorkspaceView>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<f64> {
+    workspace.update_in(cx, |workspace, window, cx| workspace.new_tab(window, cx))?;
+    let is_complete = |cx: &mut App| {
+        let view = workspace.read(cx).active_view().read(cx);
+        let browser = view.browser.read(cx);
+        !matches!(browser.status(), Status::Loading | Status::Slow)
+    };
+    shown(cx, is_complete).await?;
+    cx.background_executor().timer(SETTLE).await;
+    let start = Instant::now();
+    workspace.update_in(cx, |workspace, window, cx| workspace.select(0, window, cx))?;
+    shown(cx, |_| true).await?;
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    // Coming back reads the folder again, which is not to disturb what follows.
+    cx.background_executor().timer(SETTLE).await;
+    Ok(ms)
+}
+
+/// How long after `file` was made its row shows.
+async fn show_new_file(
+    browser: &Entity<Browser>,
+    file: &Path,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<f64> {
+    let count = |cx: &App| browser.read(cx).total();
+    let before = cx.update(|_, cx| count(cx))?;
+    let start = Instant::now();
+    std::fs::File::create_new(file)?;
+    let is_there = shown(cx, |cx| count(cx) > before).await;
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    std::fs::remove_file(file)?;
+    is_there?;
+    Ok(ms)
 }
 
 fn write(out: &PathBuf, text: &str) {

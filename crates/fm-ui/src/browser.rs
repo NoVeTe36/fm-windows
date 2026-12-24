@@ -1,20 +1,30 @@
 use std::ffi::OsStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use fm_core::{
     Collation, Entry, EntryTable, Filter, History, Location, Sort, SortBy, Visible, sorted, visible,
 };
-use fm_engine::{DateText, Event, ListError, Lister, OpenError, Opener};
+use fm_engine::{
+    DateText, Event, Following, IconSource, ListError, Lister, OpenError, Opener, Signal, Watcher,
+};
 use gpui::{AppContext, Context, EventEmitter, Task};
 
 /// What the window needs from the system.
+#[derive(Clone)]
 pub struct Services {
     pub lister: Lister,
+    pub watcher: Watcher,
     pub names: Arc<dyn Collation>,
     pub opener: Arc<dyn Opener>,
     pub dates: Arc<dyn DateText>,
+    pub icons: Arc<dyn IconSource>,
 }
+
+/// How long a read waits for the watch. Only when the watch is ready first can no change
+/// fall between the two, but a list must not wait for that.
+const WATCH_FIRST: Duration = Duration::from_millis(200);
 
 /// How far reading the current location has come.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +35,8 @@ pub enum Status {
     Ready,
     /// Entries read before the failure are still shown.
     Failed(ListError),
+    /// The shown entries are from before the connection was lost.
+    Outdated(ListError),
 }
 
 /// Something that went wrong without changing the list.
@@ -41,6 +53,8 @@ pub enum BrowserEvent {
     Moved,
     /// The selected row should be brought into view.
     Reveal,
+    /// The same location was read again; rows may have moved.
+    Refreshed,
 }
 
 /// One list: where it is, what it shows, and what is selected.
@@ -52,15 +66,32 @@ pub struct Browser {
     shown: Rows,
     /// Position of the selected row, found by the name that `history` remembers.
     selected: Option<usize>,
+    /// Where the selected row was, if it disappeared by itself.
+    gone_from: Option<usize>,
     sort: Sort,
     filter: Filter,
     show_hidden: bool,
     notice: Option<Notice>,
 
+    /// Whether anyone sees the list. Without that, nobody follows its changes.
+    is_visible: bool,
+    following: Option<(Following, Task<()>)>,
+    /// A read that waits for the watch, at most until this ends.
+    starting: Option<Task<()>>,
     /// Replaced, and so cancelled, by the next location.
-    reading: Task<()>,
+    reading: Option<Task<()>>,
+    /// The read is a look at what changed, which nobody asked for. The old status stays until
+    /// it is over, and also the old rows when it fails.
+    is_quiet: bool,
     /// How reading ended, once it did.
     outcome: Option<Result<(), ListError>>,
+    /// Something changed since the current read began.
+    is_stale: bool,
+    /// When the current read began, until its rows are shown.
+    began: Option<Instant>,
+    /// A folder that takes long to read gets a rest before it is read again unasked.
+    rests_until: Instant,
+    resting: Option<Task<()>>,
     is_slow: bool,
     /// Read, but not yet among the shown rows.
     waiting: Vec<Arc<EntryTable>>,
@@ -100,17 +131,27 @@ impl EventEmitter<BrowserEvent> for Browser {}
 
 impl Browser {
     pub fn new(services: Services, start: Location, cx: &mut Context<Self>) -> Self {
+        let now = cx.background_executor().now();
         let mut browser = Self {
             services,
             history: History::new(start),
             shown: Rows::default(),
             selected: None,
+            gone_from: None,
             sort: Sort::default(),
             filter: Filter::default(),
             show_hidden: false,
             notice: None,
-            reading: Task::ready(()),
+            is_visible: true,
+            following: None,
+            starting: None,
+            reading: None,
+            is_quiet: false,
             outcome: None,
+            is_stale: false,
+            began: None,
+            rests_until: now,
+            resting: None,
             is_slow: false,
             waiting: Vec::new(),
             is_outdated: false,
@@ -118,7 +159,7 @@ impl Browser {
             arranging: None,
             is_dirty: false,
         };
-        browser.read(cx);
+        browser.follow_and_read(false, cx);
         browser
     }
 
@@ -127,9 +168,11 @@ impl Browser {
     }
 
     pub fn status(&self) -> Status {
+        let is_complete = self.waiting.is_empty() && !self.is_outdated;
         match self.outcome {
+            Some(Err(error)) if self.is_quiet && self.total() > 0 => Status::Outdated(error),
             Some(Err(error)) => Status::Failed(error),
-            Some(Ok(())) if self.waiting.is_empty() && !self.is_outdated => Status::Ready,
+            Some(Ok(())) if self.is_quiet || is_complete => Status::Ready,
             None if self.is_slow => Status::Slow,
             _ => Status::Loading,
         }
@@ -243,12 +286,32 @@ impl Browser {
     /// Reads the current location again and keeps the old rows until that is done.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.notice = None;
+        // Also watches anew, in case another folder has the name by now.
+        self.follow_and_read(false, cx);
         self.is_outdated = true;
-        // Reading stops an arrangement that is under way, but its order or filter still counts.
-        self.is_dirty |= self.arranging.is_some();
-        self.read(cx);
         self.arrange(cx);
         cx.notify();
+    }
+
+    /// Follows changes only while the list can be seen. A list that comes back into sight is
+    /// read again, and shows its old rows until then.
+    pub fn set_visible(&mut self, is_visible: bool, cx: &mut Context<Self>) {
+        if is_visible == self.is_visible {
+            return;
+        }
+        self.is_visible = is_visible;
+        if !is_visible {
+            self.following = None;
+            self.resting = None;
+            if self.starting.take().is_some() {
+                self.read(cx);
+            }
+        } else if self.is_busy() {
+            // The watch says when it is ready, and that leads to another read.
+            self.follow(cx);
+        } else {
+            self.follow_and_read(true, cx);
+        }
     }
 
     /// Opens the selected folder here, or the selected file with its application.
@@ -290,16 +353,20 @@ impl Browser {
         let name = entry.name().to_vec();
         self.history.select(Some(name));
         self.selected = Some(position);
+        self.gone_from = None;
         self.notice = None;
         cx.emit(BrowserEvent::Reveal);
         cx.notify();
     }
 
-    /// Moves the selection by some rows; without one, selects the first row.
+    /// Moves the selection by some rows; without one, selects the first row. When the selected
+    /// row disappeared, the next one is already in its place.
     pub fn move_by(&mut self, rows: isize, cx: &mut Context<Self>) {
-        let position = self
-            .selected
-            .map_or(0, |position| position.saturating_add_signed(rows));
+        let position = match (self.selected, self.gone_from) {
+            (Some(position), _) => position.saturating_add_signed(rows),
+            (None, Some(gone)) => gone.saturating_add_signed(rows - isize::from(rows > 0)),
+            (None, None) => 0,
+        };
         self.select(position, cx);
     }
 
@@ -314,9 +381,12 @@ impl Browser {
         let len = self.len();
         let start = self
             .selected
-            .map_or(0, |position| position + usize::from(is_next));
+            .map(|position| position + usize::from(is_next))
+            .or(self.gone_from)
+            .unwrap_or(0)
+            .min(len);
         let typed = Filter::new(typed);
-        let found = (start..len).chain(0..start.min(len)).find(|&position| {
+        let found = (start..len).chain(0..start).find(|&position| {
             self.entry(position)
                 .is_some_and(|entry| typed.starts(entry.name()))
         });
@@ -354,22 +424,157 @@ impl Browser {
     fn moved(&mut self, cx: &mut Context<Self>) {
         self.shown = Rows::default();
         self.selected = None;
+        self.gone_from = None;
         self.filter = Filter::default();
         self.notice = None;
-        self.is_outdated = false;
-        self.read(cx);
+        self.follow_and_read(false, cx);
         cx.emit(BrowserEvent::Moved);
         cx.notify();
     }
 
-    fn read(&mut self, cx: &mut Context<Self>) {
+    /// Ends all work at once. The window may hold on to this for another frame, and a server
+    /// that does not answer should not be asked for that long.
+    pub fn close(&mut self) {
+        self.is_visible = false;
+        self.following = None;
+        self.prepare(true);
+    }
+
+    /// Gives back the memory of a list that nobody sees. It is read again when it is shown.
+    ///
+    /// Returns whether it could: what is still under way is needed.
+    pub fn forget_rows(&mut self) -> bool {
+        if self.is_visible || self.is_busy() {
+            return false;
+        }
+        self.shown = Rows::default();
+        self.selected = None;
         self.outcome = None;
         self.is_slow = false;
+        true
+    }
+
+    /// Reads as soon as changes are noticed, so that none is missed in between.
+    fn follow_and_read(&mut self, is_quiet: bool, cx: &mut Context<Self>) {
+        self.prepare(is_quiet);
+        // A new place has no old rows to keep.
+        self.is_outdated = is_quiet;
+        if !self.is_visible {
+            self.read(cx);
+            return;
+        }
+        // Gives back the place among the watches before asking for another.
+        self.following = None;
+        self.follow(cx);
+        let patience = cx.background_executor().timer(WATCH_FIRST);
+        self.starting = Some(cx.spawn(async move |this, cx| {
+            patience.await;
+            // Fails only when the list is gone.
+            let _ = this.update(cx, |this, cx| this.read(cx));
+        }));
+    }
+
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        let following = self.services.watcher.follow(self.location().clone());
+        let signals = following.signals.clone();
+        let listening = cx.spawn(async move |this, cx| {
+            while let Ok(signal) = signals.recv().await {
+                if this.update(cx, |this, cx| this.hear(signal, cx)).is_err() {
+                    return;
+                }
+            }
+        });
+        self.following = Some((following, listening));
+    }
+
+    fn hear(&mut self, signal: Signal, cx: &mut Context<Self>) {
+        if self.starting.is_some() {
+            self.read(cx);
+            return;
+        }
+        match signal {
+            Signal::Lost(error) => {
+                self.prepare(true);
+                self.fail_quietly(error);
+                self.arrange(cx);
+                cx.notify();
+            }
+            Signal::Ready | Signal::Changed | Signal::Poll => self.look_again(cx),
+        }
+    }
+
+    /// Reads again without a word, now or as soon as that makes sense.
+    fn look_again(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            self.is_stale = true;
+            return;
+        }
+        if self.resting.is_some() {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let rest = self.rests_until.saturating_duration_since(now);
+        if rest.is_zero() {
+            self.prepare(true);
+            self.read(cx);
+            return;
+        }
+        let rested = cx.background_executor().timer(rest);
+        self.resting = Some(cx.spawn(async move |this, cx| {
+            rested.await;
+            // Fails only when the list is gone.
+            let _ = this.update(cx, |this, cx| {
+                this.resting = None;
+                this.look_again(cx);
+            });
+        }));
+    }
+
+    /// Whether what was read last is not yet complete or not yet shown. Reading again now
+    /// would throw that away, and in a folder that always changes nothing would ever show.
+    fn is_busy(&self) -> bool {
+        self.starting.is_some()
+            || self.reading.is_some()
+            || self.arranging.is_some()
+            || !self.waiting.is_empty()
+    }
+
+    /// Stops everything about the last read. The shown rows stay until the next one is done.
+    fn prepare(&mut self, is_quiet: bool) {
+        self.is_quiet = is_quiet;
+        if !is_quiet {
+            self.outcome = None;
+            self.is_slow = false;
+        }
+        self.is_outdated = true;
         self.is_climbing = false;
+        self.starting = None;
+        self.reading = None;
+        self.resting = None;
         self.waiting.clear();
-        self.arranging = None;
+        // An arrangement under way stops, but its order or filter still counts.
+        self.is_dirty |= self.arranging.take().is_some();
+    }
+
+    /// A look at what changed failed. What was there before may still be useful.
+    fn fail_quietly(&mut self, error: ListError) {
+        self.reading = None;
+        self.waiting.clear();
+        self.is_outdated = false;
+        self.outcome = Some(Err(error));
+        if matches!(error, ListError::NotFound | ListError::NotAFolder) {
+            self.is_dirty |= self.arranging.take().is_some();
+            self.shown = Rows::default();
+            self.selected = None;
+        }
+    }
+
+    fn read(&mut self, cx: &mut Context<Self>) {
+        self.starting = None;
+        self.is_stale = false;
+        self.began = Some(cx.background_executor().now());
         let listing = self.services.lister.open(self.location().clone());
-        self.reading = cx.spawn(async move |this, cx| {
+        self.reading = Some(cx.spawn(async move |this, cx| {
             loop {
                 // A reader that stops without a word has crashed.
                 let first = listing.events.recv().await;
@@ -383,7 +588,7 @@ impl Browser {
                     return;
                 }
             }
-        });
+        }));
     }
 
     /// Takes in what was read. Returns whether that was the end.
@@ -395,7 +600,11 @@ impl Browser {
                     self.waiting.push(Arc::new(batch));
                 }
                 Event::Slow => self.is_slow = true,
-                Event::Done => self.outcome = Some(Ok(())),
+                Event::Done => {
+                    self.outcome = Some(Ok(()));
+                    self.reading = None;
+                }
+                Event::Failed(error) if self.is_quiet => self.fail_quietly(error),
                 Event::Failed(error) => {
                     if self.is_climbing
                         && let Some(parent) = self.location().parent()
@@ -406,12 +615,28 @@ impl Browser {
                         return true;
                     }
                     self.outcome = Some(Err(error));
+                    self.reading = None;
                 }
             }
         }
         self.arrange(cx);
+        self.settle(cx);
         cx.notify();
-        self.outcome.is_some()
+        self.reading.is_none()
+    }
+
+    /// Once everything read is shown, sees to what changed in the meantime.
+    fn settle(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        if let Some(began) = self.began.take() {
+            let now = cx.background_executor().now();
+            self.rests_until = now + 2 * now.saturating_duration_since(began);
+        }
+        if std::mem::take(&mut self.is_stale) {
+            self.look_again(cx);
+        }
     }
 
     /// Arranges again from the start, for another order or filter.
@@ -429,7 +654,7 @@ impl Browser {
             return;
         }
         // After a refresh, half a list instead of a whole one would be a step back.
-        let takes_waiting = !self.is_outdated || self.outcome.is_some();
+        let takes_waiting = !self.is_outdated || self.reading.is_none() && self.starting.is_none();
         let replaces = takes_waiting && self.is_outdated;
         let batches = if takes_waiting {
             self.waiting.clone()
@@ -468,7 +693,11 @@ impl Browser {
                     this.is_outdated = false;
                 }
                 this.show(rows, is_changed, cx);
+                if replaces {
+                    cx.emit(BrowserEvent::Refreshed);
+                }
                 this.arrange(cx);
+                this.settle(cx);
             });
         });
         self.arranging = Some(Arranging {
@@ -479,9 +708,15 @@ impl Browser {
 
     fn show(&mut self, rows: Rows, is_changed: bool, cx: &mut Context<Self>) {
         self.shown = rows;
-        let had_selection = self.selected.is_some();
+        let before = self.selected.take();
+        let had_selection = before.is_some();
         self.selected = self.find_selected();
-        if self.selected.is_some() && (is_changed || !had_selection) {
+        self.gone_from = if self.selected.is_some() || is_changed {
+            None
+        } else {
+            before.or(self.gone_from)
+        };
+        if self.selected.is_some() && (is_changed || !had_selection && !self.is_quiet) {
             cx.emit(BrowserEvent::Reveal);
         }
         cx.notify();
@@ -546,11 +781,10 @@ impl Arrange {
 mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
 
     use fm_core::RawEntry;
-    use fm_engine::OpenError;
-    use fm_testkit::{Answer, FakeSource, Gate, folder};
+    use fm_engine::{Change, OpenError};
+    use fm_testkit::{Answer, FakeIcons, FakeSource, FakeWatch, Gate, WatchAnswer, folder};
     use gpui::{Entity, TestAppContext};
 
     use super::*;
@@ -583,6 +817,7 @@ mod tests {
 
     struct Test<'a> {
         source: Arc<FakeSource>,
+        watch: Arc<FakeWatch>,
         opened: Arc<Opened>,
         browser: Entity<Browser>,
         cx: &'a mut TestAppContext,
@@ -595,16 +830,20 @@ mod tests {
             let source = Arc::new(FakeSource::default());
             source.set(r"C:\", answer);
             source.set_drives(Answer::names(&["C: Windows\\", "D:\\"]));
+            let watch = Arc::new(FakeWatch::default());
             let opened = Arc::new(Opened::default());
             let services = Services {
                 lister: Lister::new(source.clone()),
+                watcher: Watcher::new(watch.clone()),
                 names: Arc::new(ByUnit),
                 opener: opened.clone(),
                 dates: Arc::new(NoDates),
+                icons: Arc::new(FakeIcons::default()),
             };
             let browser = cx.new(|cx| Browser::new(services, folder(r"C:\"), cx));
             Self {
                 source,
+                watch,
                 opened,
                 browser,
                 cx,
@@ -915,6 +1154,33 @@ mod tests {
     }
 
     #[gpui::test]
+    fn when_the_selected_file_disappears_the_keys_go_on_from_there(cx: &mut TestAppContext) {
+        for (rows, expected) in [(1, "[d]"), (-1, "[b]"), (9, "[e]")] {
+            let mut test = Test::new(Answer::names(&["a", "b", "c", "d", "e"]), cx);
+            test.ready();
+            test.select("c");
+            test.source
+                .set(r"C:\", Answer::names(&["a", "b", "d", "e"]));
+            test.watch.report(r"C:\", Change::Changed);
+            test.until("the change", |browser| browser.len() == 4);
+            assert_eq!(test.shown(), ["a", "b", "d", "e"]);
+
+            test.act(|browser, cx| browser.move_by(rows, cx));
+            assert!(test.shown().contains(&expected.to_owned()), "{rows}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_refresh_watches_anew(cx: &mut TestAppContext) {
+        let mut test = Test::new(Answer::names(&["a"]), cx);
+        test.ready();
+        let before = test.watch.started();
+        test.act(|browser, cx| browser.refresh(cx));
+        test.ready();
+        assert_eq!(test.watch.started(), before + 1);
+    }
+
+    #[gpui::test]
     fn typing_jumps_to_a_name(cx: &mut TestAppContext) {
         let mut test = Test::new(Answer::names(&["Tiếng", "Tài", "ab", "tim"]), cx);
         test.ready();
@@ -1010,5 +1276,193 @@ mod tests {
         assert_eq!(test.shown(), ["x"]);
         test.browser
             .read_with(test.cx, |browser, _| assert_eq!(browser.notice(), None));
+    }
+
+    impl Test<'_> {
+        /// Tells that `C:\` changed.
+        fn change(&mut self) {
+            self.watch.report(r"C:\", Change::Changed);
+        }
+
+        fn watched(&mut self) {
+            let start = Instant::now();
+            while self.watch.running().is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(5), "never watched");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// Lets everything happen that is going to.
+        fn settle(&mut self) {
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(10));
+                self.cx.run_until_parked();
+            }
+        }
+
+        fn reads(&self) -> usize {
+            self.source.calls().len()
+        }
+    }
+
+    #[gpui::test]
+    fn a_new_file_shows_up_by_itself(cx: &mut TestAppContext) {
+        let mut test = Test::new(Answer::names(&["ab", "broken.txt", "x"]), cx);
+        test.ready();
+        test.watched();
+        test.select("broken.txt");
+        test.act(|browser, cx| browser.set_filter("b", cx));
+        test.ready();
+        test.act(|browser, cx| browser.open_selected(cx));
+        test.until("the message", |browser| browser.notice().is_some());
+
+        test.source
+            .set(r"C:\", Answer::names(&["ab", "abc", "broken.txt", "x"]));
+        test.change();
+        test.until("the new file", |browser| browser.len() == 3);
+
+        assert_eq!(test.shown(), ["ab", "abc", "[broken.txt]"]);
+        test.browser
+            .read_with(test.cx, |browser, _| assert!(browser.notice().is_some()));
+    }
+
+    #[gpui::test]
+    fn a_refresh_by_itself_is_not_announced(cx: &mut TestAppContext) {
+        let mut test = Test::new(Answer::names(&["a"]), cx);
+        test.ready();
+        test.watched();
+        let gate = Gate::default();
+        test.source
+            .set(r"C:\", Answer::names(&["a", "b"]).behind(&gate));
+        test.change();
+        test.settle();
+        assert_eq!(test.reads(), 2);
+        assert_eq!(test.status(), Status::Ready);
+        gate.allow(2);
+        test.until("the new file", |browser| browser.len() == 2);
+        assert_eq!(test.status(), Status::Ready);
+    }
+
+    #[gpui::test]
+    fn changes_during_a_read_lead_to_one_more(cx: &mut TestAppContext) {
+        let gate = Gate::default();
+        let mut test = Test::new(Answer::names(&["a"]).behind(&gate), cx);
+        test.watched();
+        test.settle();
+        assert_eq!(test.reads(), 1);
+        for _ in 0..3 {
+            test.change();
+            test.settle();
+        }
+        assert_eq!(test.reads(), 1);
+
+        test.source.set(r"C:\", Answer::names(&["a", "b"]));
+        gate.allow(2);
+        test.until("the new file", |browser| browser.len() == 2);
+        test.settle();
+        assert_eq!(test.reads(), 2);
+    }
+
+    #[gpui::test]
+    fn a_watch_that_is_late_leads_to_one_more_read(cx: &mut TestAppContext) {
+        let mut test = Test::new(Answer::names(&["a"]), cx);
+        test.ready();
+        let gate = Gate::default();
+        test.watch.set(r"C:\new", WatchAnswer::Hangs(gate.clone()));
+        test.source.set(r"C:\new", Answer::names(&["x"]));
+        test.act(|browser, cx| browser.go(folder(r"C:\new"), cx));
+        test.settle();
+        assert_eq!(test.reads(), 1);
+        test.cx.executor().advance_clock(Duration::from_millis(200));
+        test.ready();
+        assert_eq!(test.shown(), ["x"]);
+        assert_eq!(test.reads(), 2);
+
+        gate.allow(1);
+        test.settle();
+        assert_eq!(test.reads(), 3);
+    }
+
+    #[gpui::test]
+    fn a_lost_connection_keeps_the_list(cx: &mut TestAppContext) {
+        let mut test = Test::new(Answer::names(&["a", "b"]), cx);
+        test.ready();
+        test.watched();
+        test.select("b");
+        test.source
+            .set(r"C:\", Answer::error(ListError::Unreachable));
+        test.change();
+        let lost = Status::Outdated(ListError::Unreachable);
+        test.until("the loss", |browser| browser.status() == lost);
+        assert_eq!(test.shown(), ["a", "[b]"]);
+        test.act(|browser, cx| browser.set_filter("b", cx));
+        test.until("the filter", |browser| browser.len() == 1);
+
+        test.source.set(r"C:\", Answer::names(&["b", "bc"]));
+        test.change();
+        test.ready();
+        test.until("the new file", |browser| browser.len() == 2);
+        assert_eq!(test.shown(), ["[b]", "bc"]);
+    }
+
+    #[gpui::test]
+    fn a_folder_that_was_deleted_shows_nothing(cx: &mut TestAppContext) {
+        let mut test = Test::new(Answer::names(&["a", "b"]), cx);
+        test.ready();
+        test.watched();
+        test.watch.report(r"C:\", Change::Lost(ListError::NotFound));
+        let gone = Status::Failed(ListError::NotFound);
+        test.until("the loss", |browser| browser.status() == gone);
+        assert_eq!(test.shown(), [""; 0]);
+    }
+
+    #[gpui::test]
+    fn a_slow_folder_gets_time_to_rest(cx: &mut TestAppContext) {
+        let mut test = Test::new(Answer::names(&["a"]), cx);
+        test.ready();
+        test.watched();
+        let gate = Gate::default();
+        test.source.set(r"C:\", Answer::names(&["b"]).behind(&gate));
+        test.change();
+        test.settle();
+        assert_eq!(test.reads(), 2);
+        test.cx.executor().advance_clock(Duration::from_secs(3));
+        gate.allow(2);
+        test.until("the read", |browser| {
+            browser.entry(0).unwrap().display_name() == "b"
+        });
+
+        test.source.set(r"C:\", Answer::names(&["c"]));
+        test.change();
+        test.settle();
+        test.cx.executor().advance_clock(Duration::from_secs(5));
+        test.settle();
+        assert_eq!(test.reads(), 2);
+        test.cx.executor().advance_clock(Duration::from_secs(1));
+        test.settle();
+        assert_eq!(test.reads(), 3);
+        assert_eq!(test.shown(), ["c"]);
+    }
+
+    #[gpui::test]
+    fn a_list_out_of_sight_is_not_followed(cx: &mut TestAppContext) {
+        let mut test = Test::new(Answer::names(&["a", "b"]), cx);
+        test.ready();
+        test.watched();
+        test.act(|browser, cx| browser.set_visible(false, cx));
+        test.settle();
+        assert!(test.watch.running().is_empty());
+
+        let gate = Gate::default();
+        test.source.set(r"C:\", Answer::names(&["c"]).behind(&gate));
+        test.act(|browser, cx| browser.set_visible(true, cx));
+        test.watched();
+        test.settle();
+        assert_eq!(test.shown(), ["a", "b"]);
+        assert_eq!(test.status(), Status::Ready);
+        gate.allow(2);
+        test.until("the new list", |browser| browser.len() == 1);
+        assert_eq!(test.shown(), ["c"]);
+        assert_eq!(test.reads(), 2);
     }
 }

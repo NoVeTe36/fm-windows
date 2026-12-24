@@ -1,28 +1,31 @@
 use std::ops::Range;
 use std::time::Duration;
 
-use fm_core::{Location, SortBy};
+use fm_core::{Entry, Location, SortBy};
+use fm_engine::icon_key;
 use gpui::{
-    AnyWindowHandle, App, Bounds, ClickEvent, Context, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton,
-    NavigationDirection, Pixels, Point, Render, Role, ScrollStrategy, SharedString, Task,
-    UTF16Selection, UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowOptions,
-    actions, canvas, div, prelude::*, px, size, uniform_list,
+    App, Bounds, ClickEvent, Context, ElementInputHandler, Entity, EntityInputHandler,
+    EventEmitter, FocusHandle, Focusable, FontWeight, ImageSource, KeyBinding, MouseButton,
+    NavigationDirection, Pixels, Point, Render, Role, ScrollStrategy, Task, UTF16Selection,
+    UniformListScrollHandle, Window, actions, canvas, div, img, prelude::*, px, uniform_list,
 };
 
 use crate::browser::{Browser, BrowserEvent, Services, Status};
+use crate::icon_cache::IconCache;
 use crate::text;
 use crate::text_input::{self, Changed, TextInput};
 use crate::theme::Theme;
 use crate::type_ahead::{BackspaceMeans, TypeAhead, Wanted};
+use crate::workspace::{self, Columns};
 
 const ROW_HEIGHT: f32 = 28.0;
+const ICON_SIZE: f32 = 16.0;
 const DATE_WIDTH: f32 = 150.0;
 const KIND_WIDTH: f32 = 110.0;
 const SIZE_WIDTH: f32 = 100.0;
 
 /// Part of Windows 11, so the application brings no images of its own.
-const ICONS: &str = "Segoe Fluent Icons";
+pub(crate) const ICONS: &str = "Segoe Fluent Icons";
 const ICON_BACK: &str = "\u{E72B}";
 const ICON_FORWARD: &str = "\u{E72A}";
 const ICON_UP: &str = "\u{E74A}";
@@ -42,6 +45,7 @@ actions!(
         First,
         Last,
         Open,
+        OpenInTab,
         BackspaceInList,
         Back,
         Forward,
@@ -68,6 +72,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", First, list),
         KeyBinding::new("end", Last, list),
         KeyBinding::new("enter", Open, list),
+        KeyBinding::new("ctrl-enter", OpenInTab, list),
         KeyBinding::new("backspace", BackspaceInList, list),
         KeyBinding::new("shift-backspace", BackspaceInList, list),
         KeyBinding::new("alt-left", Back, window),
@@ -84,17 +89,46 @@ pub fn bind_keys(cx: &mut App) {
     text_input::bind_keys(cx);
 }
 
-/// The whole window: address, filter, list and status line.
+/// What the window around the panes needs to know.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrowserViewEvent {
+    /// Another location is shown.
+    Moved,
+    OpenInTab(Location),
+}
+
+/// The parts of a tab that the keyboard can be in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Part {
+    #[default]
+    List,
+    Address,
+    Filter,
+}
+
+/// One tab: address, filter, list and status line.
 pub struct BrowserView {
     pub(crate) browser: Entity<Browser>,
+    icons: Entity<IconCache>,
     address: Entity<TextInput>,
     filter: Entity<TextInput>,
     list_focus: FocusHandle,
     pub(crate) scroll: UniformListScrollHandle,
+    /// Where the rows on screen begin, and their names.
+    seen_from: usize,
+    seen_offset: Pixels,
+    seen: Vec<Vec<u16>>,
     typed: TypeAhead,
     /// A Backspace that goes back, unless a letter comes first.
     going_back: Option<Task<()>>,
+    /// Where the keyboard was when the tab was left.
+    left_in: Part,
+    columns: Columns,
+    /// Its rows were given back to save memory, and with them the place in the list.
+    has_forgotten: bool,
 }
+
+impl EventEmitter<BrowserViewEvent> for BrowserView {}
 
 /// How long to wait for that letter. Input methods send both at once.
 const LETTER_BEHIND_BACKSPACE: Duration = Duration::from_millis(100);
@@ -102,25 +136,19 @@ const LETTER_BEHIND_BACKSPACE: Duration = Duration::from_millis(100);
 impl BrowserView {
     pub fn new(
         services: Services,
+        icons: Entity<IconCache>,
         start: Location,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.set_global(Theme::matching(window.appearance()));
-        window
-            .observe_window_appearance(|window, cx| {
-                cx.set_global(Theme::matching(window.appearance()));
-                window.refresh();
-            })
-            .detach();
-
         let browser = cx.new(|cx| Browser::new(services, start, cx));
         let address = cx.new(|cx| TextInput::new(text::ADDRESS, Role::TextInput, cx));
         let filter = cx.new(|cx| TextInput::new(text::FILTER, Role::SearchInput, cx));
         cx.observe(&browser, |_, _, cx| cx.notify()).detach();
-        cx.subscribe_in(&browser, window, |this, _, event, window, cx| match event {
-            BrowserEvent::Moved => this.moved(window, cx),
+        cx.observe(&icons, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&browser, |this, _, event, cx| match event {
+            BrowserEvent::Moved => this.moved(cx),
             BrowserEvent::Reveal => this.reveal_selected(cx),
+            BrowserEvent::Refreshed => this.keep_place(cx),
         })
         .detach();
         cx.subscribe(&filter, |this, filter, _: &Changed, cx| {
@@ -131,28 +159,105 @@ impl BrowserView {
         .detach();
 
         let list_focus = cx.focus_handle();
-        window.focus(&list_focus, cx);
         let mut view = Self {
             browser,
+            icons,
             address,
             filter,
             list_focus,
             scroll: UniformListScrollHandle::new(),
+            seen_from: 0,
+            seen_offset: px(0.0),
+            seen: Vec::new(),
             typed: TypeAhead::default(),
             going_back: None,
+            left_in: Part::default(),
+            columns: workspace::columns(f32::MAX),
+            has_forgotten: false,
         };
-        view.moved(window, cx);
+        view.moved(cx);
         view
     }
 
     /// Brings everything around the list in line with a new location.
-    fn moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn moved(&mut self, cx: &mut Context<Self>) {
         self.typed = TypeAhead::default();
         self.going_back = None;
         self.show_address(cx);
         self.filter.update(cx, |filter, cx| filter.set_text("", cx));
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-        window.set_window_title(&title(self.browser.read(cx).location()));
+        cx.emit(BrowserViewEvent::Moved);
+    }
+
+    pub fn location<'a>(&self, cx: &'a App) -> &'a Location {
+        self.browser.read(cx).location()
+    }
+
+    /// Gives this tab the keyboard, where it was before.
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let part = match self.left_in {
+            Part::List => self.list_focus.clone(),
+            Part::Address => self.address.focus_handle(cx),
+            Part::Filter => self.filter.focus_handle(cx),
+        };
+        window.focus(&part, cx);
+        cx.notify();
+    }
+
+    /// Remembers where the keyboard is, before it goes elsewhere.
+    pub fn leave(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.left_in = if self.address.focus_handle(cx).is_focused(window) {
+            Part::Address
+        } else if self.filter.focus_handle(cx).is_focused(window) {
+            Part::Filter
+        } else {
+            Part::List
+        };
+        // The letter that a Backspace waits for would go elsewhere now.
+        self.typed = TypeAhead::default();
+        self.going_back = None;
+    }
+
+    pub fn set_visible(&mut self, is_visible: bool, cx: &mut Context<Self>) {
+        self.browser
+            .update(cx, |browser, cx| browser.set_visible(is_visible, cx));
+        if !is_visible {
+            self.want_no_icons(cx);
+        }
+    }
+
+    fn want_no_icons(&self, cx: &mut Context<Self>) {
+        let who = cx.entity_id();
+        self.icons.update(cx, |icons, _| icons.leave(who));
+    }
+
+    /// Ends all work for this tab, which will not be shown again.
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.browser.update(cx, |browser, _| browser.close());
+        self.want_no_icons(cx);
+    }
+
+    /// Gives back the memory of a tab that is out of sight, if nothing is under way there.
+    pub fn forget_rows(&mut self, cx: &mut Context<Self>) {
+        self.has_forgotten |= self.browser.update(cx, |browser, _| browser.forget_rows());
+    }
+
+    /// Leaves out columns that have no room. Called for each frame before this is drawn.
+    pub fn set_width(&mut self, width: f32) {
+        self.columns = workspace::columns(width);
+    }
+
+    fn open_in_tab(&mut self, position: usize, cx: &mut Context<Self>) -> bool {
+        let browser = self.browser.read(cx);
+        let folder = browser
+            .entry(position)
+            .filter(Entry::is_folder)
+            .map(|entry| browser.location().child(entry.name()));
+        let is_folder = folder.is_some();
+        if let Some(folder) = folder {
+            cx.emit(BrowserViewEvent::OpenInTab(folder));
+        }
+        is_folder
     }
 
     fn show_address(&mut self, cx: &mut Context<Self>) {
@@ -166,6 +271,43 @@ impl BrowserView {
         if let Some(position) = self.browser.read(cx).selected() {
             self.scroll
                 .scroll_to_item(position, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// Keeps the rows on screen where they are when others came or went above them.
+    fn keep_place(&mut self, cx: &mut Context<Self>) {
+        /// Rows tried, in case the first ones are gone. Each takes a look at all names.
+        const TRIES: usize = 8;
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let mut offset = handle.offset();
+        if std::mem::take(&mut self.has_forgotten) {
+            offset.y = self.seen_offset;
+        }
+        if offset.y >= px(0.0) {
+            // At the top one wants to see what is new there.
+            return;
+        }
+        let browser = self.browser.read(cx);
+        let found = self
+            .seen
+            .iter()
+            .take(TRIES)
+            .enumerate()
+            .find_map(|(ix, name)| {
+                let now = (0..browser.len()).find(|&position| {
+                    browser
+                        .entry(position)
+                        .is_some_and(|entry| entry.name() == name)
+                })?;
+                Some((ix, now))
+            });
+        if let Some((ix, now)) = found {
+            let before = self.seen_from + ix;
+            offset.y -= px((now as f32 - before as f32) * ROW_HEIGHT);
+            handle.set_offset(offset);
+            // Nothing may be drawn before the next refresh, as in a minimized window.
+            self.seen_from = now.saturating_sub(ix);
+            self.seen_offset = offset.y;
         }
     }
 
@@ -321,7 +463,11 @@ impl BrowserView {
             .child(
                 div()
                     .id("filter")
-                    .w(px(220.0))
+                    .w(px(match self.columns {
+                        Columns { kind: true, .. } => 220.0,
+                        Columns { modified: true, .. } => 120.0,
+                        _ => 96.0,
+                    }))
                     .flex_none()
                     .child(self.filter.clone()),
             )
@@ -364,8 +510,12 @@ impl BrowserView {
             .text_color(theme.muted)
             .font_weight(FontWeight::MEDIUM)
             .child(self.column(SortBy::Name, cx).flex_1())
-            .child(self.column(SortBy::Modified, cx).w(px(DATE_WIDTH)))
-            .child(self.column(SortBy::Kind, cx).w(px(KIND_WIDTH)))
+            .when(self.columns.modified, |bar| {
+                bar.child(self.column(SortBy::Modified, cx).w(px(DATE_WIDTH)))
+            })
+            .when(self.columns.kind, |bar| {
+                bar.child(self.column(SortBy::Kind, cx).w(px(KIND_WIDTH)))
+            })
             .child(
                 self.column(SortBy::Size, cx)
                     .w(px(SIZE_WIDTH))
@@ -399,7 +549,11 @@ impl BrowserView {
             label.push_str(mark);
         }
         label.push_str(&format!(", {} trong {count}", position + 1));
-        let icon = if entry.drive().is_some() {
+        let icon = self
+            .icons
+            .read(cx)
+            .find(&icon_key(browser.location(), &entry));
+        let symbol = if entry.drive().is_some() {
             ICON_DRIVE
         } else if entry.is_folder() {
             ICON_FOLDER
@@ -461,6 +615,12 @@ impl BrowserView {
                     }
                 });
             }))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, _, cx| {
+                    this.open_in_tab(position, cx);
+                }),
+            )
             .child(
                 div()
                     .flex_1()
@@ -470,13 +630,19 @@ impl BrowserView {
                     .gap_2()
                     .pr_3()
                     .when(is_dimmed, |cell| cell.opacity(0.6))
-                    .child(
-                        div()
+                    .child(match icon {
+                        Some(icon) => img(ImageSource::Render(icon))
                             .flex_none()
+                            .size(px(ICON_SIZE))
+                            .into_any_element(),
+                        None => div()
+                            .flex_none()
+                            .w(px(ICON_SIZE))
                             .font_family(ICONS)
                             .text_color(icon_color)
-                            .child(icon),
-                    )
+                            .child(symbol)
+                            .into_any_element(),
+                    })
                     .child(div().min_w_0().truncate().child(name))
                     .children(mark_icon.map(|icon| {
                         div()
@@ -487,8 +653,10 @@ impl BrowserView {
                             .child(icon)
                     })),
             )
-            .child(cell(DATE_WIDTH, date))
-            .child(cell(KIND_WIDTH, kind))
+            .when(self.columns.modified, |row| {
+                row.child(cell(DATE_WIDTH, date))
+            })
+            .when(self.columns.kind, |row| row.child(cell(KIND_WIDTH, kind)))
             .child(cell(SIZE_WIDTH, size).text_right());
         Some(row)
     }
@@ -500,7 +668,9 @@ impl BrowserView {
         let len = browser.len();
         let message = match browser.status() {
             _ if len > 0 => None,
-            Status::Failed(error) => Some((text::list_error(error), theme.error)),
+            Status::Failed(error) | Status::Outdated(error) => {
+                Some((text::list_error(error), theme.error))
+            }
             Status::Ready if browser.is_filtered() => {
                 Some((text::NO_MATCH.to_owned(), theme.muted))
             }
@@ -510,7 +680,23 @@ impl BrowserView {
         let rows = uniform_list(
             "rows",
             len,
-            cx.processor(move |this, range: Range<usize>, _, cx| {
+            cx.processor(move |this, range: Range<usize>, window, cx| {
+                let browser = this.browser.read(cx);
+                this.seen_from = range.start;
+                this.seen_offset = this.scroll.0.borrow().base_handle.offset().y;
+                this.seen = range
+                    .clone()
+                    .filter_map(|position| Some(browser.entry(position)?.name().to_vec()))
+                    .collect();
+                let keys: Vec<_> = range
+                    .clone()
+                    .filter_map(|position| browser.entry(position))
+                    .map(|entry| icon_key(browser.location(), &entry))
+                    .collect();
+                let size = (ICON_SIZE * window.scale_factor()).round() as u32;
+                let who = cx.entity_id();
+                this.icons
+                    .update(cx, |icons, cx| icons.show(who, &keys, size, cx));
                 range
                     .filter_map(|position| this.row(position, is_focused, cx))
                     .collect::<Vec<_>>()
@@ -549,6 +735,12 @@ impl BrowserView {
             }))
             .on_action(cx.listener(|this, _: &Open, _, cx| {
                 this.browser.update(cx, Browser::open_selected);
+            }))
+            .on_action(cx.listener(|this, _: &OpenInTab, _, cx| {
+                let selected = this.browser.read(cx).selected();
+                if !selected.is_some_and(|position| this.open_in_tab(position, cx)) {
+                    this.browser.update(cx, Browser::open_selected);
+                }
             }))
             .on_action(cx.listener(Self::backspace_in_list))
             .relative()
@@ -606,7 +798,6 @@ impl BrowserView {
 
 impl Render for BrowserView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(cx);
         let go = |act: fn(&mut Browser, &mut Context<Browser>)| {
             move |this: &mut Self, cx: &mut Context<Self>| {
                 this.browser.update(cx, act);
@@ -618,10 +809,6 @@ impl Render for BrowserView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.background)
-            .text_color(theme.text)
-            .font_family("Segoe UI")
-            .text_size(px(14.0))
             .on_action(cx.listener(move |this, _: &Back, _, cx| back(this, cx)))
             .on_action(cx.listener(move |this, _: &Forward, _, cx| forward(this, cx)))
             .on_action(cx.listener(|this, _: &Up, _, cx| {
@@ -753,42 +940,6 @@ impl EntityInputHandler for BrowserView {
     }
 }
 
-/// The folder's own name; the whole path for a drive or a share.
-fn title(location: &Location) -> SharedString {
-    let Some(path) = location.path() else {
-        return text::DRIVES.into();
-    };
-    let name = path.file_name().unwrap_or(path.as_os_str());
-    name.to_string_lossy().into_owned().into()
-}
-
-/// Opens the window that browses from `start`.
-pub fn open_window(
-    services: Services,
-    start: Location,
-    cx: &mut App,
-) -> Task<anyhow::Result<AnyWindowHandle>> {
-    let window = open_view(services, start, cx);
-    cx.spawn(async move |_| Ok(window.await?.into()))
-}
-
-pub(crate) fn open_view(
-    services: Services,
-    start: Location,
-    cx: &mut App,
-) -> Task<anyhow::Result<WindowHandle<BrowserView>>> {
-    bind_keys(cx);
-    let bounds = Bounds::centered(None, size(px(1000.0), px(680.0)), cx);
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(640.0), px(320.0))),
-        ..Default::default()
-    };
-    cx.open_window(options, move |window, cx| {
-        cx.new(|cx| BrowserView::new(services, start, window, cx))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -796,8 +947,8 @@ mod tests {
     use std::time::Instant;
 
     use fm_core::Collation;
-    use fm_engine::{DateText, Lister, OpenError, Opener};
-    use fm_testkit::{Answer, FakeSource, folder};
+    use fm_engine::{Change, DateText, Lister, OpenError, Opener, Watcher};
+    use fm_testkit::{Answer, FakeIcons, FakeSource, FakeWatch, folder};
     use gpui::{TestAppContext, VisualTestContext};
 
     use super::*;
@@ -822,6 +973,8 @@ mod tests {
 
     struct Test<'a> {
         source: Arc<FakeSource>,
+        watch: Arc<FakeWatch>,
+        icons: Arc<FakeIcons>,
         view: Entity<BrowserView>,
         cx: &'a mut VisualTestContext,
     }
@@ -836,16 +989,29 @@ mod tests {
                 Answer::names(&["Ảnh\\", "bảng.txt", "báo cáo.txt", "z"]),
             );
             source.set(r"C:\Ảnh", Answer::names(&["1.jpg"]));
+            let watch = Arc::new(FakeWatch::default());
+            let icons = Arc::new(FakeIcons::default());
             let services = Services {
                 lister: Lister::new(source.clone()),
+                watcher: Watcher::new(watch.clone()),
                 names: Arc::new(Plain),
                 opener: Arc::new(Plain),
                 dates: Arc::new(Plain),
+                icons: icons.clone(),
             };
             let (view, cx) = cx.add_window_view(|window, cx| {
-                BrowserView::new(services, folder(r"C:\"), window, cx)
+                let icons = cx.new(|cx| IconCache::new(Arc::clone(&services.icons), cx));
+                let mut view = BrowserView::new(services, icons, folder(r"C:\"), cx);
+                view.focus(window, cx);
+                view
             });
-            let mut test = Self { source, view, cx };
+            let mut test = Self {
+                source,
+                watch,
+                icons,
+                view,
+                cx,
+            };
             test.ready();
             test
         }
@@ -891,10 +1057,6 @@ mod tests {
         fn address(&mut self) -> String {
             self.read(|view, cx| view.address.read(cx).text().to_string())
         }
-
-        fn title(&mut self) -> String {
-            self.cx.window_title().unwrap()
-        }
     }
 
     #[gpui::test]
@@ -908,11 +1070,9 @@ mod tests {
         test.keys("home enter");
         assert_eq!(test.names(), ["1.jpg"]);
         assert_eq!(test.address(), r"C:\Ảnh");
-        assert_eq!(test.title(), "Ảnh");
 
         test.keys("alt-up");
         assert_eq!(test.selected().as_deref(), Some("Ảnh"));
-        assert_eq!(test.title(), r"C:\");
         test.keys("alt-left");
         assert_eq!(test.names(), ["1.jpg"]);
         test.keys("alt-right");
@@ -1064,5 +1224,98 @@ mod tests {
         test.keys("up down pageup pagedown home end enter a");
         assert_eq!(test.names(), [""; 0]);
         assert_eq!(test.selected(), None);
+    }
+
+    #[gpui::test]
+    fn rows_stay_in_place_when_files_appear_above(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let mut names: Vec<_> = (0..1000).map(|ix| format!("f{ix:04}")).collect();
+        let answer = |names: &[String]| {
+            let names: Vec<_> = names.iter().map(String::as_str).collect();
+            Answer::names(&names)
+        };
+        test.source.set(r"C:\", answer(&names));
+        test.keys("f5");
+        // Half a row down, to see that the offset stays as well.
+        let offset = |test: &mut Test<'_>| {
+            test.read(|view, _| view.scroll.0.borrow().base_handle.offset().y / px(ROW_HEIGHT))
+        };
+        test.read(|view, _| {
+            let handle = view.scroll.0.borrow().base_handle.clone();
+            handle.set_offset(gpui::point(px(0.0), px(-500.5 * ROW_HEIGHT)));
+        });
+        test.view.update(test.cx, |_, cx| cx.notify());
+        test.ready();
+        assert_eq!(
+            test.read(|view, _| view.seen.first().cloned()),
+            Some("f0500".encode_utf16().collect())
+        );
+
+        names.splice(0..0, ["a", "b", "c"].map(str::to_owned));
+        names.retain(|name| name != "f0500");
+        test.source.set(r"C:\", answer(&names));
+        test.watch.report(r"C:\", Change::Changed);
+        let start = Instant::now();
+        while test.names().len() != 1002 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+            test.ready();
+        }
+        // The first row is gone, so the second keeps its place.
+        assert!(
+            (offset(&mut test) + 502.5).abs() < 0.01,
+            "{}",
+            offset(&mut test)
+        );
+
+        // A minimized window is not drawn between two refreshes.
+        let moved = test.view.update(test.cx, |view, cx| {
+            // As if three rows had come in above since the last frame.
+            view.seen_from -= 3;
+            view.keep_place(cx);
+            view.keep_place(cx);
+            view.scroll.0.borrow().base_handle.offset().y / px(ROW_HEIGHT)
+        });
+        assert!((moved + 505.5).abs() < 0.01, "{moved}");
+
+        // At the top one stays at the top, to see what is new there.
+        test.read(|view, _| {
+            let handle = view.scroll.0.borrow().base_handle.clone();
+            handle.set_offset(gpui::point(px(0.0), px(0.0)));
+        });
+        names.insert(0, "0".to_owned());
+        test.source.set(r"C:\", answer(&names));
+        test.keys("f5");
+        assert!(offset(&mut test).abs() < 0.01);
+    }
+
+    #[gpui::test]
+    fn rows_ask_for_the_icons_on_screen_once(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let names: Vec<_> = (0..1000)
+            .map(|ix| format!("f{ix:04}.{}", if ix < 500 { "txt" } else { "jpg" }))
+            .collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        test.source.set(r"C:\Ảnh", Answer::names(&names));
+        let before = test.icons.asked().len();
+        test.keys("home enter");
+        let start = Instant::now();
+        let kind = |name: &str| fm_engine::IconKey::Kind(name.encode_utf16().collect());
+        while !test.read(|view, cx| view.icons.read(cx).find(&kind("txt")).is_some()) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+            test.ready();
+        }
+        test.keys("down down");
+        let asked = test.icons.asked();
+        // The folder before this one showed a text file as well.
+        assert!(!asked.contains(&kind("jpg")));
+        assert!(asked.len() <= before + 1);
+        test.keys("end");
+        while !test.icons.asked().contains(&kind("jpg")) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+            test.ready();
+        }
     }
 }

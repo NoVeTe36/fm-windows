@@ -6,10 +6,13 @@
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use fm_core::{EntryTable, Location, RawEntry};
-use fm_engine::{DirSource, ListError};
+use fm_engine::{
+    Change, DirSource, FolderWatch, IconKey, IconPixels, IconSource, ListError, Stop, WatchError,
+};
 
 const FOLDER: u32 = 0x10;
 
@@ -156,6 +159,139 @@ impl DirSource for FakeSource {
         }
         wait();
         answer.error.map_or(Ok(()), Err)
+    }
+}
+
+/// Watches made-up folders: the test says when they change.
+#[derive(Default)]
+pub struct FakeWatch {
+    answers: Mutex<HashMap<PathBuf, WatchAnswer>>,
+    running: Mutex<Vec<Running>>,
+    started: AtomicUsize,
+    drives: Mutex<u32>,
+}
+
+struct Running {
+    id: usize,
+    path: PathBuf,
+    /// `None` is the end.
+    changes: mpsc::Sender<Option<Change>>,
+}
+
+/// What watching a made-up folder does. Without one, it works.
+#[derive(Clone, Debug)]
+pub enum WatchAnswer {
+    Refuses(WatchError),
+    /// Waits at a gate before it is ready, and hears no `stop` there.
+    Hangs(Gate),
+}
+
+impl FakeWatch {
+    pub fn set(&self, path: impl AsRef<Path>, answer: WatchAnswer) {
+        let path = path.as_ref().to_owned();
+        self.answers.lock().unwrap().insert(path, answer);
+    }
+
+    /// Lets watching `path` work again.
+    pub fn clear(&self, path: impl AsRef<Path>) {
+        self.answers.lock().unwrap().remove(path.as_ref());
+    }
+
+    /// How many watches were ever begun.
+    pub fn started(&self) -> usize {
+        self.started.load(Ordering::Relaxed)
+    }
+
+    /// Folders being watched right now, in no order.
+    pub fn running(&self) -> Vec<PathBuf> {
+        let running = self.running.lock().unwrap();
+        running.iter().map(|watch| watch.path.clone()).collect()
+    }
+
+    /// Reports `change` to everyone who watches `path`.
+    pub fn report(&self, path: impl AsRef<Path>, change: Change) {
+        for watch in &*self.running.lock().unwrap() {
+            if watch.path == path.as_ref() {
+                let _ = watch.changes.send(Some(change));
+            }
+        }
+    }
+
+    /// Sets which drives there are.
+    pub fn set_drives(&self, drives: u32) {
+        *self.drives.lock().unwrap() = drives;
+    }
+}
+
+impl FolderWatch for FakeWatch {
+    fn watch(&self, at: &Path, stop: &Stop, on: &mut dyn FnMut(Change)) -> Result<(), WatchError> {
+        let answer = self.answers.lock().unwrap().get(at).cloned();
+        match answer {
+            Some(WatchAnswer::Refuses(error)) => return Err(error),
+            Some(WatchAnswer::Hangs(gate)) => gate.pass(),
+            None => {}
+        }
+        let (sender, changes) = mpsc::channel();
+        stop.on_stop(Box::new({
+            let sender = sender.clone();
+            move || {
+                let _ = sender.send(None);
+            }
+        }));
+        let id = self.started.fetch_add(1, Ordering::Relaxed);
+        self.running.lock().unwrap().push(Running {
+            id,
+            path: at.to_owned(),
+            changes: sender,
+        });
+        on(Change::Ready);
+        while let Some(change) = changes.recv().unwrap() {
+            on(change);
+            if matches!(change, Change::Lost(_)) {
+                break;
+            }
+        }
+        self.running.lock().unwrap().retain(|watch| watch.id != id);
+        Ok(())
+    }
+
+    fn drives(&self) -> u32 {
+        *self.drives.lock().unwrap()
+    }
+}
+
+/// Icons that are one gray square. Remembers what was asked for.
+#[derive(Debug, Default)]
+pub struct FakeIcons {
+    asked: Mutex<Vec<IconKey>>,
+    files: Option<Gate>,
+}
+
+impl FakeIcons {
+    /// Icons inside files wait at `gate`.
+    pub fn slow_files(gate: &Gate) -> Self {
+        Self {
+            files: Some(gate.clone()),
+            ..Self::default()
+        }
+    }
+
+    /// Every icon asked for so far, in order.
+    pub fn asked(&self) -> Vec<IconKey> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl IconSource for FakeIcons {
+    fn icon(&self, key: &IconKey, size: u32) -> Option<IconPixels> {
+        self.asked.lock().unwrap().push(key.clone());
+        if let (IconKey::Own { .. }, Some(gate)) = (key, &self.files) {
+            gate.pass();
+        }
+        Some(IconPixels {
+            size,
+            bgra: vec![128; (size * size * 4) as usize],
+        })
     }
 }
 

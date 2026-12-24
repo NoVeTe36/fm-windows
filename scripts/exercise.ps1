@@ -26,6 +26,36 @@ function Assert-Name($what, $pattern) {
     throw "missing: $what ($pattern)"
 }
 
+function Assert-Count($what, $type, $count) {
+    foreach ($try in 1..20) {
+        $found = @((Get-Names) -match "^$type \| ").Count
+        if ($found -eq $count) { "ok: $what"; return }
+        Start-Sleep -Milliseconds 500
+    }
+    "--- the window holds:"; Get-Names
+    throw "wrong number: $what ($found of type $type instead of $count)"
+}
+
+function Send-Keys($keys) {
+    [System.Windows.Forms.SendKeys]::SendWait($keys)
+}
+
+function Measure-Handles {
+    $null = & $FmBench watch --pid $app.Id --seconds 1 --out "$work/handles.json"
+    if ($LASTEXITCODE -ne 0) { throw 'the handles were not counted' }
+    $report = Get-Content "$work/handles.json" | ConvertFrom-Json
+    [pscustomobject]@{ Handles = $report.handles_max; Gdi = $report.gdi_objects_max }
+}
+
+function Switch-Tabs($count) {
+    foreach ($ix in 1..$count) { Send-Keys '^t'; Start-Sleep -Milliseconds 100 }
+    Assert-Count "$count more tabs" 'TabItem' ($count + 1)
+    foreach ($ix in 1..$count) { Send-Keys '^w'; Start-Sleep -Milliseconds 100 }
+    Assert-Count 'one tab again' 'TabItem' 1
+    # What the last tabs still had to do ends now.
+    Start-Sleep 3
+}
+
 function Open-Window($path) {
     $script:app = Start-Process $Exe -ArgumentList "`"$path`"" -PassThru
     $byId = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $app.Id)
@@ -64,26 +94,67 @@ try {
     & $FmBench watch --pid $app.Id --seconds 5 --out "$work/idle.json" --max-mb 100 --max-cpu 25 --max-sockets 0
     if ($LASTEXITCODE -ne 0) { throw 'the idle program uses too much' }
 
-    [System.Windows.Forms.SendKeys]::SendWait('^f')
-    [System.Windows.Forms.SendKeys]::SendWait('bao')
+    Send-Keys '^f'
+    Send-Keys 'bao'
     Assert-Name 'filtered list' 'Báo cáo\.txt, TXT, 1 trong 1'
-    [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+    Send-Keys '{ESC}'
     Assert-Name 'whole list again' 'zebra\.md, MD, 3 trong 3'
-    [System.Windows.Forms.SendKeys]::SendWait('%{UP}')
+    Send-Keys '%{UP}'
     Assert-Name 'parent folder' 'folder, Thư mục, \d+ trong \d+'
+
+    # A second tab stays in the parent folder, the first one goes back to where it was.
+    Send-Keys '%{LEFT}'
+    Assert-Name 'back in the folder' 'zebra\.md, MD, 3 trong 3'
+    Assert-Count 'one tab' 'TabItem' 1
+    Send-Keys '^t'
+    Assert-Count 'a second tab' 'TabItem' 2
+    Send-Keys '%{UP}'
+    Assert-Name 'parent folder in the second tab' 'folder, Thư mục, \d+ trong \d+'
+    Send-Keys '^{TAB}'
+    Assert-Name 'first tab again' 'zebra\.md, MD, 3 trong 3'
+    Assert-Count 'one list' 'List' 1
+    Send-Keys '^\'
+    Assert-Count 'two lists side by side' 'List' 2
+    Assert-Count 'a tab in the second pane' 'TabItem' 3
+    Send-Keys '{F6}'
+    Send-Keys '^\'
+    Assert-Count 'one pane again' 'List' 1
+    Send-Keys '^{TAB}'
+    Assert-Name 'parent folder once more' 'folder, Thư mục, \d+ trong \d+'
+    Send-Keys '^w'
+    Assert-Count 'one tab left' 'TabItem' 1
+    Assert-Name 'the folder is still there' 'zebra\.md, MD, 3 trong 3'
+
+    'c' | Set-Content "$work/folder/mới.txt"
+    Assert-Name 'a new file, without F5' 'mới\.txt, TXT, \d trong 4'
+    Remove-Item "$work/folder/mới.txt"
+    Assert-Name 'a deleted file is gone, without F5' 'zebra\.md, MD, 3 trong 3'
+
+    # The first round starts what then stays, such as threads that are used again.
+    Switch-Tabs 5
+    $before = Measure-Handles
+    Switch-Tabs 50
+    $after = Measure-Handles
+    "handles: $($before.Handles) then $($after.Handles); GDI objects: $($before.Gdi) then $($after.Gdi)"
+    if ($after.Handles -gt $before.Handles + 20) { throw 'closed tabs leave handles behind' }
+    if ($after.Gdi -gt $before.Gdi + 20) { throw 'closed tabs leave GDI objects behind' }
     if ($app.HasExited) { throw "the program stopped with exit code $($app.ExitCode)" }
     $app.Kill()
 
     Open-Window 'C:\there is no such folder'
     Assert-Name 'error for a missing folder' 'không tồn tại'
-    [System.Windows.Forms.SendKeys]::SendWait('%{UP}')
+    Send-Keys '%{UP}'
     Assert-Name 'way out of a missing folder' 'Thư mục, 1 trong \d+'
     $app.Kill()
 
     & $FmBench tree "$work/many" --count 20000 --seed 1
-    $run = Start-Process $BenchExe -PassThru -ArgumentList "`"$work\many`"", '--trace', "$work/trace.csv", '--autoscroll', '5', '--frames', "$work/frames.csv"
+    $run = Start-Process $BenchExe -PassThru -ArgumentList "`"$work\many`"", '--trace', "$work/trace.csv", '--switch-tab', '--new-file', "`"$work\many\zz-new.txt`"", '--autoscroll', '5', '--frames', "$work/frames.csv"
     if (-not $run.WaitForExit(60000)) { $run.Kill(); throw 'the measured run did not finish' }
-    '--- trace.csv'; Get-Content "$work/trace.csv"
+    '--- trace.csv'; $trace = Get-Content "$work/trace.csv"; $trace
+    foreach ($event in 'first_row', 'complete', 'switch_tab', 'new_file') {
+        if (-not ($trace -match "^$event,\d")) { throw "$event was not measured" }
+    }
+    if (Test-Path "$work/many/zz-new.txt") { throw 'the measured file was left behind' }
     & $FmBench frames "$work/frames.csv" --refresh-hz 60
     if ($LASTEXITCODE -eq 2) { throw 'no frames were measured' }
     & $FmBench list "$work/many" --runs 3 --out "$work/list.json"

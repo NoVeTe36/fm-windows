@@ -13,6 +13,10 @@ pub struct Sample {
     pub cpu_percent: f64,
     /// TCP and UDP endpoints, IPv4 and IPv6, listening ones included.
     pub sockets: u32,
+    /// Files, threads, events and all else that Windows keeps open for the process.
+    pub handles: u32,
+    /// Bitmaps, fonts and the like.
+    pub gdi_objects: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +28,8 @@ pub struct WatchReport {
     pub cpu_median: f64,
     pub cpu_max: f64,
     pub sockets_max: u32,
+    pub handles_max: u32,
+    pub gdi_objects_max: u32,
 }
 
 /// The most an application may use to pass.
@@ -52,6 +58,8 @@ impl WatchReport {
             cpu_median: *cpu.get(middle)?,
             cpu_max: *cpu.last()?,
             sockets_max: samples.iter().map(|s| s.sockets).max()?,
+            handles_max: samples.iter().map(|s| s.handles).max()?,
+            gdi_objects_max: samples.iter().map(|s| s.gdi_objects).max()?,
         })
     }
 
@@ -71,6 +79,8 @@ impl WatchReport {
   "cpu_median_percent_of_one_core": {:.3},
   "cpu_max_percent_of_one_core": {:.3},
   "sockets_max": {},
+  "handles_max": {},
+  "gdi_objects_max": {},
   "note": "Sampled every {} ms: a connection shorter than {} ms can be missed."
 }}
 "#,
@@ -81,6 +91,8 @@ impl WatchReport {
             self.cpu_median,
             self.cpu_max,
             self.sockets_max,
+            self.handles_max,
+            self.gdi_objects_max,
             SAMPLE_WINDOW.as_millis(),
             SAMPLE_WINDOW.as_millis(),
         )
@@ -96,6 +108,8 @@ mod tests {
             private_working_set,
             cpu_percent,
             sockets,
+            handles: 200,
+            gdi_objects: 30,
         }
     }
 
@@ -154,6 +168,8 @@ mod tests {
             "{json}"
         );
         assert!(json.contains("\"sockets_max\": 0"), "{json}");
+        assert!(json.contains("\"handles_max\": 200"), "{json}");
+        assert!(json.contains("\"gdi_objects_max\": 30"), "{json}");
         assert!(json.contains("shorter than 100 ms can be missed"), "{json}");
     }
 }
