@@ -44,6 +44,9 @@ struct State {
     lists_late: bool,
     shaken: Option<u64>,
     locked: Vec<u128>,
+    copies_in_place: bool,
+    /// Copies that go away unless they get finished. Nobody can open them.
+    unfinished: Vec<u128>,
     recycled: Vec<PathBuf>,
 }
 
@@ -123,6 +126,12 @@ impl FakeDisk {
     /// Lets threads come in another order for each `seed`.
     pub fn shake(&self, seed: u64) {
         self.with(|state| state.shaken = Some(seed));
+    }
+
+    /// Makes `D:` a drive where small files can be copied right to their real name.
+    pub fn allow_in_place(&self) {
+        self.with(|state| state.copies_in_place = true);
+        self.set_volume("D:", |volume| volume.media = Media::Solid);
     }
 
     /// From now on every copy lacks its second half, and nothing says so.
@@ -352,11 +361,23 @@ impl State {
             .map(|(id, _)| *id)
     }
 
+    /// Fails when something has the name.
+    fn is_free(&self, parent: u128, name: &str) -> Outcome<()> {
+        match self.child(parent, name) {
+            Some(theirs) if self.unfinished.contains(&theirs) => Err(OpError::AccessDenied),
+            Some(_) => Err(OpError::Exists),
+            None => Ok(()),
+        }
+    }
+
     /// Follows links on the way, but not at the end.
     fn find(&self, path: &Path) -> Outcome<u128> {
         let (parent, name) = self.parent_of(path)?;
         match name {
-            Some(name) => self.child(parent, &name).ok_or(OpError::NotFound),
+            Some(name) => match self.child(parent, &name).ok_or(OpError::NotFound)? {
+                node if self.unfinished.contains(&node) => Err(OpError::AccessDenied),
+                node => Ok(node),
+            },
             None => Ok(parent),
         }
     }
@@ -449,7 +470,7 @@ impl State {
         let name = name.unwrap();
         let theirs = self.child(parent, &name).filter(|theirs| *theirs != id);
         match (there, theirs) {
-            (IfThere::Fail, Some(_)) => return Err(OpError::Exists),
+            (IfThere::Fail, Some(_)) => return self.is_free(parent, &name),
             (IfThere::Replace(_), None) => return Err(OpError::Changed),
             (IfThere::Replace(expected), Some(theirs)) => {
                 if !expected.is_still(&self.facts(theirs)) {
@@ -555,9 +576,7 @@ impl Disk for FakeDisk {
             }
             let (parent, name) = state.parent_of(temp)?;
             let name = name.unwrap();
-            if state.child(parent, &name).is_some() {
-                return Err(OpError::Exists);
-            }
+            state.is_free(parent, &name)?;
             let original = state.nodes[&source].clone();
             let drive = state.nodes[&parent].drive.clone();
             let copy = state.new_node(parent, &name, original.kind, &drive);
@@ -604,14 +623,46 @@ impl Disk for FakeDisk {
         Ok(Box::new(copied))
     }
 
+    fn copy_in_place(&self, from: &Path, to: &Path) -> Outcome<Option<Facts>> {
+        self.call("copy_in_place", from)?;
+        let made = self.with(|state| {
+            let source = state.find(from)?;
+            let original = state.nodes[&source].clone();
+            if !state.copies_in_place || original.kind != Kind::File || original.has_streams {
+                return Ok(None);
+            }
+            let (parent, name) = state.parent_of(to)?;
+            let name = name.unwrap();
+            state.is_free(parent, &name)?;
+            let drive = state.nodes[&parent].drive.clone();
+            let copy = state.new_node(parent, &name, original.kind, &drive);
+            state.unfinished.push(copy);
+            Ok(Some((copy, original)))
+        })?;
+        let Some((copy, original)) = made else {
+            return Ok(None);
+        };
+        // The copy goes away by itself, also when the program ends here.
+        let finished = self.call("copy_in_place end", from);
+        self.with(|state| {
+            state.unfinished.retain(|node| *node != copy);
+            if let Err(error) = finished {
+                state.nodes.remove(&copy);
+                return Err(error);
+            }
+            let node = state.nodes.get_mut(&copy).ok_or(OpError::NotFound)?;
+            node.content = original.content;
+            node.modified = original.modified;
+            Ok(Some(state.facts(copy)))
+        })
+    }
+
     fn make_folder(&self, path: &Path) -> Outcome<()> {
         self.call("make_folder", path)?;
         self.with(|state| {
             let (parent, name) = state.parent_of(path)?;
             let name = name.unwrap();
-            if state.child(parent, &name).is_some() {
-                return Err(OpError::Exists);
-            }
+            state.is_free(parent, &name)?;
             let drive = state.nodes[&parent].drive.clone();
             state.new_node(parent, &name, Kind::Folder, &drive);
             Ok(())

@@ -135,6 +135,17 @@ pub trait Disk: Send + Sync {
         on: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<Box<dyn Copied>, OpError>;
 
+    /// Copies a small file right to its real name, where nothing is yet. Until the copy is
+    /// complete, nobody else can open it, and it goes away by itself when it fails or when the
+    /// program ends. Only a power cut can leave a part of it.
+    ///
+    /// Gives nothing, and does nothing, for a file that has to be copied in the other way.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`OpError::Exists`] when anything has the name.
+    fn copy_in_place(&self, from: &Path, to: &Path) -> Result<Option<Facts>, OpError>;
+
     /// # Errors
     ///
     /// Fails with [`OpError::Exists`] when anything has the name.
