@@ -172,6 +172,8 @@ pub struct WorkspaceView {
     jobs: Entity<JobList>,
     /// Where to choose the new files of a job.
     targets: HashMap<u64, Target>,
+    /// Where names were typed that are not yet given.
+    namings: HashMap<u64, (WeakEntity<BrowserView>, Request)>,
     asking: Option<(About, Entity<QuestionView>)>,
     /// Uses the clipboard, one thing after another in the order of the keys.
     clip_work: Task<()>,
@@ -202,8 +204,14 @@ impl WorkspaceView {
             this.jobs_changed(window, cx);
         })
         .detach();
-        cx.subscribe(&jobs, |this, _, ended: &Ended, cx| {
-            this.choose_new(ended, cx)
+        cx.subscribe_in(&jobs, window, |this, _, ended: &Ended, window, cx| {
+            this.choose_new(ended, cx);
+            if let Some((view, request)) = this.namings.remove(&ended.id) {
+                // Fails when the tab was closed.
+                let _ = view.update(cx, |view, cx| {
+                    view.named(&request, &ended.summary, window, cx);
+                });
+            }
         })
         .detach();
         cx.subscribe_in(&jobs, window, |this, jobs, &ShowErrors(id), window, cx| {
@@ -232,6 +240,7 @@ impl WorkspaceView {
             left: 0,
             jobs,
             targets: HashMap::new(),
+            namings: HashMap::new(),
             asking: None,
             clip_work: Task::ready(()),
             used_cut: None,
@@ -261,6 +270,12 @@ impl WorkspaceView {
                 cx.notify();
             }
             BrowserViewEvent::OpenInTab(folder) => this.open(folder.clone(), window, cx),
+            BrowserViewEvent::Name(request) => {
+                let jobs = &this.jobs;
+                let id = jobs.update(cx, |jobs, cx| jobs.start(request.clone(), cx));
+                let named = (view.downgrade(), request.clone());
+                this.namings.insert(id, named);
+            }
         })
         .detach();
         let browser = view.read(cx).browser.clone();
@@ -967,7 +982,10 @@ mod tests {
     use fm_testkit::{
         Answer, FakeClipboard, FakeDisk, FakeIcons, FakeSource, FakeWatch, Fault, Gate, folder,
     };
-    use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, point};
+    use gpui::{
+        EntityInputHandler, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext,
+        point,
+    };
 
     use super::*;
     use crate::browser::{Browser, Status};
@@ -1144,6 +1162,13 @@ mod tests {
             self.workspace.read_with(self.cx, |workspace, cx| {
                 let chosen = browser(workspace, cx).chosen();
                 chosen.iter().map(|path| text::name(path)).collect()
+            })
+        }
+
+        /// What is marked in the field for a name, all it holds, and what is wrong with it.
+        fn name_field(&mut self) -> Option<(String, String, Option<String>)> {
+            self.workspace.read_with(self.cx, |workspace, cx| {
+                workspace.active_view().read(cx).naming_for_tests(cx)
             })
         }
 
@@ -1687,6 +1712,209 @@ mod tests {
             }
             test.go(r"C:\a");
         }
+    }
+
+    #[gpui::test]
+    fn rename_marks_the_name_without_its_extension(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set(
+            r"C:\a",
+            Answer::names(&[".git", "Báo cáo.txt", "README", "v1.0\\"]),
+        );
+        test.go(r"C:\a");
+        for (key, marked) in [
+            ("home", "v1.0"),
+            ("down", ".git"),
+            ("down", "Báo cáo"),
+            ("down", "README"),
+        ] {
+            test.keys(key);
+            test.keys("f2");
+            assert_eq!(test.name_field().unwrap().0, marked);
+            test.keys("escape");
+            assert_eq!(test.name_field(), None);
+        }
+        // Without a chosen row there is nothing to rename.
+        test.keys("ctrl-space f2");
+        assert_eq!(test.name_field(), None);
+    }
+
+    #[gpui::test]
+    fn a_refused_name_stays_in_the_field(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        let before = test.disk.tree();
+        for how in ["f2", "ctrl-shift-n"] {
+            test.keys("home");
+            test.keys(how);
+            for (name, reason) in [
+                ("CON", "Windows giữ tên này cho thiết bị"),
+                ("a:b", "Tên không được có các ký tự"),
+                ("a.", "Tên không được kết thúc bằng"),
+                ("a ", "Tên không được kết thúc bằng"),
+            ] {
+                test.keys("ctrl-a");
+                test.cx.simulate_input(name);
+                test.keys("enter down");
+                let (_, text, problem) = test.name_field().unwrap();
+                assert_eq!(text, name);
+                assert!(problem.unwrap().starts_with(reason), "{name}");
+            }
+            // Correcting it takes the reason away.
+            test.cx.simulate_input("x");
+            assert_eq!(test.name_field().unwrap().2, None);
+            test.keys("escape");
+        }
+        assert_eq!(test.disk.tree(), before);
+        assert_eq!(test.jobs(), [""; 0]);
+    }
+
+    #[gpui::test]
+    fn a_name_is_given_and_chosen(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        // Only the case changes, which is not the same name twice.
+        test.keys("home f2");
+        test.cx.simulate_input("A1");
+        test.keys("enter");
+        test.idle();
+        assert_eq!(test.name_field(), None);
+        test.source.set(r"C:\a", Answer::names(&["A1", "a2"]));
+        test.watch.report(r"C:\a", Change::Changed);
+        test.until("the new name", |workspace, cx| {
+            shown(browser(workspace, cx)) == ["[A1]", "a2"]
+        });
+        assert_eq!(test.chosen(), ["A1"]);
+
+        test.source
+            .set(r"C:\a", Answer::names(&["A1", "Thư mục mới\\", "a2"]));
+        test.keys("f5 ctrl-shift-n");
+        assert_eq!(test.name_field().unwrap().0, "Thư mục mới (2)");
+        test.cx.simulate_input("Ảnh");
+        test.keys("enter");
+        test.idle();
+        let tree = test.disk.tree().join("\n");
+        assert!(tree.contains(r"C:\a\A1"), "{tree}");
+        assert!(tree.contains(r"C:\a\Ảnh"), "{tree}");
+        // It went well, so nobody has to hear of it.
+        assert_eq!(test.jobs(), [""; 0]);
+        test.keys("end");
+        assert_eq!(test.chosen(), ["a2"]);
+    }
+
+    #[gpui::test]
+    fn a_taken_name_is_not_replaced(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        let before = test.disk.tree();
+        for how in ["f2", "ctrl-shift-n"] {
+            test.keys("home");
+            test.keys(how);
+            test.keys("ctrl-a");
+            test.cx.simulate_input("A2");
+            test.keys("enter");
+            test.idle();
+            assert_eq!(test.question(), None);
+            let (_, name, problem) = test.name_field().unwrap();
+            assert_eq!(name, "A2");
+            assert_eq!(problem.as_deref(), Some("tên này đã có"));
+            test.keys("escape");
+        }
+        assert_eq!(test.disk.tree(), before);
+    }
+
+    #[gpui::test]
+    fn a_refresh_does_not_close_the_field(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("home f2");
+        test.cx.simulate_input("new");
+        test.source.set(r"C:\a", Answer::names(&["a0", "a1", "a2"]));
+        test.watch.report(r"C:\a", Change::Changed);
+        test.until("the change", |workspace, cx| {
+            browser(workspace, cx).len() == 3
+        });
+        test.cx.simulate_input("er");
+        assert_eq!(test.name_field().unwrap().1, "newer");
+        // Another tab has the keyboard for a while.
+        test.keys("ctrl-t ctrl-tab");
+        test.cx.simulate_input("!");
+        assert_eq!(test.name_field().unwrap().1, "newer!");
+
+        test.source.set(r"C:\a", Answer::names(&["a0", "a2"]));
+        test.watch.report(r"C:\a", Change::Changed);
+        test.until("the end of it", |workspace, cx| {
+            browser(workspace, cx).len() == 2
+        });
+        assert_eq!(test.name_field(), None);
+        let name = "a1".to_owned();
+        assert_eq!(test.notice(), Some(Notice::Gone { name }));
+        test.keys("home");
+        assert_eq!(test.shown(), ["[a0]", "a2"]);
+    }
+
+    #[gpui::test]
+    fn an_unfinished_composition_is_not_submitted(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("home f2");
+        let compose = |workspace: &mut WorkspaceView,
+                       window: &mut Window,
+                       cx: &mut Context<WorkspaceView>| {
+            let view = workspace.active_view().clone();
+            let field = view.read(cx).name_field_for_tests().unwrap();
+            field.update(cx, |field, cx| {
+                field.replace_and_mark_text_in_range(None, "tiế", None, window, cx);
+            });
+        };
+        test.workspace.update_in(test.cx, compose);
+        test.keys("enter");
+        test.idle();
+        assert_eq!(test.name_field().unwrap().1, "tiế");
+        assert!(
+            test.disk
+                .tree()
+                .iter()
+                .any(|line| line.starts_with(r"C:\a\a1"))
+        );
+        test.keys("enter");
+        test.idle();
+        assert_eq!(test.name_field(), None);
+        assert!(
+            test.disk
+                .tree()
+                .iter()
+                .any(|line| line.starts_with(r"C:\a\tiế"))
+        );
+    }
+
+    #[gpui::test]
+    fn a_name_that_comes_too_late_is_told(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        let gate = Gate::default();
+        let wait = gate.clone();
+        test.disk.before("rename", move || wait.pass());
+        test.disk.lock(r"C:\a\a1");
+        test.keys("home f2");
+        test.cx.simulate_input("x");
+        test.keys("enter enter");
+        let running = |workspace: &WorkspaceView, cx: &App| workspace.jobs.read(cx).running();
+        assert_eq!(test.workspace.read_with(test.cx, running), 1);
+        // The list may show the new name before the answer comes.
+        test.source.set(r"C:\a", Answer::names(&["a2", "x"]));
+        test.watch.report(r"C:\a", Change::Changed);
+        test.until("the new name", |workspace, cx| {
+            shown(browser(workspace, cx)) == ["a2", "x"]
+        });
+        assert_eq!(test.name_field().unwrap().1, "x");
+        assert_eq!(test.notice(), None);
+        test.keys("escape");
+        assert_eq!(test.name_field(), None);
+        gate.allow(1);
+        test.idle();
+        let (name, error) = ("x".to_owned(), OpError::InUse);
+        assert_eq!(test.notice(), Some(Notice::NotNamed { name, error }));
     }
 
     #[gpui::test]

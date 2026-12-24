@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use fm_core::{DriveKind, Entry, SortBy};
+use fm_core::{DriveKind, Entry, NameError, SortBy};
 use fm_engine::ops::{Facts, Failure, Kind, OpError, Progress, Question, Reply, Request, Summary};
 use fm_engine::{ClipError, ListError, OpenError};
 
@@ -22,6 +22,10 @@ pub const DIVIDER: &str = "Vạch chia hai khung";
 pub const NO_MATCH: &str = "Không có tên nào khớp";
 pub const COPY_ACROSS: &str = "Chép sang khung kia";
 pub const MOVE_ACROSS: &str = "Chuyển sang khung kia";
+pub const NEW_FOLDER: &str = "Tên thư mục mới";
+/// What a new folder is called unless a person says something else.
+pub const NEW_FOLDER_NAME: &str = "Thư mục mới";
+pub const NAMING_HINT: &str = "Enter để xong, Esc để thôi";
 pub const JOBS: &str = "Các tác vụ";
 pub const PAUSE: &str = "Tạm dừng";
 pub const RESUME: &str = "Chạy tiếp";
@@ -183,6 +187,10 @@ pub fn notice(notice: &Notice) -> String {
             format!("Không mở được {name}: {reason}")
         }
         Notice::NoOtherPane => "Chưa có khung thứ hai. Bấm Ctrl+\\ để mở".to_owned(),
+        Notice::Gone { name } => format!("{name} không còn ở đó nên không đổi tên nữa"),
+        Notice::NotNamed { name, error } => {
+            format!("Không đặt được tên {name}: {}", op_error(*error))
+        }
         Notice::NoFolder => "Hãy mở một ổ đĩa trước, trang này không chứa file".to_owned(),
         Notice::NothingToPaste => "Clipboard không có file nào để dán".to_owned(),
         Notice::Clipboard(error) => match error {
@@ -303,6 +311,20 @@ pub fn ended(request: &Request, summary: &Summary) -> String {
         }
     }
     line
+}
+
+pub fn new_name_of(name: &str) -> String {
+    format!("Tên mới của {name}")
+}
+
+pub fn name_error(error: NameError) -> &'static str {
+    match error {
+        NameError::Empty => "Hãy gõ một tên",
+        NameError::TooLong => "Tên dài quá 255 ký tự",
+        NameError::BadCharacter => "Tên không được có các ký tự < > : \" / \\ | ? *",
+        NameError::BadEnd => "Tên không được kết thúc bằng dấu chấm hoặc dấu cách",
+        NameError::Device => "Windows giữ tên này cho thiết bị",
+    }
 }
 
 pub fn op_error(error: OpError) -> String {

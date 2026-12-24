@@ -1,8 +1,11 @@
+use std::collections::HashSet;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::time::Duration;
 
-use fm_core::{Entry, Location, Pick, SortBy};
+use fm_core::{Entry, Location, Pick, SortBy, check_new_name, numbered};
 use fm_engine::icon_key;
+use fm_engine::ops::{OpError, Request, Summary};
 use gpui::{
     Action, App, Bounds, ClickEvent, Context, ElementInputHandler, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, FontWeight, ImageSource, KeyBinding, MouseButton,
@@ -10,7 +13,7 @@ use gpui::{
     UniformListScrollHandle, Window, actions, canvas, div, img, prelude::*, px, uniform_list,
 };
 
-use crate::browser::{Browser, BrowserEvent, Services, Status};
+use crate::browser::{Browser, BrowserEvent, Notice, Services, Status};
 use crate::icon_cache::IconCache;
 use crate::text;
 use crate::text_input::{self, Changed, TextInput};
@@ -57,6 +60,8 @@ actions!(
         Escape,
         Submit,
         LeaveForList,
+        Rename,
+        NewFolder,
     ]
 );
 
@@ -81,6 +86,8 @@ pub fn bind_keys(cx: &mut App) {
     let window = Some("Browser");
     let input = Some("Browser > TextInput");
     cx.bind_keys([
+        KeyBinding::new("f2", Rename, list),
+        KeyBinding::new("ctrl-shift-n", NewFolder, window),
         KeyBinding::new("ctrl-space", ToggleChosen, list),
         KeyBinding::new("ctrl-a", ChooseAll, list),
         KeyBinding::new("enter", Open, list),
@@ -121,6 +128,9 @@ pub enum BrowserViewEvent {
     /// Another location is shown.
     Moved,
     OpenInTab(Location),
+    /// Something is to get the name that a person typed.
+    /// [`BrowserView::named`] takes the outcome.
+    Name(Request),
 }
 
 fn icon_button(
@@ -156,6 +166,21 @@ enum Part {
     List,
     Address,
     Filter,
+    Naming,
+}
+
+/// A name that is being typed, for something that has one or for a new folder.
+struct Naming {
+    /// The old name.
+    renamed: Option<Vec<u16>>,
+    folder: PathBuf,
+    /// What the field held in the beginning.
+    before: String,
+    field: Entity<TextInput>,
+    /// Why the name was not taken.
+    problem: Option<String>,
+    /// The drive has not answered yet.
+    is_waiting: bool,
 }
 
 /// One tab: address, filter, list and status line.
@@ -173,6 +198,7 @@ pub struct BrowserView {
     typed: TypeAhead,
     /// A Backspace that goes back, unless a letter comes first.
     going_back: Option<Task<()>>,
+    naming: Option<Naming>,
     /// Where the keyboard was when the tab was left.
     left_in: Part,
     columns: Columns,
@@ -201,7 +227,10 @@ impl BrowserView {
         cx.subscribe(&browser, |this, _, event, cx| match event {
             BrowserEvent::Moved => this.moved(cx),
             BrowserEvent::Reveal => this.reveal_focused(cx),
-            BrowserEvent::Refreshed => this.keep_place(cx),
+            BrowserEvent::Refreshed => {
+                this.keep_place(cx);
+                this.see_whether_named_is_there(cx);
+            }
         })
         .detach();
         cx.subscribe(&filter, |this, filter, _: &Changed, cx| {
@@ -224,6 +253,7 @@ impl BrowserView {
             seen: Vec::new(),
             typed: TypeAhead::default(),
             going_back: None,
+            naming: None,
             left_in: Part::default(),
             columns: workspace::columns(f32::MAX),
             is_split: false,
@@ -237,6 +267,7 @@ impl BrowserView {
     fn moved(&mut self, cx: &mut Context<Self>) {
         self.typed = TypeAhead::default();
         self.going_back = None;
+        self.stop_naming();
         self.show_address(cx);
         self.filter.update(cx, |filter, cx| filter.set_text("", cx));
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -253,6 +284,10 @@ impl BrowserView {
             Part::List => self.list_focus.clone(),
             Part::Address => self.address.focus_handle(cx),
             Part::Filter => self.filter.focus_handle(cx),
+            Part::Naming => match &self.naming {
+                Some(naming) => naming.field.focus_handle(cx),
+                None => self.list_focus.clone(),
+            },
         };
         window.focus(&part, cx);
         cx.notify();
@@ -264,6 +299,8 @@ impl BrowserView {
             Part::Address
         } else if self.filter.focus_handle(cx).is_focused(window) {
             Part::Filter
+        } else if self.is_naming(window, cx) {
+            Part::Naming
         } else {
             Part::List
         };
@@ -396,6 +433,7 @@ impl BrowserView {
     /// Goes back to the list, where a half-typed address is of no use any more.
     fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.list_focus, cx);
+        self.stop_naming();
         self.show_address(cx);
         cx.notify();
     }
@@ -419,6 +457,10 @@ impl BrowserView {
 
     /// Takes back one thing: a half-typed address, else the filter.
     fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.naming.is_some() {
+            self.focus_list(window, cx);
+            return;
+        }
         let is_in_address = self.address.focus_handle(cx).is_focused(window);
         self.browser.update(cx, Browser::clear_notice);
         if !is_in_address {
@@ -429,9 +471,11 @@ impl BrowserView {
         self.focus_list(window, cx);
     }
 
-    /// Enter in one of the two text fields.
+    /// Enter in one of the text fields.
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
-        if self.address.focus_handle(cx).is_focused(window) {
+        if self.is_naming(window, cx) {
+            self.submit_name(window, cx);
+        } else if self.address.focus_handle(cx).is_focused(window) {
             let path = self.address.read(cx).text();
             let is_path = self
                 .browser
@@ -444,7 +488,247 @@ impl BrowserView {
         }
     }
 
+    #[cfg(test)]
+    pub fn name_field_for_tests(&self) -> Option<Entity<TextInput>> {
+        Some(self.naming.as_ref()?.field.clone())
+    }
+
+    /// What is marked in the field for a name, all it holds, and what is wrong with it.
+    #[cfg(test)]
+    pub fn naming_for_tests(&self, cx: &App) -> Option<(String, String, Option<String>)> {
+        let naming = self.naming.as_ref()?;
+        let field = naming.field.read(cx);
+        let marked = field.selected().to_owned();
+        Some((marked, field.text().to_string(), naming.problem.clone()))
+    }
+
+    /// Whether the keyboard is in the field for a new name.
+    fn is_naming(&self, window: &Window, cx: &App) -> bool {
+        let field = self.naming.as_ref().map(|naming| &naming.field);
+        field.is_some_and(|field| field.focus_handle(cx).is_focused(window))
+    }
+
+    /// Closes the field for a name. If that has the keyboard, the list gets it.
+    fn stop_naming(&mut self) {
+        if self.naming.take().is_some() {
+            self.left_in = Part::List;
+        }
+    }
+
+    fn rename(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
+        let browser = self.browser.read(cx);
+        let row = browser.focused().filter(|&row| browser.is_chosen(row));
+        let Some(entry) = row.and_then(|row| browser.entry(row)) else {
+            return;
+        };
+        let name = entry.display_name();
+        let end = match String::from_utf16_lossy(entry.extension()).len() {
+            0 => name.len(),
+            extension => name.len() - extension - 1,
+        };
+        let old = entry.name().to_vec();
+        self.start_naming(Some(old), name, end, window, cx);
+    }
+
+    fn new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
+        let browser = self.browser.read(cx);
+        let plain: Vec<u16> = text::NEW_FOLDER_NAME.encode_utf16().collect();
+        let mut names = (2..).map(|n| numbered(&plain, n, true));
+        let name = if browser.has(&plain) {
+            names.find(|name| !browser.has(name)).unwrap_or(plain)
+        } else {
+            plain
+        };
+        let name = String::from_utf16_lossy(&name);
+        let end = name.len();
+        self.start_naming(None, name, end, window, cx);
+    }
+
+    fn start_naming(
+        &mut self,
+        renamed: Option<Vec<u16>>,
+        before: String,
+        marked: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder) = self.location(cx).path().map(PathBuf::from) else {
+            self.browser.update(cx, |browser, cx| {
+                browser.show_notice(Notice::NoFolder, cx);
+            });
+            return;
+        };
+        self.browser.update(cx, Browser::clear_notice);
+        let label = if renamed.is_some() {
+            text::new_name_of(&before)
+        } else {
+            text::NEW_FOLDER.to_owned()
+        };
+        let field = cx.new(|cx| {
+            let mut field = TextInput::new(label, Role::TextInput, cx);
+            field.set_text(before.clone(), cx);
+            field.focus_part(0..marked, window, cx);
+            field
+        });
+        // What was wrong is being corrected.
+        cx.subscribe(&field, |this, field, _: &Changed, cx| {
+            if let Some(naming) = &mut this.naming
+                && naming.field == field
+            {
+                naming.problem = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        self.naming = Some(Naming {
+            renamed,
+            folder,
+            before,
+            field,
+            problem: None,
+            is_waiting: false,
+        });
+        cx.notify();
+    }
+
+    fn submit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(naming) = &mut self.naming else {
+            return;
+        };
+        let is_composing = naming
+            .field
+            .update(cx, |field, cx| field.end_composition(cx));
+        if is_composing || naming.is_waiting {
+            return;
+        }
+        let name = naming.field.read(cx).text();
+        if naming.renamed.is_some() && *name == naming.before {
+            self.focus_list(window, cx);
+            return;
+        }
+        let units: Vec<u16> = name.encode_utf16().collect();
+        if let Err(error) = check_new_name(&units) {
+            naming.problem = Some(text::name_error(error).to_owned());
+            cx.notify();
+            return;
+        }
+        naming.problem = None;
+        naming.is_waiting = true;
+        let name = name.to_string().into();
+        let folder = Location::Folder(naming.folder.clone());
+        let request = match (
+            &naming.renamed,
+            folder.child(naming.renamed.as_deref().unwrap_or(&[])),
+        ) {
+            (Some(_), Location::Folder(item)) => Request::Rename { item, name },
+            _ => Request::NewFolder {
+                parent: naming.folder.clone(),
+                name,
+            },
+        };
+        cx.emit(BrowserViewEvent::Name(request));
+        cx.notify();
+    }
+
+    /// Takes in what became of a name that was asked for.
+    pub fn named(
+        &mut self,
+        request: &Request,
+        summary: &Summary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let error = summary.failed.first().map(|failure| failure.error);
+        let error = error.or(summary.added.is_empty().then_some(OpError::Stopped));
+        let (Request::Rename { name, .. } | Request::NewFolder { name, .. }) = request else {
+            return;
+        };
+        let name = name.to_string_lossy().into_owned();
+        let Some(naming) = self.naming.as_mut().filter(|naming| naming.is_waiting) else {
+            if let Some(error) = error {
+                self.browser.update(cx, |browser, cx| {
+                    browser.show_notice(Notice::NotNamed { name, error }, cx);
+                });
+            }
+            return;
+        };
+        naming.is_waiting = false;
+        match error {
+            None => {
+                if self.is_naming(window, cx) {
+                    self.focus_list(window, cx);
+                } else {
+                    self.stop_naming();
+                }
+                let added = summary.added.iter();
+                let names: HashSet<_> = added
+                    .map(|path| Location::Folder(path.clone()).name())
+                    .collect();
+                self.browser
+                    .update(cx, |browser, cx| browser.choose_names(names, cx));
+            }
+            Some(error) => naming.problem = Some(text::op_error(error)),
+        }
+        cx.notify();
+    }
+
+    /// Closes the field when what should get the name is gone.
+    fn see_whether_named_is_there(&mut self, cx: &mut Context<Self>) {
+        let Some(naming) = &self.naming else {
+            return;
+        };
+        let browser = self.browser.read(cx);
+        let old = naming.renamed.as_deref();
+        // While it gets its new name, it does not have the old one any more.
+        if naming.is_waiting || old.is_none_or(|old| browser.has(old)) {
+            return;
+        }
+        let name = naming.before.clone();
+        self.stop_naming();
+        self.browser.update(cx, |browser, cx| {
+            browser.show_notice(Notice::Gone { name }, cx);
+        });
+    }
+
+    /// The field for a name, above the list so that no scrolling and no refresh moves it.
+    fn name_field(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let naming = self.naming.as_ref()?;
+        let theme = Theme::of(cx);
+        let label = match naming.renamed {
+            Some(_) => text::new_name_of(&naming.before),
+            None => text::NEW_FOLDER.to_owned(),
+        };
+        let (line, color) = match &naming.problem {
+            Some(problem) => (problem.clone(), theme.error),
+            None => (text::NAMING_HINT.to_owned(), theme.muted),
+        };
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .bg(theme.bar)
+                .border_b_1()
+                .border_color(theme.border)
+                .child(div().truncate().child(label))
+                .child(naming.field.clone())
+                .child(
+                    div()
+                        .id("naming")
+                        .role(Role::Status)
+                        .aria_label(line.clone())
+                        .text_color(color)
+                        .child(line),
+                ),
+        )
+    }
+
     fn leave_for_list(&mut self, _: &LeaveForList, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_naming(window, cx) {
+            return;
+        }
         self.focus_list(window, cx);
         self.browser.update(cx, |browser, cx| {
             if browser.chosen_total().0 == 0 {
@@ -934,6 +1218,8 @@ impl Render for BrowserView {
             .on_action(cx.listener(Self::escape))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::leave_for_list))
+            .on_action(cx.listener(Self::rename))
+            .on_action(cx.listener(Self::new_folder))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(move |this, _, _, cx| back(this, cx)),
@@ -944,6 +1230,7 @@ impl Render for BrowserView {
             )
             .child(self.bar(cx))
             .child(self.columns(cx))
+            .children(self.name_field(cx))
             .child(self.list(window, cx))
             .child(self.status_line(cx))
     }

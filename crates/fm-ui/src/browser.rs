@@ -9,7 +9,7 @@ use fm_core::{
     Collation, Entry, EntryTable, Filter, History, Location, Pick, Selection, Sort, SortBy,
     Visible, sorted, visible,
 };
-use fm_engine::ops::Jobs;
+use fm_engine::ops::{Jobs, OpError};
 use fm_engine::{
     ClipError, DateText, Event, FileClipboard, Following, IconSource, ListError, Lister, OpenError,
     Opener, Signal, Watcher,
@@ -62,6 +62,15 @@ pub enum Notice {
     NoFolder,
     NothingToPaste,
     Clipboard(ClipError),
+    /// It was to get another name.
+    Gone {
+        name: String,
+    },
+    /// The field for the name is closed already.
+    NotNamed {
+        name: String,
+        error: OpError,
+    },
 }
 
 /// What the parts of the window around the list need to know.
@@ -235,6 +244,11 @@ impl Browser {
     pub fn entry(&self, position: usize) -> Option<Entry<'_>> {
         let ix = *self.shown.visible.order.get(position)?;
         self.shown.table.get(ix)
+    }
+
+    /// Whether the location has this name, shown or not.
+    pub fn has(&self, name: &[u16]) -> bool {
+        self.shown.table.iter().any(|entry| entry.name() == name)
     }
 
     pub fn date(&self, modified: i64) -> String {

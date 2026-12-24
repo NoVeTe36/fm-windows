@@ -1,9 +1,10 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_channel::Sender;
 use fm_engine::ops::{
-    Answer, Control, JobEvent, Jobs, Progress, Question, Reply, Request, Summary,
+    Answer, Control, Failure, JobEvent, Jobs, OpError, Progress, Question, Reply, Request, Summary,
 };
 use gpui::{Context, EventEmitter, Task};
 
@@ -184,6 +185,23 @@ impl JobList {
                 if job.is_quiet() || job.never_was() {
                     self.list.remove(ix);
                 }
+                cx.emit(Ended { id, summary });
+            }
+            None if job.is_quiet() => {
+                let item = match &job.request {
+                    Request::Rename { item, .. } => item.clone(),
+                    Request::NewFolder { parent, .. } => parent.clone(),
+                    _ => PathBuf::new(),
+                };
+                let summary = Arc::new(Summary {
+                    failed: vec![Failure {
+                        item,
+                        to: None,
+                        error: OpError::Other { code: 0 },
+                    }],
+                    ..Summary::default()
+                });
+                self.list.remove(ix);
                 cx.emit(Ended { id, summary });
             }
             None => job.state = State::Broken,
