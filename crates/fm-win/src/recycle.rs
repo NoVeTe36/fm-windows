@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -11,8 +11,9 @@ use std::thread;
 
 use fm_engine::ops::{Disk, OpError, RecycleBin, Recycled};
 use fm_engine::{Stop, ui_thread};
-use windows::Win32::Foundation::{E_ABORT, MAX_PATH};
+use windows::Win32::Foundation::{E_ABORT, HWND, LPARAM, LRESULT, MAX_PATH, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{
     COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_ACCESSDENIED_READONLY,
     COPYENGINE_E_NET_DISCONNECT_SRC, COPYENGINE_E_PATH_NOT_FOUND_SRC,
@@ -20,9 +21,14 @@ use windows::Win32::UI::Shell::{
     COPYENGINE_E_RECYCLE_PATH_TOO_LONG, COPYENGINE_E_RECYCLE_SIZE_TOO_BIG,
     COPYENGINE_E_RECYCLE_UNKNOWN_ERROR, COPYENGINE_E_REQUIRES_ELEVATION,
     COPYENGINE_E_SHARING_VIOLATION_SRC, COPYENGINE_E_USER_CANCELLED, FOF_NO_CONNECTED_ELEMENTS,
-    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_NOCOPYHOOKS, FOFX_RECYCLEONDELETE,
-    FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
-    IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
+    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FOFX_NOCOPYHOOKS,
+    FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IFileOperationProgressSink,
+    IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    TSF_DELETE_RECYCLE_IF_POSSIBLE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, GetClassNameW, HCBT_ACTIVATE, HHOOK, PostMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_CBT, WM_CLOSE,
 };
 use windows_core::{HRESULT, HSTRING, PCWSTR, Ref, Result as WinResult, implement};
 
@@ -37,8 +43,9 @@ const MOST: usize = 1000;
 
 /// The Recycle Bin of Windows.
 ///
-/// Windows erases what does not fit there. This asks Windows about each item just before,
-/// and says no to every one that would not be kept.
+/// Windows erases what does not fit there, and sometimes also what would when the bin is
+/// full. So it is told to ask before that, and every such question gets a no: the person is
+/// asked by the application instead.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ShellRecycleBin;
 
@@ -79,6 +86,7 @@ fn recycle(
 ) -> Result<(), OpError> {
     no_dialogs();
     let _apartment = Apartment::enter().map_err(op_error)?;
+    let _no = SayNo::new().map_err(op_error)?;
     let tell = |ix, became| {
         // Fails only when nobody listens any more, and then nobody has to know.
         let _ = results.send((ix, became));
@@ -98,6 +106,7 @@ fn recycle(
     // One item that Windows would erase ends the whole operation, and the rest needs another.
     // So where there is no Recycle Bin at all, items go one by one.
     let mut batch = MOST;
+    let mut asked_about = HashSet::new();
     let mut rest = &mut waiting[..];
     while !rest.is_empty() {
         if is_stopped.load(Ordering::Relaxed) {
@@ -106,14 +115,19 @@ fn recycle(
         let len = batch.min(rest.len());
         let went = Rc::new(Went::new(Arc::clone(is_stopped), results.clone()));
         let performed = perform(items, &rest[..len], &went);
+        let mut is_worth_another_try = false;
         if let Some(ix) = went.refused.get() {
-            went.settle(ix, Recycled::WouldErase);
+            // A full bin makes room only after it failed once.
+            is_worth_another_try = went.was_asked.get() && asked_about.insert(ix);
+            if !is_worth_another_try {
+                went.settle(ix, Recycled::WouldErase);
+            }
         }
         let left = rest[..len]
             .iter()
             .filter(|ix| !went.settled.borrow().contains_key(ix))
             .count();
-        if left == len && !is_stopped.load(Ordering::Relaxed) {
+        if left == len && !is_worth_another_try && !is_stopped.load(Ordering::Relaxed) {
             // Without this it would go on for ever.
             let error = performed.err().map_or(OpError::Other { code: 0 }, op_error);
             went.settle(rest[0], Recycled::Failed(error));
@@ -159,6 +173,8 @@ fn perform(items: &[PathBuf], which: &[usize], went: &Rc<Went>) -> WinResult<()>
         unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) }?;
     let flags = FOFX_RECYCLEONDELETE
         | FOF_NOCONFIRMATION
+        // Asks before it erases, in spite of the line above.
+        | FOF_WANTNUKEWARNING
         | FOF_NOERRORUI
         | FOF_SILENT
         // Only what was named: Windows would take the folder of a saved web page along.
@@ -230,6 +246,8 @@ struct Went {
     current: Cell<Option<usize>>,
     /// The item that Windows wanted to erase, which ended the operation.
     refused: Cell<Option<usize>>,
+    /// Whether it asked about that item, and not just said so.
+    was_asked: Cell<bool>,
     is_stopped: Arc<AtomicBool>,
     results: Sender<(usize, Recycled)>,
 }
@@ -241,6 +259,7 @@ impl Went {
             settled: RefCell::default(),
             current: Cell::default(),
             refused: Cell::default(),
+            was_asked: Cell::default(),
             is_stopped,
             results,
         }
@@ -274,6 +293,7 @@ struct Sink(Rc<Went>);
 impl IFileOperationProgressSink_Impl for Sink_Impl {
     fn PreDeleteItem(&self, flags: u32, item: Ref<IShellItem>) -> WinResult<()> {
         self.0.go_on()?;
+        SAID_NO.set(false);
         if let Some((ix, _)) = self.0.position(item) {
             self.0.current.set(Some(ix));
         }
@@ -292,6 +312,11 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         result: HRESULT,
         new: Ref<IShellItem>,
     ) -> WinResult<()> {
+        if result.is_err() && SAID_NO.take() {
+            self.0.refused.set(self.0.current.get());
+            self.0.was_asked.set(true);
+            return Ok(());
+        }
         // Anything else is inside of a folder that was named.
         let Some((ix, path)) = self.0.position(item) else {
             return Ok(());
@@ -418,6 +443,61 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     fn ResumeTimer(&self) -> WinResult<()> {
         Ok(())
     }
+}
+
+thread_local! {
+    /// Whether a question of Windows was turned down since this was last looked at.
+    static SAID_NO: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Closes every dialog that comes up on this thread, which means "no" to what it asks.
+struct SayNo(HHOOK);
+
+impl SayNo {
+    fn new() -> WinResult<Self> {
+        // SAFETY: The hook is for this thread alone, where `close_dialog` lives as long as the
+        // program. It goes away with the value, which cannot leave the thread.
+        unsafe { SetWindowsHookExW(WH_CBT, Some(close_dialog), None, GetCurrentThreadId()) }
+            .map(Self)
+    }
+}
+
+impl Drop for SayNo {
+    fn drop(&mut self) {
+        // SAFETY: The hook was set by `new` and is removed once.
+        if let Err(error) = unsafe { UnhookWindowsHookEx(self.0) } {
+            eprintln!("cannot remove a hook: {error}");
+        }
+    }
+}
+
+/// Windows calls this when a window of the thread is about to be activated, among others.
+unsafe extern "system" fn close_dialog(code: i32, window: WPARAM, more: LPARAM) -> LRESULT {
+    /// The class of all dialogs, as documented.
+    const DIALOG: [u16; 6] = [
+        b'#' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        b'7' as u16,
+        b'7' as u16,
+        b'0' as u16,
+    ];
+    if code == HCBT_ACTIVATE as i32 {
+        let dialog = HWND(window.0 as *mut _);
+        let mut class = [0; 8];
+        // SAFETY: For this code the first argument is a window. The class is written within
+        // the slice.
+        let len = unsafe { GetClassNameW(dialog, &mut class) };
+        if class.get(..len as usize) == Some(&DIALOG) {
+            // SAFETY: The message carries no pointers. If it cannot be sent, the dialog stays,
+            // and the person can answer it.
+            if unsafe { PostMessageW(Some(dialog), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok() {
+                SAID_NO.set(true);
+            }
+        }
+    }
+    // SAFETY: Hands on what came in.
+    unsafe { CallNextHookEx(None, code, window, more) }
 }
 
 /// The shell has numbers of its own for what went wrong.

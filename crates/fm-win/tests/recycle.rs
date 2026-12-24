@@ -90,6 +90,8 @@ fn restore(path: &Path) -> usize {
             $old = [Text.Encoding]::Unicode.GetString($bytes, 28, $bytes.Length - 28).TrimEnd([char]0)
             if ($old -ne $wanted) { continue }
             $kept = Join-Path $bin ('$R' + $note.Name.Substring(2))
+            # Beside other work on the bin, Windows now and then leaves a note without a file.
+            if (-not (Test-Path -LiteralPath $kept)) { continue }
             Move-Item -LiteralPath $kept -Destination $wanted
             Remove-Item -LiteralPath $note.FullName -Force
             $found++
@@ -228,42 +230,63 @@ fn a_stopped_job_recycles_nothing() {
     assert_eq!(folder.names(), ["file"]);
 }
 
-/// Runs on a small drive that the build machine makes for it, with a bin of 1 MB.
-#[test]
-fn what_does_not_fit_is_not_erased() {
+/// Says how many MB the Recycle Bin of the small test drive may hold. The build machine makes
+/// that drive for the tests here; elsewhere there is none.
+fn small_bin(megabytes: u32) -> Option<PathBuf> {
     let Some(drive) = std::env::var_os("FM_TEST_BIN_VOLUME") else {
         println!("skipped: FM_TEST_BIN_VOLUME names no drive to test on");
-        return;
+        return None;
     };
-    let drive = Path::new(&drive);
+    let drive = PathBuf::from(drive);
     let script = r"
         $volume = (mountvol $env:FM_TEST_PATH /L).Trim()
         $guid = [regex]::Match($volume, '\{.*\}').Value
         $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\' + $guid
         New-Item -Path $key -Force | Out-Null
-        Set-ItemProperty -Path $key -Name MaxCapacity -Value 1 -Type DWord
         Set-ItemProperty -Path $key -Name NukeOnDelete -Value 0 -Type DWord
         $guid
-    ";
-    let guid = powershell(script, drive);
+        Set-ItemProperty -Path $key -Type DWord -Name MaxCapacity -Value ";
+    let guid = powershell(&format!("{script}{megabytes}"), &drive);
     assert!(guid.starts_with('{'), "{guid}");
+    Some(drive)
+}
 
-    let folder = TempFolder::on(drive, "quota");
+/// One test, since both parts need the bin to themselves.
+#[test]
+fn what_does_not_fit_is_not_erased() {
+    const MB: usize = 1 << 20;
+    let Some(drive) = small_bin(1) else {
+        return;
+    };
+    let folder = TempFolder::on(&drive, "quota");
     let large = folder.0.join("large");
-    fs::write(&large, vec![7; 5 * 1024 * 1024]).unwrap();
+    fs::write(&large, vec![7; 5 * MB]).unwrap();
     let inside = folder.0.join("folder");
     fs::create_dir(&inside).unwrap();
-    fs::write(inside.join("large"), vec![7; 5 * 1024 * 1024]).unwrap();
+    fs::write(inside.join("large"), vec![7; 5 * MB]).unwrap();
     let small = folder.file("small", "content");
 
     let became = recycle(&[large.clone(), small.clone(), inside.clone()]);
-    println!("{became:?} {:?}", folder.names());
     assert_eq!(folder.names(), ["folder", "large"], "{became:?}");
-    assert_eq!(fs::metadata(&large).unwrap().len(), 5 * 1024 * 1024);
+    assert_eq!(fs::metadata(&large).unwrap().len(), 5 * MB as u64);
     assert!(inside.join("large").exists());
     assert_eq!(
         became,
         [Recycled::WouldErase, Recycled::Done, Recycled::WouldErase]
     );
     assert_eq!(restore(&small), 1);
+
+    // A full bin lets go of what is oldest there, not of what comes now.
+    small_bin(10);
+    let folder = TempFolder::on(&drive, "full");
+    for round in 0..3 {
+        let items = [0, 1, 2, 3].map(|ix| folder.0.join(format!("{round}-{ix}")));
+        for item in &items {
+            fs::write(item, vec![7; 4 * MB]).unwrap();
+        }
+        assert_eq!(recycle(&items), [Recycled::Done; 4], "round {round}");
+        assert_eq!(folder.names(), [""; 0]);
+        assert_eq!(restore(&items[3]), 1);
+        fs::remove_file(&items[3]).unwrap();
+    }
 }
