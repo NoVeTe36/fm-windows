@@ -41,8 +41,8 @@ const BUFFER_LEN: usize = 64 * 1024 / size_of::<u64>();
 /// Says in the information about a volume that files can have named streams.
 const FILE_NAMED_STREAMS: u32 = 0x0004_0000;
 
-/// What a program must not lose about a folder. The rest is up to the file system.
-const FOLDER_ATTRIBUTES: u32 = FILE_ATTRIBUTE_READONLY.0
+/// What a program must not lose about a folder or link. The rest is up to the file system.
+pub(crate) const KEPT_ATTRIBUTES: u32 = FILE_ATTRIBUTE_READONLY.0
     | FILE_ATTRIBUTE_HIDDEN.0
     | FILE_ATTRIBUTE_SYSTEM.0
     | FILE_ATTRIBUTE_ARCHIVE.0
@@ -209,9 +209,9 @@ impl Disk for WindowsDisk {
         let access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
         let to = File::open(to, access.0, SHARE_ALL)?;
         let current: FILE_BASIC_INFO = to.read().map_err(op_error)?;
-        let kept = current.FileAttributes & !FOLDER_ATTRIBUTES;
+        let kept = current.FileAttributes & !KEPT_ATTRIBUTES;
         to.write(&FILE_BASIC_INFO {
-            FileAttributes: kept | info.FileAttributes & FOLDER_ATTRIBUTES,
+            FileAttributes: kept | info.FileAttributes & KEPT_ATTRIBUTES,
             ChangeTime: 0,
             ..info
         })

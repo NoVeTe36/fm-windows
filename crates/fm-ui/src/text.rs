@@ -237,7 +237,7 @@ pub fn job(request: &Request) -> String {
 }
 
 pub fn not_started(request: &Request) -> String {
-    format!("Windows không cho chạy: {}", job(request))
+    format!("Không chạy được đến cuối: {}", job(request))
 }
 
 /// How far a job is: percent, if that can be said, and words.
@@ -414,7 +414,9 @@ pub fn question(question: &Question, date: impl Fn(i64) -> String) -> Prompt {
                 format!("Đưa đến từ {}: {}", from.display(), what(ours)),
             ];
             if question.replies().contains(&Reply::Merge) {
-                lines.push("Nếu gộp, file trùng tên bên trong vẫn được hỏi riêng".to_owned());
+                lines.push("Nếu gộp, file trùng tên bên trong được hỏi riêng, trừ khi bạn đã chọn một cách \
+                     cho mọi file"
+                        .to_owned(),);
             }
             (format!("{} đã có trong {folder}", name(to)), lines)
         }

@@ -16,7 +16,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{FSCTL_GET_REPARSE_POINT, FSCTL_SET_REPARSE_POINT};
 
-use crate::disk::WindowsDisk;
+use crate::disk::{KEPT_ATTRIBUTES, WindowsDisk};
 use crate::file::{File, op_error, path_error, wide};
 
 type OnBytes<'a> = dyn FnMut(u64) -> ControlFlow<()> + 'a;
@@ -246,5 +246,13 @@ fn copy_link(source: &File, facts: &Facts, temp: &Path) -> Result<(), OpError> {
             None,
         )
     }
-    .map_err(op_error)
+    .map_err(op_error)?;
+    let info: FILE_BASIC_INFO = source.read().map_err(op_error)?;
+    // A link with today's date still leads to the same place.
+    let _ = link.write(&FILE_BASIC_INFO {
+        FileAttributes: info.FileAttributes & KEPT_ATTRIBUTES,
+        ChangeTime: 0,
+        ..info
+    });
+    Ok(())
 }

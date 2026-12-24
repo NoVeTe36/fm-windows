@@ -435,6 +435,8 @@ fn a_junction_is_copied_and_removed_as_itself() {
     ]);
     let facts = DISK.facts(&junction).unwrap();
     assert_eq!(facts.kind, Kind::Link);
+    let before = fs::symlink_metadata(&junction).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
     assert_eq!(children(&folder.0)[0].1.kind, Kind::Link);
     // It is never entered, only followed when a person chose it as the place to go.
     let entered = DISK.children(&junction, &facts, &mut |_, _| ControlFlow::Continue(()));
@@ -445,6 +447,9 @@ fn a_junction_is_copied_and_removed_as_itself() {
     let copy = folder.join("copy");
     let copied = DISK.copy(&junction, &copy, &mut go_on).unwrap();
     assert_eq!(copied.written().kind, Kind::Link);
+    let after = fs::symlink_metadata(&copy).unwrap();
+    assert_eq!(after.last_write_time(), before.last_write_time());
+    assert_eq!(after.creation_time(), before.creation_time());
     copied.remove_source().unwrap();
     assert_eq!(folder.names(), ["copy", "target"]);
     assert_eq!(fs::read_link(&copy).unwrap(), target);
