@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -168,6 +169,29 @@ impl JobList {
         self.tick(cx);
         cx.notify();
         id
+    }
+
+    /// Starts to delete `items`, without those that a job already deletes in the same way: a
+    /// second press can come before the list has changed.
+    pub fn delete(
+        &mut self,
+        mut items: Vec<PathBuf>,
+        request: fn(Vec<PathBuf>) -> Request,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = std::mem::discriminant(&request(Vec::new()));
+        let mut on_the_way = HashSet::new();
+        for job in self.list.iter().filter(|job| job.is_running()) {
+            if let Request::Recycle { items } | Request::Erase { items } = &job.request
+                && std::mem::discriminant(&job.request) == kind
+            {
+                on_the_way.extend(items);
+            }
+        }
+        items.retain(|item| !on_the_way.contains(item));
+        if !items.is_empty() {
+            self.start(request(items), cx);
+        }
     }
 
     fn hear(&mut self, id: u64, event: Option<JobEvent>, cx: &mut Context<Self>) {

@@ -31,8 +31,9 @@ use crate::copy::copy;
 use crate::drives::query_bus;
 use crate::file::{File, Info, facts, file_id, is_unknown, op_error, path_error, wide};
 use crate::list::{bytes, no_dialogs, read};
+use crate::small;
 
-const SHARE_ALL: FILE_SHARE_MODE =
+pub(crate) const SHARE_ALL: FILE_SHARE_MODE =
     FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0);
 
 /// Room for a few hundred entries. Windows needs it aligned to 8 bytes, hence `u64`.
@@ -41,8 +42,8 @@ const BUFFER_LEN: usize = 64 * 1024 / size_of::<u64>();
 /// Says in the information about a volume that files can have named streams.
 const FILE_NAMED_STREAMS: u32 = 0x0004_0000;
 
-/// What a program must not lose about a folder. The rest is up to the file system.
-const FOLDER_ATTRIBUTES: u32 = FILE_ATTRIBUTE_READONLY.0
+/// What a program must not lose about a folder or link. The rest is up to the file system.
+pub(crate) const KEPT_ATTRIBUTES: u32 = FILE_ATTRIBUTE_READONLY.0
     | FILE_ATTRIBUTE_HIDDEN.0
     | FILE_ATTRIBUTE_SYSTEM.0
     | FILE_ATTRIBUTE_ARCHIVE.0
@@ -196,6 +197,11 @@ impl Disk for WindowsDisk {
         copy(from, temp, on)
     }
 
+    fn copy_in_place(&self, from: &Path, to: &Path) -> Result<Option<Facts>, OpError> {
+        begin();
+        small::copy_in_place(from, to)
+    }
+
     fn make_folder(&self, path: &Path) -> Result<(), OpError> {
         begin();
         // SAFETY: The path is null-terminated and outlives the call.
@@ -209,9 +215,9 @@ impl Disk for WindowsDisk {
         let access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
         let to = File::open(to, access.0, SHARE_ALL)?;
         let current: FILE_BASIC_INFO = to.read().map_err(op_error)?;
-        let kept = current.FileAttributes & !FOLDER_ATTRIBUTES;
+        let kept = current.FileAttributes & !KEPT_ATTRIBUTES;
         to.write(&FILE_BASIC_INFO {
-            FileAttributes: kept | info.FileAttributes & FOLDER_ATTRIBUTES,
+            FileAttributes: kept | info.FileAttributes & KEPT_ATTRIBUTES,
             ChangeTime: 0,
             ..info
         })
@@ -230,29 +236,7 @@ impl Disk for WindowsDisk {
         if !expected.is_still(&file.facts()?) {
             return Err(OpError::Changed);
         }
-        let new = wide(to)?;
-        let IfThere::Replace(theirs) = there else {
-            return rename(&file, &new, false, 0).map_err(|error| path_error(error, to));
-        };
-        // Nobody can write to the old file while it is compared and replaced.
-        let old = File::open(to, FILE_GENERIC_READ.0, FILE_SHARE_READ | FILE_SHARE_DELETE);
-        let old = match old {
-            Err(OpError::NotFound) => return Err(OpError::Changed),
-            old => old?,
-        };
-        if !theirs.is_still(&old.facts()?) {
-            return Err(OpError::Changed);
-        }
-        const REPLACE: u32 = 1;
-        const POSIX_SEMANTICS: u32 = 2;
-        match rename(&file, &new, true, REPLACE | POSIX_SEMANTICS) {
-            Err(error) if is_unknown(&error) => {
-                // This kind of drive replaces only what nobody has open.
-                drop(old);
-                rename(&file, &new, false, REPLACE).map_err(|error| path_error(error, to))
-            }
-            renamed => renamed.map_err(|error| path_error(error, to)),
-        }
+        put(&file, to, there)
     }
 
     fn remove(&self, path: &Path, expected: &Facts) -> Result<(), OpError> {
@@ -266,6 +250,33 @@ impl Disk for WindowsDisk {
             return Err(OpError::Changed);
         }
         file.erase()
+    }
+}
+
+/// Gives an open file another path on its drive.
+pub(crate) fn put(file: &File, to: &Path, there: IfThere) -> Result<(), OpError> {
+    let new = wide(to)?;
+    let IfThere::Replace(theirs) = there else {
+        return rename(file, &new, false, 0).map_err(|error| path_error(error, to));
+    };
+    // Nobody can write to the old file while it is compared and replaced.
+    let old = File::open(to, FILE_GENERIC_READ.0, FILE_SHARE_READ | FILE_SHARE_DELETE);
+    let old = match old {
+        Err(OpError::NotFound) => return Err(OpError::Changed),
+        old => old?,
+    };
+    if !theirs.is_still(&old.facts()?) {
+        return Err(OpError::Changed);
+    }
+    const REPLACE: u32 = 1;
+    const POSIX_SEMANTICS: u32 = 2;
+    match rename(file, &new, true, REPLACE | POSIX_SEMANTICS) {
+        Err(error) if is_unknown(&error) => {
+            // This kind of drive replaces only what nobody has open.
+            drop(old);
+            rename(file, &new, false, REPLACE).map_err(|error| path_error(error, to))
+        }
+        renamed => renamed.map_err(|error| path_error(error, to)),
     }
 }
 
@@ -294,7 +305,7 @@ fn final_path(file: &File, form: GETFINALPATHNAMEBYHANDLE_FLAGS) -> Option<OsStr
     }
 }
 
-/// Gives an open file another path on its drive.
+/// Asks Windows to give an open file another path.
 fn rename(file: &File, to: &HSTRING, is_extended: bool, flags: u32) -> windows::core::Result<()> {
     let len = offset_of!(FILE_RENAME_INFO, FileName) + (to.len() + 1) * size_of::<u16>();
     let len = len.max(size_of::<FILE_RENAME_INFO>());

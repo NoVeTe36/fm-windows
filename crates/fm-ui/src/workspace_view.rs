@@ -440,12 +440,10 @@ impl WorkspaceView {
     }
 
     /// Starts a job with what is chosen, if anything is.
-    fn with_chosen(&self, request: fn(Vec<PathBuf>) -> Request, cx: &mut Context<Self>) {
+    fn delete_chosen(&self, request: fn(Vec<PathBuf>) -> Request, cx: &mut Context<Self>) {
         let items = self.active_view().read(cx).browser.read(cx).chosen();
-        if !items.is_empty() {
-            self.jobs
-                .update(cx, |jobs, cx| jobs.start(request(items), cx));
-        }
+        self.jobs
+            .update(cx, |jobs, cx| jobs.delete(items, request, cx));
     }
 
     fn start(&mut self, intent: Intent, items: Vec<PathBuf>, at: Target, cx: &mut Context<Self>) {
@@ -908,10 +906,10 @@ impl Render for WorkspaceView {
                 cx.listener(|this, _, _, _| this.is_dragging = false),
             )
             .on_action(cx.listener(|this, _: &Recycle, _, cx| {
-                this.with_chosen(|items| Request::Recycle { items }, cx);
+                this.delete_chosen(|items| Request::Recycle { items }, cx);
             }))
             .on_action(cx.listener(|this, _: &Erase, _, cx| {
-                this.with_chosen(|items| Request::Erase { items }, cx);
+                this.delete_chosen(|items| Request::Erase { items }, cx);
             }))
             .on_action(cx.listener(|this, _: &CopyFiles, _, cx| this.put(Intent::Copy, cx)))
             .on_action(cx.listener(|this, _: &CutFiles, _, cx| this.put(Intent::Move, cx)))
@@ -1582,6 +1580,31 @@ mod tests {
         test.cx.simulate_input("2");
         test.ready();
         assert_eq!(test.shown(), ["[a2]"]);
+    }
+
+    #[gpui::test]
+    fn delete_pressed_twice_deletes_once(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        let gate = Gate::default();
+        let wait = gate.clone();
+        test.disk.before("recycle", move || wait.pass());
+        let running = |workspace: &WorkspaceView, cx: &App| workspace.jobs.read(cx).running();
+        test.keys("home delete delete");
+        assert_eq!(test.workspace.read_with(test.cx, running), 1);
+        // What is not on its way yet still goes.
+        test.keys("ctrl-a delete");
+        assert_eq!(test.workspace.read_with(test.cx, running), 2);
+        gate.allow(1);
+        test.idle();
+        assert_eq!(
+            test.disk.recycled(),
+            [PathBuf::from(r"C:\a\a1"), PathBuf::from(r"C:\a\a2")]
+        );
+        assert_eq!(
+            test.jobs(),
+            ["Đã bỏ 1 mục vào Thùng rác", "Đã bỏ 1 mục vào Thùng rác"]
+        );
     }
 
     #[gpui::test]

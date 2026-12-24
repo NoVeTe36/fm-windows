@@ -14,6 +14,7 @@ mod message;
 mod path;
 mod recycle;
 mod shell;
+mod small;
 mod watch;
 
 pub use clipboard::WindowsClipboard;

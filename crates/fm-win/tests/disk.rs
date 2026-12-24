@@ -161,6 +161,32 @@ fn a_copy_is_like_its_source() {
 }
 
 #[test]
+fn a_small_and_a_large_copy_keep_the_same() {
+    let folder = TempFolder::new("sizes");
+    for (name, size) in [("empty", 0), ("small", 5000), ("large", 3 * 1024 * 1024)] {
+        let from = folder.join(name);
+        fs::write(&from, vec![7; size]).unwrap();
+        cmd(&["attrib", "+h", "+s", "+r", from.to_str().unwrap()]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let to = folder.join(&format!("{name}-copy"));
+        let mut bytes = 0;
+        let copied = DISK.copy(&from, &to, &mut |more| {
+            bytes += more;
+            ControlFlow::Continue(())
+        });
+        let mut copied = copied.unwrap();
+        copied.flush().unwrap();
+        drop(copied);
+        assert_eq!(bytes, size as u64, "{name}");
+        assert!(fs::read(&to).unwrap() == vec![7; size], "{name}");
+        let (from, to) = (fs::metadata(from).unwrap(), fs::metadata(to).unwrap());
+        assert_eq!(from.file_attributes(), to.file_attributes(), "{name}");
+        assert_eq!(from.last_write_time(), to.last_write_time(), "{name}");
+        assert_eq!(from.creation_time(), to.creation_time(), "{name}");
+    }
+}
+
+#[test]
 fn a_copy_never_overwrites() {
     let folder = TempFolder::new("no-overwrite");
     let from = folder.file("from", "new");
@@ -183,6 +209,108 @@ fn a_copy_that_is_stopped_says_so() {
     });
     assert_eq!(copied.err(), Some(OpError::Stopped));
     assert_eq!(calls, 1);
+}
+
+#[test]
+fn a_copy_in_place_is_like_its_source() {
+    let folder = TempFolder::new("in-place");
+    for (name, size) in [("empty", 0), ("small", 5000)] {
+        let from = folder.join(name);
+        fs::write(&from, vec![7; size]).unwrap();
+        cmd(&["attrib", "+h", "+s", "+r", from.to_str().unwrap()]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let to = folder.join(&format!("{name}-copy"));
+        let written = DISK.copy_in_place(&from, &to).unwrap().unwrap();
+        assert_eq!(written, DISK.facts(&to).unwrap(), "{name}");
+        assert!(fs::read(&to).unwrap() == vec![7; size], "{name}");
+        let (from, to) = (fs::metadata(from).unwrap(), fs::metadata(to).unwrap());
+        assert_eq!(from.file_attributes(), to.file_attributes(), "{name}");
+        assert_eq!(from.last_write_time(), to.last_write_time(), "{name}");
+        assert_eq!(from.creation_time(), to.creation_time(), "{name}");
+    }
+
+    // Nothing is overwritten, and what needs more care is not even begun.
+    let old = folder.file("old", "old");
+    let copied = DISK.copy_in_place(&folder.join("small"), &old);
+    assert_eq!(copied, Err(OpError::Exists));
+    assert_eq!(fs::read_to_string(&old).unwrap(), "old");
+    fs::write(folder.join("old:extra"), "beside").unwrap();
+    assert_eq!(DISK.copy_in_place(&old, &folder.join("new")), Ok(None));
+    assert!(!folder.join("new").exists());
+}
+
+#[test]
+fn a_copy_does_not_go_where_a_link_leads() {
+    let folder = TempFolder::new("led-away");
+    let from = folder.file("from", "content");
+    let link = folder.join("link");
+    let nowhere = folder.join("nowhere");
+    if std::os::windows::fs::symlink_file(&nowhere, &link).is_err() {
+        // Not everybody may make one.
+        return;
+    }
+    assert_eq!(DISK.copy_in_place(&from, &link), Err(OpError::Exists));
+    assert_eq!(folder.names(), ["from", "link"]);
+}
+
+/// Set for the copy of this test program that gets killed.
+const KILLED: &str = "FM_TEST_KILLED_IN";
+
+/// Copies over and over until it is killed. Does nothing in an ordinary run.
+#[test]
+fn killed_while_copying() {
+    let Some(folder) = std::env::var_os(KILLED).map(PathBuf::from) else {
+        return;
+    };
+    for round in 0..1000 {
+        let to = folder.join(format!("to{round}"));
+        fs::create_dir(&to).unwrap();
+        std::thread::scope(|scope| {
+            for part in 0..4 {
+                let (folder, to) = (&folder, &to);
+                scope.spawn(move || {
+                    for n in (part..200).step_by(4) {
+                        let to = to.join(format!("{n}"));
+                        let copied = DISK.copy_in_place(&folder.join("from"), &to);
+                        assert!(copied.unwrap().is_some());
+                    }
+                });
+            }
+        });
+    }
+}
+
+#[test]
+fn a_killed_copy_leaves_no_part_of_a_file() {
+    for round in 0..30 {
+        let folder = TempFolder::new(&format!("killed{round}"));
+        let content = vec![7; 200_000];
+        fs::write(folder.join("from"), &content).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["killed_while_copying", "--exact"])
+            .env(KILLED, &folder.0)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while !folder.join("to1").exists() {
+            assert!(start.elapsed().as_secs() < 30, "{:?}", child.try_wait());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(round));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let mut copies = 0;
+        for to in folder.names().iter().filter(|name| *name != "from") {
+            for copy in fs::read_dir(folder.join(to)).unwrap() {
+                let copy = copy.unwrap().path();
+                let found = fs::read(&copy).unwrap();
+                assert!(found == content, "{copy:?}: {}", found.len());
+                copies += 1;
+            }
+        }
+        assert!(copies >= 200, "{copies}");
+    }
 }
 
 #[test]
@@ -342,6 +470,26 @@ fn only_the_case_of_a_name_can_change() {
 }
 
 #[test]
+fn a_copy_gets_its_real_name_whoever_took_its_first_one() {
+    let folder = TempFolder::new("real-name");
+    let from = folder.file("from", "content");
+    let to = folder.file("to", "old");
+    let theirs = DISK.facts(&to).unwrap();
+    let temp = folder.join("temp");
+    let copied = DISK.copy(&from, &temp, &mut go_on).unwrap();
+    fs::rename(&temp, folder.join("elsewhere")).unwrap();
+    folder.file("temp", "another");
+
+    assert_eq!(copied.rename(&to, IfThere::Fail), Err(OpError::Exists));
+    assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+    copied.rename(&to, IfThere::Replace(theirs)).unwrap();
+    drop(copied);
+    assert_eq!(folder.names(), ["from", "temp", "to"]);
+    assert_eq!(fs::read_to_string(&to).unwrap(), "content");
+    assert_eq!(fs::read_to_string(&temp).unwrap(), "another");
+}
+
+#[test]
 fn a_source_open_for_writing_is_not_moved() {
     let folder = TempFolder::new("writer");
     let from = folder.file("from", "content");
@@ -435,6 +583,8 @@ fn a_junction_is_copied_and_removed_as_itself() {
     ]);
     let facts = DISK.facts(&junction).unwrap();
     assert_eq!(facts.kind, Kind::Link);
+    let before = fs::symlink_metadata(&junction).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
     assert_eq!(children(&folder.0)[0].1.kind, Kind::Link);
     // It is never entered, only followed when a person chose it as the place to go.
     let entered = DISK.children(&junction, &facts, &mut |_, _| ControlFlow::Continue(()));
@@ -445,6 +595,9 @@ fn a_junction_is_copied_and_removed_as_itself() {
     let copy = folder.join("copy");
     let copied = DISK.copy(&junction, &copy, &mut go_on).unwrap();
     assert_eq!(copied.written().kind, Kind::Link);
+    let after = fs::symlink_metadata(&copy).unwrap();
+    assert_eq!(after.last_write_time(), before.last_write_time());
+    assert_eq!(after.creation_time(), before.creation_time());
     copied.remove_source().unwrap();
     assert_eq!(folder.names(), ["copy", "target"]);
     assert_eq!(fs::read_link(&copy).unwrap(), target);
