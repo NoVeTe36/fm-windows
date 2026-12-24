@@ -108,6 +108,11 @@ impl Found {
         Some(child_path(self.folder(ix)?, &name))
     }
 
+    /// How many folders entries can be in.
+    pub fn folder_count(&self) -> usize {
+        self.folders.len()
+    }
+
     pub(crate) fn folders(&self) -> &[PathBuf] {
         &self.folders
     }

@@ -5,7 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+mod alarm;
 mod clipboard;
+mod finder;
 mod icons;
 mod lister;
 pub mod ops;
@@ -16,6 +18,7 @@ mod volume;
 mod watcher;
 
 pub use clipboard::{Clip, ClipError, FileClipboard, Intent};
+pub use finder::{FindEvent, FindSummary, Finder, Finding, MOST_FOUND, Search};
 pub use icons::{IconKey, IconLoader, IconPixels, IconSource, LoadedIcon, icon_key};
 pub use lister::{Event, Lister, Listing};
 pub use source::{

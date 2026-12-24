@@ -20,6 +20,10 @@ pub trait DirSource: Send + Sync {
         at: &Location,
         batch: &mut dyn FnMut(EntryTable) -> ControlFlow<()>,
     ) -> Result<(), ListError>;
+
+    /// Whether `path` is on a drive that is connected directly, so that reading many folders
+    /// there bothers nobody. Waits for no server.
+    fn is_near(&self, path: &Path) -> bool;
 }
 
 /// Why a location could not be read.

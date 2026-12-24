@@ -167,6 +167,11 @@ impl DirSource for FakeSource {
         wait();
         answer.error.map_or(Ok(()), Err)
     }
+
+    /// Everything but servers.
+    fn is_near(&self, path: &Path) -> bool {
+        !path.as_os_str().as_encoded_bytes().starts_with(br"\\")
+    }
 }
 
 /// Watches made-up folders: the test says when they change.

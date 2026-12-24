@@ -1,7 +1,7 @@
 use std::mem::offset_of;
 use std::ops::ControlFlow;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Component, Path, Prefix};
 
 use fm_core::{EntryTable, Location, RawEntry, TableFull};
 use fm_engine::{DirSource, ListError, ui_thread};
@@ -21,7 +21,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
 use windows::core::HSTRING;
 
-use crate::drives::drives;
+use crate::drives::{drives, is_near};
 use crate::path::verbatim;
 
 /// Room for a few hundred entries. Windows needs it aligned to 8 bytes, hence `u64`.
@@ -44,6 +44,17 @@ impl DirSource for WindowsSource {
         match at {
             Location::Drives => drives(batch).map_err(too_many),
             Location::Folder(path) => list_folder(path, batch),
+        }
+    }
+
+    fn is_near(&self, path: &Path) -> bool {
+        ui_thread::assert_not_here();
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return false;
+        };
+        match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => is_near(letter.into()),
+            _ => false,
         }
     }
 }

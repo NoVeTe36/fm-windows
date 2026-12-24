@@ -1,12 +1,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::ops::ControlFlow;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
-use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use fm_core::{EntryTable, Location};
 
+use crate::alarm::{Alarms, Answered, Slow};
 use crate::volume::Volume;
 use crate::{DirSource, ListError};
 
@@ -17,9 +17,6 @@ const READERS_PER_VOLUME: usize = 2;
 
 /// Batches read ahead of the window before a reader pauses.
 const BATCHES_AHEAD: usize = 8;
-
-/// How long a read may stay silent before the person is told.
-const SLOW_AFTER: Duration = Duration::from_secs(2);
 
 /// What happens while a location is read.
 #[derive(Debug)]
@@ -47,22 +44,17 @@ pub struct Listing {
 #[derive(Clone)]
 pub struct Lister {
     volumes: Arc<Volumes>,
-    alarms: mpsc::Sender<(Instant, Weak<Job>)>,
+    alarms: Alarms,
 }
 
 impl Lister {
     pub fn new(source: Arc<dyn DirSource>) -> Self {
-        let (alarms, pending) = mpsc::channel();
-        // Without this thread everything still works, only nobody is told about delays.
-        let _ = thread::Builder::new()
-            .name("slow folder alarm".to_owned())
-            .spawn(move || sound_alarms(&pending));
         Self {
             volumes: Arc::new(Volumes {
                 source,
                 queues: Mutex::default(),
             }),
-            alarms,
+            alarms: Alarms::new(),
         }
     }
 
@@ -73,11 +65,10 @@ impl Lister {
         let job = Arc::new(Job {
             at,
             events: sender,
-            is_answered: Mutex::new(false),
+            answered: Answered::default(),
         });
-        let _ = self
-            .alarms
-            .send((Instant::now() + SLOW_AFTER, Arc::downgrade(&job)));
+        let slow: Weak<Job> = Arc::downgrade(&job);
+        self.alarms.set(slow);
         self.volumes.add(volume, job);
         Listing { events }
     }
@@ -86,8 +77,7 @@ impl Lister {
 struct Job {
     at: Location,
     events: Sender<Event>,
-    /// Guards the first event, so that `Slow` never follows a real answer.
-    is_answered: Mutex<bool>,
+    answered: Answered,
 }
 
 impl Job {
@@ -101,30 +91,18 @@ impl Job {
     }
 
     fn send(&self, event: Event) -> ControlFlow<()> {
-        *lock(&self.is_answered) = true;
+        self.answered.set();
         match self.events.send_blocking(event) {
             Ok(()) => ControlFlow::Continue(()),
             Err(_) => ControlFlow::Break(()),
         }
     }
-
-    fn sound_alarm(&self) {
-        let is_answered = lock(&self.is_answered);
-        if !*is_answered {
-            // Cannot be full: nothing was sent yet.
-            let _ = self.events.try_send(Event::Slow);
-        }
-    }
 }
 
-/// Tells silent reads that they are slow. Every alarm has the same delay, so they are due
-/// in the order they come in.
-fn sound_alarms(pending: &mpsc::Receiver<(Instant, Weak<Job>)>) {
-    for (due, job) in pending {
-        thread::sleep(due.saturating_duration_since(Instant::now()));
-        if let Some(job) = job.upgrade() {
-            job.sound_alarm();
-        }
+impl Slow for Job {
+    fn is_due(&self) {
+        // Cannot be full: nothing was sent yet.
+        self.answered.or(|| drop(self.events.try_send(Event::Slow)));
     }
 }
 

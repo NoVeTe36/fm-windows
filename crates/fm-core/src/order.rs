@@ -319,15 +319,7 @@ mod tests {
         ] {
             let folder = found.add_folder(folder.into()).unwrap();
             for entry in table(&names.map(|name| (name, 0, 0, 0))).iter() {
-                let entry = RawEntry {
-                    name: entry.name(),
-                    size: 0,
-                    modified: 0,
-                    attributes: 0,
-                    reparse_tag: 0,
-                    drive: None,
-                };
-                found.push(folder, entry).unwrap();
+                found.push(folder, entry.raw()).unwrap();
             }
         }
         for (descending, expected) in [
