@@ -1,5 +1,6 @@
 //! The parts of Windows the application uses, behind safe functions.
 
+mod clipboard;
 mod collation;
 mod com;
 mod copy;
@@ -15,6 +16,7 @@ mod recycle;
 mod shell;
 mod watch;
 
+pub use clipboard::WindowsClipboard;
 pub use collation::WindowsCollation;
 pub use dates::LocalDates;
 pub use disk::WindowsDisk;
