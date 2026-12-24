@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use fm_core::{DriveKind, Entry, NameError, SortBy};
 use fm_engine::ops::{Facts, Failure, Kind, OpError, Progress, Question, Reply, Request, Summary};
-use fm_engine::{ClipError, FindSummary, ListError, OpenError};
+use fm_engine::{ClipError, FindSummary, ListError, OpenError, PreviewError};
 
 use crate::browser::{Notice, Searched, Status};
 
@@ -37,6 +37,11 @@ pub const STOP: &str = "Hủy";
 pub const CLOSE: &str = "Đóng";
 pub const SHOW_ERRORS: &str = "Xem lỗi";
 pub const RETRY: &str = "Thử lại mục lỗi";
+pub const PREVIEW_READING: &str = "Đang đọc…";
+pub const PREVIEW_EMPTY: &str = "Tệp rỗng";
+pub const PREVIEW_CUT: &str = "Chỉ hiện phần đầu của tệp";
+pub const PREVIEW_TEXT: &str = "Nội dung văn bản";
+pub const PREVIEW_PICTURE: &str = "Hình ảnh";
 pub const FOR_ALL: &str = "Làm vậy với mọi trường hợp giống thế này trong tác vụ";
 
 pub fn close_tab(name: &str) -> String {
@@ -119,6 +124,34 @@ pub fn count(number: u64) -> String {
         text.push(digit);
     }
     text
+}
+
+pub fn preview(name: &str) -> String {
+    format!("Xem trước {name}")
+}
+
+/// Width and height of a picture.
+pub fn pixels((width, height): (u32, u32)) -> String {
+    format!("{} × {}", count(width.into()), count(height.into()))
+}
+
+/// Why a file shows nothing but the facts about it.
+pub fn no_preview(error: PreviewError) -> String {
+    match error {
+        PreviewError::NotFound => "Tệp này không còn ở đó",
+        PreviewError::AccessDenied => "Bạn không có quyền đọc tệp này",
+        PreviewError::InUse => "Một chương trình khác đang giữ tệp này",
+        PreviewError::OnlineOnly => "Tệp chỉ có trên đám mây. Nhấn Enter để tải về và mở",
+        PreviewError::TooLarge => "Ảnh quá lớn để xem trước. Nhấn Enter để mở",
+        PreviewError::Damaged => "Nội dung ảnh bị hỏng",
+        PreviewError::TooSlow => "Ảnh này đọc quá lâu. Nhấn Enter để mở",
+        PreviewError::NotSupported => "Loại này không xem trước được. Nhấn Enter để mở",
+        PreviewError::Stopped => "",
+        PreviewError::Other { code } => {
+            return format!("Không đọc được tệp này (lỗi {code})");
+        }
+    }
+    .to_owned()
 }
 
 /// How many entries there are and how many of them the list shows.

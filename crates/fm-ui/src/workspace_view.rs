@@ -13,9 +13,13 @@ use gpui::{
 };
 
 use crate::browser::{Browser, Notice, Services};
-use crate::browser_view::{self, BrowserView, BrowserViewEvent, CopyAcross, ICONS, MoveAcross};
+use crate::browser_view::{
+    self, BrowserView, BrowserViewEvent, ClosePreview, CopyAcross, ICONS, MoveAcross,
+    PageDownInPreview, PageUpInPreview,
+};
 use crate::icon_cache::IconCache;
 use crate::jobs::{Ended, JobList, ShowErrors};
+use crate::preview::{Over, PreviewView};
 use crate::question_view::{self, Decided, QuestionView};
 use crate::text::{self, Prompt};
 use crate::theme::Theme;
@@ -175,6 +179,8 @@ pub struct WorkspaceView {
     /// Where names were typed that are not yet given.
     namings: HashMap<u64, (WeakEntity<BrowserView>, Request)>,
     asking: Option<(About, Entity<QuestionView>)>,
+    /// What the keyboard is at in the active list, on top of the panes.
+    preview: Option<Entity<PreviewView>>,
     /// Uses the clipboard, one thing after another in the order of the keys.
     clip_work: Task<()>,
     /// The cut that was pasted last. It must not be pasted again.
@@ -243,6 +249,7 @@ impl WorkspaceView {
             targets: HashMap::new(),
             namings: HashMap::new(),
             asking: None,
+            preview: None,
             clip_work: Task::ready(()),
             used_cut: None,
             farewell: None,
@@ -276,6 +283,7 @@ impl WorkspaceView {
                 cx.notify();
             }
             BrowserViewEvent::OpenInTab(folder) => this.open(folder.clone(), window, cx),
+            BrowserViewEvent::Preview => this.toggle_preview(window, cx),
             BrowserViewEvent::Name(request) => {
                 let jobs = &this.jobs;
                 let id = jobs.update(cx, |jobs, cx| jobs.start(request.clone(), cx));
@@ -299,12 +307,49 @@ impl WorkspaceView {
         }
     }
 
+    fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview.is_some() {
+            self.close_preview(cx);
+            return;
+        }
+        let list = self.active_view().clone();
+        let services = &self.services;
+        let Some(preview) = PreviewView::open(&list, services, window, cx) else {
+            return;
+        };
+        cx.subscribe(&preview, |this, preview, _: &Over, cx| {
+            if this.preview.as_ref() == Some(&preview) {
+                this.close_preview(cx);
+            }
+        })
+        .detach();
+        list.update(cx, |list, cx| list.set_previewing(true, cx));
+        self.preview = Some(preview);
+        cx.notify();
+    }
+
+    fn close_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(preview) = self.preview.take() {
+            preview.update(cx, PreviewView::close);
+            self.active_view()
+                .update(cx, |list, cx| list.set_previewing(false, cx));
+            cx.notify();
+        }
+    }
+
+    fn page_in_preview(&self, is_down: bool, cx: &mut Context<Self>) {
+        if let Some(preview) = &self.preview {
+            preview.update(cx, |preview, cx| preview.page(is_down, cx));
+        }
+    }
+
     fn show_title(&self, window: &mut Window, cx: &App) {
         window.set_window_title(&title(self.active_view().read(cx).location(cx)));
     }
 
     /// Before another tab or pane becomes the active one.
-    fn leave(&self, window: &Window, cx: &mut Context<Self>) {
+    fn leave(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.close_preview(cx);
         self.active_view()
             .update(cx, |view, cx| view.leave(window, cx));
     }
@@ -927,6 +972,13 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &MoveAcross, _, cx| this.across(Intent::Move, cx)))
             .on_action(cx.listener(|_, _: &NextButton, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &PreviousButton, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &ClosePreview, _, cx| this.close_preview(cx)))
+            .on_action(cx.listener(|this, _: &PageUpInPreview, _, cx| {
+                this.page_in_preview(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PageDownInPreview, _, cx| {
+                this.page_in_preview(true, cx);
+            }))
             .on_action(cx.listener(|this, _: &LeaveJobs, window, cx| this.arrive(window, cx)))
             .child(div().flex_1().min_h_0().w_full().flex().children(content))
             .child(self.jobs.clone());
@@ -939,6 +991,7 @@ impl Render for WorkspaceView {
             .font_family("Segoe UI")
             .text_size(px(14.0))
             .child(panes)
+            .children(self.preview.clone())
             .children(question)
     }
 }
@@ -988,20 +1041,22 @@ mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use fm_core::Collation;
+    use fm_core::{Collation, EntryTable, RawEntry};
     use fm_engine::ops::{Jobs, OpError};
     use fm_engine::{Change, ClipError, DateText, Finder, Lister, OpenError, Opener, Watcher};
     use fm_testkit::{
-        Answer, FakeClipboard, FakeDisk, FakeIcons, FakeSource, FakeWatch, Fault, Gate, folder,
+        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePreview, FakeSource, FakeWatch, Fault,
+        Gate, folder,
     };
     use gpui::{
-        EntityInputHandler, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext,
-        point,
+        EntityInputHandler, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext,
+        VisualTestContext, point,
     };
 
     use super::*;
     use crate::browser::{Browser, Status};
     use crate::jobs::State;
+    use crate::preview::Content;
 
     struct Plain;
     impl Collation for Plain {
@@ -1025,6 +1080,7 @@ mod tests {
         watch: Arc<FakeWatch>,
         disk: Arc<FakeDisk>,
         clipboard: Arc<FakeClipboard>,
+        previews: Arc<FakePreview>,
         workspace: Entity<WorkspaceView>,
         cx: &'a mut VisualTestContext,
     }
@@ -1045,6 +1101,7 @@ mod tests {
                 disk.file(file, file);
             }
             let clipboard = Arc::new(FakeClipboard::default());
+            let previews = Arc::new(FakePreview::default());
             let services = Services {
                 lister: Lister::new(source.clone()),
                 finder: Finder::new(source.clone()),
@@ -1055,6 +1112,7 @@ mod tests {
                 icons: Arc::new(FakeIcons::default()),
                 jobs: Jobs::new(disk.clone(), disk.clone()),
                 clipboard: clipboard.clone(),
+                previews: previews.clone(),
             };
             let (workspace, cx) = cx.add_window_view(|window, cx| {
                 WorkspaceView::new(services, folder(r"C:\"), window, cx)
@@ -1064,6 +1122,7 @@ mod tests {
                 watch,
                 disk,
                 clipboard,
+                previews,
                 workspace,
                 cx,
             };
@@ -1189,6 +1248,37 @@ mod tests {
             self.workspace.read_with(self.cx, |workspace, cx| {
                 browser(workspace, cx).notice().cloned()
             })
+        }
+
+        /// What the preview shows: the name of a file and what is below it.
+        fn preview(&mut self) -> Option<(String, String)> {
+            self.workspace.read_with(self.cx, |workspace, cx| {
+                let preview = workspace.preview.as_ref()?.read(cx);
+                let content = match &preview.content {
+                    Content::Reading { .. } => "...".to_owned(),
+                    Content::Text(text) => text.file.lines.join("|"),
+                    Content::Picture { original, .. } => text::pixels(*original),
+                    Content::Nothing(reason) => format!("{reason:?}"),
+                };
+                Some((preview.about.name.clone(), content))
+            })
+        }
+
+        fn wait_for_preview(&mut self, name: &str, content: &str) {
+            let wanted = Some((name.to_owned(), content.to_owned()));
+            let start = Instant::now();
+            loop {
+                self.cx.run_until_parked();
+                let shown = self.preview();
+                if shown == wanted {
+                    return;
+                }
+                let is_late = start.elapsed() > Duration::from_secs(10);
+                assert!(!is_late, "{shown:?} instead of {wanted:?}");
+                // Real time passes for the files, and this one for the window.
+                self.cx.executor().advance_clock(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
 
         /// The names in the active list; the selected one in brackets.
@@ -2426,5 +2516,219 @@ mod tests {
         assert_eq!(test.name_field(), None);
         assert_eq!(test.question(), None);
         assert_eq!(test.clipboard.clip(), None);
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n and more";
+
+    #[gpui::test]
+    fn space_opens_and_closes(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.previews.set(r"C:\note", "one\ntwo");
+        // At first the keyboard is at nothing.
+        test.keys("space");
+        assert_eq!(test.preview(), None);
+        test.keys("end space");
+        test.wait_for_preview("note", "one|two");
+        test.keys("space");
+        assert_eq!(test.preview(), None);
+        test.keys("space");
+        test.wait_for_preview("note", "one|two");
+        test.keys("escape");
+        assert_eq!(test.preview(), None);
+        // The list has the keyboard all the time.
+        test.keys("up");
+        assert_eq!(test.shown(), ["a", "b", "[c]", "note"]);
+    }
+
+    #[gpui::test]
+    fn holding_space_does_not_flicker(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.previews.set(r"C:\note", "text");
+        test.keys("end space");
+        for _ in 0..3 {
+            test.cx.simulate_event(KeyDownEvent {
+                keystroke: Keystroke::parse("space").unwrap(),
+                is_held: true,
+                prefer_character_input: false,
+            });
+        }
+        test.wait_for_preview("note", "text");
+    }
+
+    #[gpui::test]
+    fn space_between_letters_is_a_letter(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let names = Answer::names(&["bao", "bao bi", "bao cao"]);
+        test.source.set(r"C:\a", names);
+        test.go(r"C:\a");
+        for key in "b a o space c a o".split(' ') {
+            test.keys(key);
+        }
+        assert_eq!(test.shown(), ["bao", "bao bi", "[bao cao]"]);
+        assert_eq!(test.preview(), None);
+        test.cx.executor().advance_clock(Duration::from_secs(2));
+        test.keys("space");
+        assert_eq!(test.preview().unwrap().0, "bao cao");
+    }
+
+    #[gpui::test]
+    fn the_preview_follows_the_list(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source
+            .set(r"C:\a", Answer::names(&["1", "2", "3", "4\\"]));
+        test.source.set(r"C:\a\4", Answer::names(&["x"]));
+        test.previews.set(r"C:\a\1", "first");
+        test.previews.set(r"C:\a\2", PNG);
+        test.previews.set(r"C:\a\3", b"\0\x01");
+        test.go(r"C:\a");
+        test.keys("home space");
+        // Folders come first, and have nothing to read.
+        test.wait_for_preview("4", "None");
+        test.keys("down");
+        test.wait_for_preview("1", "first");
+        test.keys("down");
+        test.wait_for_preview("2", "400 × 300");
+        test.keys("down");
+        test.wait_for_preview("3", "Some(NotSupported)");
+        test.keys("up up");
+        test.wait_for_preview("1", "first");
+        // In another folder it is over.
+        test.keys("up enter");
+        assert_eq!(test.preview(), None);
+    }
+
+    #[gpui::test]
+    fn holding_an_arrow_shows_only_the_last_file(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let names: Vec<_> = (100..=200).map(|ix| ix.to_string()).collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        test.source.set(r"C:\a", Answer::names(&names));
+        let gate = Gate::default();
+        let first = r"C:\a\100";
+        test.previews.set_behind(first, "first", &gate);
+        test.previews.set(r"C:\a\200", "last");
+        test.go(r"C:\a");
+        test.keys("home space");
+        let previews = Arc::clone(&test.previews);
+        test.until("the first read", |_, _| !previews.reads().is_empty());
+        test.cx.simulate_keystrokes(&["down"; 100].join(" "));
+        gate.allow(1);
+        test.wait_for_preview("200", "last");
+        assert!(previews.reads().len() <= 2, "{:?}", previews.reads());
+    }
+
+    #[gpui::test]
+    fn online_files_show_only_facts(cx: &mut TestAppContext) {
+        const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+        const REPARSE_POINT: u32 = 0x400;
+        const SYMLINK: u32 = 0xA000_000C;
+        let mut test = Test::new(cx);
+        let mut table = EntryTable::default();
+        for (name, attributes, reparse_tag) in [
+            ("link", REPARSE_POINT, SYMLINK),
+            ("online", RECALL_ON_DATA_ACCESS, 0),
+        ] {
+            let name: Vec<u16> = name.encode_utf16().collect();
+            let entry = RawEntry {
+                name: &name,
+                size: 5000,
+                modified: 0,
+                attributes,
+                reparse_tag,
+                drive: None,
+            };
+            table.push(entry).unwrap();
+        }
+        test.source
+            .set(r"C:\a", Answer::default().then_table(table));
+        test.go(r"C:\a");
+        test.keys("end space");
+        test.wait_for_preview("online", "Some(OnlineOnly)");
+        test.keys("up");
+        test.wait_for_preview("link", "None");
+        assert!(test.previews.reads().is_empty());
+    }
+
+    #[gpui::test]
+    fn the_file_can_change_under_the_preview(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set(r"C:\a", Answer::names(&["1", "2", "3"]));
+        test.previews.set(r"C:\a\2", "before");
+        test.previews.set(r"C:\a\3", "other");
+        test.go(r"C:\a");
+        test.keys("home down space");
+        test.wait_for_preview("2", "before");
+        let change = |test: &mut Test<'_>, names: &[&str]| {
+            test.source.set(r"C:\a", Answer::names(names));
+            let watch = Arc::clone(&test.watch);
+            test.until("the watch", |_, _| {
+                watch.running().contains(&PathBuf::from(r"C:\a"))
+            });
+            test.watch.report(r"C:\a", Change::Changed);
+            let len = names.len();
+            let start = Instant::now();
+            loop {
+                test.cx.executor().advance_clock(Duration::from_secs(1));
+                test.cx.run_until_parked();
+                if test.shown().len() == len {
+                    return;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "no refresh");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        change(&mut test, &["1", "3"]);
+        test.wait_for_preview("2", "Some(NotFound)");
+        // An arrow goes on from there.
+        test.keys("down");
+        test.wait_for_preview("3", "other");
+        change(&mut test, &["0", "1", "3"]);
+        test.wait_for_preview("3", "other");
+        assert_eq!(test.previews.reads().len(), 2);
+    }
+
+    #[gpui::test]
+    fn a_preview_ends_when_the_keyboard_goes_elsewhere(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        // Windows in tests are in the background, where nothing has the keyboard.
+        test.cx.update(|window, _| window.activate_window());
+        test.previews.set(r"C:\note", "text");
+        for keys in ["ctrl-f", "ctrl-l", "ctrl-t", "f6", "ctrl-shift-f"] {
+            // Two panes, so that there is another one to go to.
+            if keys == "f6" {
+                test.keys("ctrl-\\");
+            }
+            test.go(r"C:\");
+            test.keys("end space");
+            test.wait_for_preview("note", "text");
+            test.keys(keys);
+            assert_eq!(test.preview(), None, "{keys}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_long_text_scrolls_by_pages(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.previews.set(r"C:\note", "line\n".repeat(1000));
+        test.keys("end space");
+        test.until("a text", |workspace, cx| {
+            let preview = workspace.preview.as_ref().unwrap().read(cx);
+            matches!(preview.content, Content::Text(_))
+        });
+        let top = |test: &mut Test<'_>| {
+            test.workspace.read_with(test.cx, |workspace, cx| {
+                let preview = workspace.preview.as_ref().unwrap().read(cx);
+                preview.top()
+            })
+        };
+        test.keys("pagedown");
+        let page = top(&mut test);
+        assert!((5..100).contains(&page), "{page}");
+        test.keys("pagedown");
+        assert_eq!(top(&mut test), 2 * page);
+        test.keys("pageup pageup pageup");
+        assert_eq!(top(&mut test), 0);
+        // The list stayed where it was.
+        assert_eq!(test.shown(), ["a", "b", "c", "[note]"]);
     }
 }

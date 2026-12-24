@@ -11,6 +11,8 @@ mod browser_view;
 mod icon_cache;
 mod jobs;
 mod jobs_view;
+mod preview;
+mod preview_view;
 mod question_view;
 mod search;
 mod text;

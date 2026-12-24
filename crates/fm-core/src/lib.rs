@@ -11,6 +11,7 @@ mod history;
 mod location;
 mod new_name;
 mod order;
+mod picture_kind;
 mod selection;
 mod text_file;
 
@@ -21,5 +22,6 @@ pub use history::{History, Place};
 pub use location::{Location, LocationError, child_path};
 pub use new_name::{NameError, check_new_name, numbered};
 pub use order::{Collation, Sort, SortBy, Visible, sorted, sorted_found, visible};
+pub use picture_kind::{PictureKind, picture_kind};
 pub use selection::{Pick, Selection};
 pub use text_file::{Encoding, TextFile, read_text};

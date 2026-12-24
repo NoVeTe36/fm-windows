@@ -13,7 +13,7 @@ use fm_core::{
 use fm_engine::ops::{Jobs, OpError};
 use fm_engine::{
     ClipError, DateText, Event, FileClipboard, FindEvent, FindSummary, Finder, Following,
-    IconSource, ListError, Lister, OpenError, Opener, Search, Signal, Watcher,
+    IconSource, ListError, Lister, OpenError, Opener, PreviewSource, Search, Signal, Watcher,
 };
 use gpui::{AppContext, Context, EventEmitter, Task};
 
@@ -29,6 +29,7 @@ pub struct Services {
     pub icons: Arc<dyn IconSource>,
     pub jobs: Jobs,
     pub clipboard: Arc<dyn FileClipboard>,
+    pub previews: Arc<dyn PreviewSource>,
 }
 
 /// How long a read waits for the watch. Only when the watch is ready first can no change
@@ -1255,8 +1256,8 @@ mod tests {
     use fm_core::RawEntry;
     use fm_engine::{Change, OpenError};
     use fm_testkit::{
-        Answer, FakeClipboard, FakeDisk, FakeIcons, FakeSource, FakeWatch, Gate, WatchAnswer,
-        folder,
+        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePreview, FakeSource, FakeWatch, Gate,
+        WatchAnswer, folder,
     };
     use gpui::{Entity, TestAppContext};
 
@@ -1315,6 +1316,7 @@ mod tests {
                 icons: Arc::new(FakeIcons::default()),
                 jobs: Jobs::new(Arc::new(FakeDisk::new()), Arc::new(FakeDisk::new())),
                 clipboard: Arc::new(FakeClipboard::default()),
+                previews: Arc::new(FakePreview::default()),
             };
             let browser = cx.new(|cx| Browser::new(services, folder(r"C:\"), cx));
             Self {

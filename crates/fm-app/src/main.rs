@@ -16,7 +16,8 @@ use fm_engine::{Finder, Lister, Watcher, ui_thread};
 use fm_ui::Services;
 use fm_win::{
     DECODE_PICTURE, LocalDates, ShellIcons, ShellOpener, ShellRecycleBin, WindowsClipboard,
-    WindowsCollation, WindowsDisk, WindowsSource, WindowsWatch, decode_picture, show_error,
+    WindowsCollation, WindowsDisk, WindowsPreview, WindowsSource, WindowsWatch, decode_picture,
+    show_error,
 };
 
 fn main() -> ExitCode {
@@ -43,6 +44,7 @@ fn run() -> Result<()> {
     #[cfg(feature = "bench")]
     let (args, bench) = bench::split(args)?;
     let start = start::location(&args, std::env::home_dir())?;
+    let program = std::env::current_exe().context("Không biết app nằm ở đâu")?;
     let services = Services {
         lister: Lister::new(Arc::new(WindowsSource)),
         finder: Finder::new(Arc::new(WindowsSource)),
@@ -53,6 +55,7 @@ fn run() -> Result<()> {
         icons: Arc::new(ShellIcons),
         jobs: Jobs::new(Arc::new(WindowsDisk), Arc::new(ShellRecycleBin)),
         clipboard: Arc::new(WindowsClipboard),
+        previews: Arc::new(WindowsPreview::new(program)),
     };
 
     let failure = Rc::new(Cell::new(None));

@@ -72,6 +72,11 @@ impl TypeAhead {
         }
     }
 
+    /// Whether a letter now would go on with a word.
+    pub fn is_typing(&self, now: Instant) -> bool {
+        !self.letters.is_empty() && !self.is_old(now)
+    }
+
     fn is_old(&self, now: Instant) -> bool {
         self.last
             .is_some_and(|last| now.duration_since(last) > PAUSE)
@@ -105,6 +110,18 @@ mod tests {
         assert_eq!(text(typed.push("i", start + PAUSE / 2)), "vi");
         assert_eq!(text(typed.push("e", start + PAUSE)), "vie");
         assert_eq!(text(typed.push("a", start + PAUSE * 3)), "a");
+    }
+
+    #[test]
+    fn a_word_is_over_after_a_pause() {
+        let mut typed = TypeAhead::default();
+        let start = Instant::now();
+        assert!(!typed.is_typing(start));
+        typed.push("b", start);
+        assert!(typed.is_typing(start + PAUSE));
+        assert!(!typed.is_typing(start + PAUSE * 2));
+        typed.pop(start);
+        assert!(!typed.is_typing(start));
     }
 
     #[test]

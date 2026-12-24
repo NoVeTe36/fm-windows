@@ -8,9 +8,10 @@ use fm_engine::icon_key;
 use fm_engine::ops::{OpError, Request, Summary};
 use gpui::{
     Action, App, Bounds, ClickEvent, Context, ElementInputHandler, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, FontWeight, ImageSource, KeyBinding, MouseButton,
-    NavigationDirection, Pixels, Point, Render, Role, ScrollStrategy, Task, UTF16Selection,
-    UniformListScrollHandle, Window, actions, canvas, div, img, prelude::*, px, uniform_list,
+    EventEmitter, FocusHandle, Focusable, FontWeight, ImageSource, KeyBinding, KeyDownEvent,
+    MouseButton, NavigationDirection, Pixels, Point, Render, Role, ScrollStrategy, Task,
+    UTF16Selection, UniformListScrollHandle, Window, actions, canvas, div, img, prelude::*, px,
+    uniform_list,
 };
 
 use crate::browser::{Browser, BrowserEvent, Notice, Services, Status};
@@ -79,6 +80,8 @@ enum To {
     Last,
 }
 
+actions!(preview, [ClosePreview, PageUpInPreview, PageDownInPreview]);
+
 /// Goes to another row, which changes what is chosen.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = browser, no_json)]
@@ -124,6 +127,13 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new(with_ctrl, Go(to, Pick::Visit), list),
         ]);
     }
+    // The list keeps the keyboard under a preview, except for these keys.
+    let previewing = Some("List && Previewing");
+    cx.bind_keys([
+        KeyBinding::new("escape", ClosePreview, previewing),
+        KeyBinding::new("pageup", PageUpInPreview, previewing),
+        KeyBinding::new("pagedown", PageDownInPreview, previewing),
+    ]);
     text_input::bind_keys(cx);
 }
 
@@ -133,6 +143,8 @@ pub enum BrowserViewEvent {
     /// Another location is shown.
     Moved,
     OpenInTab(Location),
+    /// Space was pressed: shows what the keyboard is at, or no longer.
+    Preview,
     /// Something is to get the name that a person typed.
     /// [`BrowserView::named`] takes the outcome.
     Name(Request),
@@ -162,6 +174,17 @@ fn icon_button(
             button.hover(|button| button.bg(theme.hovered))
         })
         .child(icon)
+}
+
+/// What stands in for an icon.
+pub(crate) fn symbol(entry: &Entry<'_>) -> &'static str {
+    if entry.drive().is_some() {
+        ICON_DRIVE
+    } else if entry.is_folder() {
+        ICON_FOLDER
+    } else {
+        ICON_FILE
+    }
 }
 
 /// The parts of a tab that the keyboard can be in.
@@ -214,6 +237,8 @@ pub struct BrowserView {
     is_split: bool,
     /// Its rows were given back to save memory, and with them the place in the list.
     has_forgotten: bool,
+    /// Something from this list is on screen in a preview.
+    is_previewing: bool,
 }
 
 impl EventEmitter<BrowserViewEvent> for BrowserView {}
@@ -260,6 +285,7 @@ impl BrowserView {
             columns: workspace::columns(f32::MAX),
             is_split: false,
             has_forgotten: false,
+            is_previewing: false,
         };
         view.moved(cx);
         view
@@ -370,6 +396,23 @@ impl BrowserView {
     pub fn set_width(&mut self, width: f32, is_split: bool) {
         self.columns = workspace::columns(width);
         self.is_split = is_split;
+    }
+
+    pub fn set_previewing(&mut self, is_previewing: bool, cx: &mut Context<Self>) {
+        self.is_previewing = is_previewing;
+        cx.notify();
+    }
+
+    /// Space is a letter of a name while one is typed, and otherwise asks for a preview.
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let is_space = event.keystroke.key == "space" && !event.keystroke.modifiers.modified();
+        if !is_space || self.typed.is_typing(cx.background_executor().now()) {
+            return;
+        }
+        cx.stop_propagation();
+        if !event.is_held {
+            cx.emit(BrowserViewEvent::Preview);
+        }
     }
 
     fn open_in_tab(&mut self, position: usize, cx: &mut Context<Self>) -> bool {
@@ -1000,13 +1043,7 @@ impl BrowserView {
             .icons
             .read(cx)
             .find(&icon_key(&browser.place_of(position)?, &entry));
-        let symbol = if entry.drive().is_some() {
-            ICON_DRIVE
-        } else if entry.is_folder() {
-            ICON_FOLDER
-        } else {
-            ICON_FILE
-        };
+        let symbol = symbol(&entry);
         let mark_icon = if entry.is_link() {
             Some(ICON_LINK)
         } else if entry.is_cloud_only() {
@@ -1194,8 +1231,13 @@ impl BrowserView {
             .id("list")
             .role(Role::List)
             .aria_label(text::FILES)
-            .key_context("List")
+            .key_context(if self.is_previewing {
+                "List Previewing"
+            } else {
+                "List"
+            })
             .track_focus(&self.list_focus)
+            .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(|this, go: &Go, _, cx| this.go(go.0, go.1, cx)))
             .on_action(cx.listener(|this, _: &ToggleChosen, _, cx| {
                 this.browser.update(cx, |browser, cx| {
@@ -1436,7 +1478,9 @@ mod tests {
     use fm_core::Collation;
     use fm_engine::ops::Jobs;
     use fm_engine::{Change, DateText, Finder, Lister, OpenError, Opener, Watcher};
-    use fm_testkit::{Answer, FakeClipboard, FakeDisk, FakeIcons, FakeSource, FakeWatch, folder};
+    use fm_testkit::{
+        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePreview, FakeSource, FakeWatch, folder,
+    };
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
 
     use super::*;
@@ -1489,6 +1533,7 @@ mod tests {
                 icons: icons.clone(),
                 jobs: Jobs::new(Arc::new(FakeDisk::new()), Arc::new(FakeDisk::new())),
                 clipboard: Arc::new(FakeClipboard::default()),
+                previews: Arc::new(FakePreview::default()),
             };
             let (view, cx) = cx.add_window_view(|window, cx| {
                 let icons = cx.new(|cx| IconCache::new(Arc::clone(&services.icons), cx));

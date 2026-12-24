@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use fm_core::{PictureKind, picture_kind};
 use fm_engine::{Picture, PreviewError, Stop};
 use windows::Win32::Foundation::{E_OUTOFMEMORY, REGDB_E_CLASSNOTREG};
 use windows::Win32::Graphics::Imaging::{
@@ -52,7 +53,7 @@ pub(crate) fn decode_apart(
     stop: &Stop,
 ) -> Result<Picture, PreviewError> {
     // Not worth a process.
-    if format(bytes).is_none() {
+    if picture_kind(bytes).is_none() {
         return Err(PreviewError::NotSupported);
     }
     let within = (within.0.clamp(1, MOST_WIDTH), within.1.clamp(1, MOST_WIDTH));
@@ -97,55 +98,19 @@ fn parse(mut output: Vec<u8>, within: (u32, u32)) -> Result<Picture, PreviewErro
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Format {
-    Png,
-    Jpeg,
-    Gif,
-    Bmp,
-    Tiff,
-    Ico,
-    Webp,
-    Heif,
-}
-
-impl Format {
-    /// The decoder from Microsoft. Asking Windows for any decoder that fits could bring in
-    /// one of another program.
-    fn decoder(self) -> &'static GUID {
-        match self {
-            Self::Png => &CLSID_WICPngDecoder,
-            Self::Jpeg => &CLSID_WICJpegDecoder,
-            Self::Gif => &CLSID_WICGifDecoder,
-            Self::Bmp => &CLSID_WICBmpDecoder,
-            Self::Tiff => &CLSID_WICTiffDecoder,
-            Self::Ico => &CLSID_WICIcoDecoder,
-            Self::Webp => &CLSID_WICWebpDecoder,
-            Self::Heif => &CLSID_WICHeifDecoder,
-        }
+/// The decoder from Microsoft. Asking Windows for any decoder that fits could bring in one of
+/// another program.
+fn decoder(kind: PictureKind) -> &'static GUID {
+    match kind {
+        PictureKind::Png => &CLSID_WICPngDecoder,
+        PictureKind::Jpeg => &CLSID_WICJpegDecoder,
+        PictureKind::Gif => &CLSID_WICGifDecoder,
+        PictureKind::Bmp => &CLSID_WICBmpDecoder,
+        PictureKind::Tiff => &CLSID_WICTiffDecoder,
+        PictureKind::Ico => &CLSID_WICIcoDecoder,
+        PictureKind::Webp => &CLSID_WICWebpDecoder,
+        PictureKind::Heif => &CLSID_WICHeifDecoder,
     }
-}
-
-/// What a picture is by its first bytes. The name of the file may say anything.
-fn format(bytes: &[u8]) -> Option<Format> {
-    let has = |at: usize, wanted: &[u8]| bytes.get(at..at + wanted.len()) == Some(wanted);
-    let is_heif = || {
-        has(4, b"ftyp")
-            && [b"heic", b"heix", b"mif1"]
-                .iter()
-                .any(|kind| has(8, &kind[..]))
-    };
-    Some(match bytes {
-        _ if has(0, b"\x89PNG\r\n\x1a\n") => Format::Png,
-        _ if has(0, b"\xff\xd8\xff") => Format::Jpeg,
-        _ if has(0, b"GIF8") => Format::Gif,
-        _ if has(0, b"BM") => Format::Bmp,
-        _ if has(0, b"II*\0") || has(0, b"MM\0*") => Format::Tiff,
-        _ if has(0, b"\0\0\x01\0") => Format::Ico,
-        _ if has(0, b"RIFF") && has(8, b"WEBP") => Format::Webp,
-        _ if is_heif() => Format::Heif,
-        _ => return None,
-    })
 }
 
 /// The whole work of the helper: reads the content of a file from its input and writes the
@@ -184,12 +149,12 @@ pub fn decode_picture() -> ExitCode {
 }
 
 fn decode(bytes: &[u8], within: (u32, u32)) -> Result<Picture, PreviewError> {
-    let format = format(bytes).ok_or(PreviewError::NotSupported)?;
+    let kind = picture_kind(bytes).ok_or(PreviewError::NotSupported)?;
     // SAFETY: The first call on this thread. The process ends with it, so nothing undoes it.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
         .ok()
         .map_err(decode_error)?;
-    let (frame, size, turn) = open(bytes, format)?;
+    let (frame, size, turn) = open(bytes, kind)?;
     let is_sideways = turn.0 & WICBitmapTransformRotate90.0 != 0;
     let turned = |(width, height)| {
         if is_sideways {
@@ -199,7 +164,7 @@ fn decode(bytes: &[u8], within: (u32, u32)) -> Result<Picture, PreviewError> {
         }
     };
     let fitted = fit(size, turned(within));
-    let is_jpeg = format == Format::Jpeg;
+    let is_jpeg = kind == PictureKind::Jpeg;
     let bgra = pixels(&frame, size, fitted, turn, is_jpeg).map_err(decode_error)?;
     let (width, height) = turned(fitted);
     Ok(Picture {
@@ -218,7 +183,7 @@ fn factory() -> windows::core::Result<IWICImagingFactory> {
 }
 
 /// The first frame, or the largest one of an icon, its size, and how it has to be turned.
-fn open(bytes: &[u8], format: Format) -> Result<Opened, PreviewError> {
+fn open(bytes: &[u8], kind: PictureKind) -> Result<Opened, PreviewError> {
     if u32::try_from(bytes.len()).is_err() {
         return Err(PreviewError::TooLarge);
     }
@@ -229,7 +194,7 @@ fn open(bytes: &[u8], format: Format) -> Result<Opened, PreviewError> {
             let stream = factory()?.CreateStream()?;
             stream.InitializeFromMemory(bytes)?;
             let decoder: IWICBitmapDecoder =
-                CoCreateInstance(format.decoder(), None, CLSCTX_INPROC_SERVER)?;
+                CoCreateInstance(decoder(kind), None, CLSCTX_INPROC_SERVER)?;
             decoder.Initialize(&stream, WICDecodeMetadataCacheOnDemand)?;
             Ok(decoder)
         }
@@ -237,12 +202,12 @@ fn open(bytes: &[u8], format: Format) -> Result<Opened, PreviewError> {
     let decoder = decoder().map_err(|error| match error.code() {
         // Windows knows this kind of picture only once the person has installed it.
         REGDB_E_CLASSNOTREG => PreviewError::NotSupported,
-        _ if matches!(format, Format::Heif | Format::Webp) => PreviewError::NotSupported,
+        _ if matches!(kind, PictureKind::Heif | PictureKind::Webp) => PreviewError::NotSupported,
         _ => decode_error(error),
     })?;
-    let frames = match format {
+    let frames = match kind {
         // SAFETY: A plain call on a valid object.
-        Format::Ico => unsafe { decoder.GetFrameCount() }.map_err(decode_error)?,
+        PictureKind::Ico => unsafe { decoder.GetFrameCount() }.map_err(decode_error)?,
         _ => 1,
     };
     let mut best: Option<(IWICBitmapFrameDecode, (u32, u32))> = None;
@@ -261,9 +226,9 @@ fn open(bytes: &[u8], format: Format) -> Result<Opened, PreviewError> {
     if u64::from(size.0) * u64::from(size.1) > MOST_PIXELS {
         return Err(PreviewError::TooLarge);
     }
-    let orientation = match format {
-        Format::Jpeg => orientation(&frame, w!("/app1/ifd/{ushort=274}")),
-        Format::Tiff => orientation(&frame, w!("/ifd/{ushort=274}")),
+    let orientation = match kind {
+        PictureKind::Jpeg => orientation(&frame, w!("/app1/ifd/{ushort=274}")),
+        PictureKind::Tiff => orientation(&frame, w!("/ifd/{ushort=274}")),
         _ => None,
     };
     Ok((frame, size, transform(orientation.unwrap_or(1))))
@@ -294,12 +259,13 @@ fn transform(orientation: u16) -> WICBitmapTransformOptions {
         2 => (WICBitmapTransformRotate0, WICBitmapTransformFlipHorizontal),
         3 => (WICBitmapTransformRotate180, WICBitmapTransformRotate0),
         4 => (WICBitmapTransformRotate0, WICBitmapTransformFlipVertical),
-        5 => (WICBitmapTransformRotate90, WICBitmapTransformFlipHorizontal),
-        6 => (WICBitmapTransformRotate90, WICBitmapTransformRotate0),
-        7 => (
+        // Windows mirrors first and turns after that.
+        5 => (
             WICBitmapTransformRotate270,
             WICBitmapTransformFlipHorizontal,
         ),
+        6 => (WICBitmapTransformRotate90, WICBitmapTransformRotate0),
+        7 => (WICBitmapTransformRotate90, WICBitmapTransformFlipHorizontal),
         8 => (WICBitmapTransformRotate270, WICBitmapTransformRotate0),
         _ => (WICBitmapTransformRotate0, WICBitmapTransformRotate0),
     };
@@ -429,14 +395,5 @@ mod tests {
         }
         assert_eq!(parse(vec![0; 15], (9, 9)), Err(PreviewError::Damaged));
         assert_eq!(answer([TOO_LARGE; 4], 0), Err(PreviewError::TooLarge));
-    }
-
-    #[test]
-    fn only_known_pictures_are_tried() {
-        assert_eq!(format(b""), None);
-        assert_eq!(format(b"%PDF-1.7"), None);
-        assert_eq!(format(b"RIFF\0\0\0\0WAVE"), None);
-        assert_eq!(format(b"\0\0\0\x18ftypheic"), Some(Format::Heif));
-        assert_eq!(format(b"GIF89a"), Some(Format::Gif));
     }
 }

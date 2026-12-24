@@ -16,9 +16,11 @@ use fm_engine::{
 
 mod clipboard;
 mod disk;
+mod preview;
 
 pub use clipboard::FakeClipboard;
 pub use disk::{FakeDisk, FakePerson, Fault};
+pub use preview::FakePreview;
 
 const FOLDER: u32 = 0x10;
 
