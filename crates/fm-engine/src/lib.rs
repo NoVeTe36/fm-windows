@@ -11,6 +11,7 @@ mod finder;
 mod icons;
 mod lister;
 pub mod ops;
+mod preview;
 mod source;
 mod stop;
 pub mod ui_thread;
@@ -21,6 +22,7 @@ pub use clipboard::{Clip, ClipError, FileClipboard, Intent};
 pub use finder::{FindEvent, FindSummary, Finder, Finding, MOST_FOUND, Search};
 pub use icons::{IconKey, IconLoader, IconPixels, IconSource, LoadedIcon, icon_key};
 pub use lister::{Event, Lister, Listing};
+pub use preview::{PreviewError, PreviewSource};
 pub use source::{
     Change, DateText, DirSource, FolderWatch, ListError, OpenError, Opener, WatchError,
 };

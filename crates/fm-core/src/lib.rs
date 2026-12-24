@@ -12,6 +12,7 @@ mod location;
 mod new_name;
 mod order;
 mod selection;
+mod text_file;
 
 pub use entries::{DriveKind, Entry, EntryTable, RawEntry, TableFull};
 pub use filter::Filter;
@@ -21,3 +22,4 @@ pub use location::{Location, LocationError, child_path};
 pub use new_name::{NameError, check_new_name, numbered};
 pub use order::{Collation, Sort, SortBy, Visible, sorted, sorted_found, visible};
 pub use selection::{Pick, Selection};
+pub use text_file::{Encoding, TextFile, read_text};
