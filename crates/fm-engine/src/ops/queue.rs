@@ -27,6 +27,9 @@ pub enum JobEvent {
 
 /// Runs jobs on threads of their own. Jobs that share a drive take turns, in the order in
 /// which they were started; others run at the same time.
+///
+/// A clone starts jobs in the same line.
+#[derive(Clone)]
 pub struct Jobs {
     disk: Arc<dyn Disk>,
     bin: Arc<dyn RecycleBin>,

@@ -1,16 +1,23 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use fm_core::Location;
+use fm_engine::ops::{Answer, Reply, Request};
+use fm_engine::{Clip, FileClipboard, Intent};
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, Entity, KeyBinding, MouseButton,
-    MouseMoveEvent, Render, Role, ScrollHandle, SharedString, Task, Window, WindowBounds,
-    WindowHandle, WindowOptions, actions, div, prelude::*, px, size,
+    MouseMoveEvent, Render, Role, ScrollHandle, SharedString, Task, WeakEntity, Window,
+    WindowBounds, WindowHandle, WindowOptions, actions, div, prelude::*, px, size,
 };
 
-use crate::browser::Services;
-use crate::browser_view::{self, BrowserView, BrowserViewEvent, ICONS};
+use crate::browser::{Notice, Services};
+use crate::browser_view::{self, BrowserView, BrowserViewEvent, CopyAcross, ICONS, MoveAcross};
 use crate::icon_cache::IconCache;
-use crate::text;
+use crate::jobs::{Ended, JobList, ShowErrors};
+use crate::question_view::{self, Decided, QuestionView};
+use crate::text::{self, Prompt};
 use crate::theme::Theme;
 use crate::workspace::{Tabs, split};
 
@@ -25,6 +32,10 @@ const HIDDEN_ENTRIES: usize = 100_000;
 
 /// Closed tabs that can be opened again.
 const REMEMBERED: usize = 20;
+
+/// How long the window waits for stopped jobs to clean up before it closes all the same. A
+/// server that is gone must not hold it.
+const FAREWELL: Duration = Duration::from_secs(5);
 
 actions!(
     workspace,
@@ -45,11 +56,20 @@ actions!(
         Tab9,
         ToggleSecondPane,
         OtherPane,
+        Recycle,
+        Erase,
+        CopyFiles,
+        CutFiles,
+        PasteFiles,
+        NextButton,
+        PreviousButton,
+        LeaveJobs,
     ]
 );
 
 pub fn bind_keys(cx: &mut App) {
     let window = Some("Workspace");
+    let list = Some("List");
     cx.bind_keys([
         KeyBinding::new("ctrl-t", NewTab, window),
         KeyBinding::new("ctrl-w", CloseTab, window),
@@ -67,7 +87,19 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-9", Tab9, window),
         KeyBinding::new("ctrl-\\", ToggleSecondPane, window),
         KeyBinding::new("f6", OtherPane, window),
+        // Only while the keyboard is in the list. In a text field these keys mean the text.
+        KeyBinding::new("delete", Recycle, list),
+        KeyBinding::new("shift-delete", Erase, list),
+        KeyBinding::new("ctrl-c", CopyFiles, list),
+        KeyBinding::new("ctrl-x", CutFiles, list),
+        KeyBinding::new("ctrl-v", PasteFiles, list),
+        KeyBinding::new("ctrl-shift-c", CopyAcross, list),
+        KeyBinding::new("ctrl-shift-x", MoveAcross, list),
+        KeyBinding::new("tab", NextButton, window),
+        KeyBinding::new("shift-tab", PreviousButton, window),
+        KeyBinding::new("escape", LeaveJobs, Some("Jobs")),
     ]);
+    question_view::bind_keys(cx);
     browser_view::bind_keys(cx);
 }
 
@@ -95,6 +127,33 @@ impl Pane {
     }
 }
 
+/// What a question on the screen is about.
+enum About {
+    /// The question of a job, by its number.
+    Job(u64),
+    Closing,
+    Errors,
+}
+
+/// Where new files of a job will show up, as it was when the job began.
+struct Target {
+    view: WeakEntity<BrowserView>,
+    folder: PathBuf,
+    picks: u64,
+}
+
+impl Target {
+    /// Nothing for the list of drives.
+    fn new(view: &Entity<BrowserView>, cx: &App) -> Option<Self> {
+        let browser = view.read(cx).browser.read(cx);
+        Some(Self {
+            view: view.downgrade(),
+            folder: browser.location().path()?.to_owned(),
+            picks: browser.picks(),
+        })
+    }
+}
+
 /// The whole window: one or two panes, each with its tabs.
 ///
 /// The keyboard is always in the active pane, and what is typed goes nowhere else.
@@ -110,6 +169,16 @@ pub struct WorkspaceView {
     closed: Vec<Location>,
     /// How often a tab went out of sight.
     left: u64,
+    jobs: Entity<JobList>,
+    /// Where to choose the new files of a job.
+    targets: HashMap<u64, Target>,
+    asking: Option<(About, Entity<QuestionView>)>,
+    /// Uses the clipboard, one thing after another in the order of the keys.
+    clip_work: Task<()>,
+    /// The cut that was pasted last. It must not be pasted again.
+    used_cut: Option<u32>,
+    /// Waits for stopped jobs, and closes the window after that.
+    farewell: Option<Task<()>>,
 }
 
 impl WorkspaceView {
@@ -128,6 +197,30 @@ impl WorkspaceView {
             .detach();
         let icons = cx.new(|cx| IconCache::new(Arc::clone(&services.icons), cx));
         let first = Self::tab(&services, &icons, start, window, cx);
+        let jobs = cx.new(|_| JobList::new(services.jobs.clone()));
+        cx.observe_in(&jobs, window, |this, _, window, cx| {
+            this.jobs_changed(window, cx);
+        })
+        .detach();
+        cx.subscribe(&jobs, |this, _, ended: &Ended, cx| {
+            this.choose_new(ended, cx)
+        })
+        .detach();
+        cx.subscribe_in(&jobs, window, |this, jobs, &ShowErrors(id), window, cx| {
+            let prompt = jobs.read(cx).get(id).and_then(|job| job.errors());
+            if let Some(prompt) = prompt {
+                this.ask(About::Errors, prompt, window, cx);
+            }
+        })
+        .detach();
+        // As when a button that had the keyboard is gone.
+        cx.on_focus_lost(window, |this, window, cx| this.arrive(window, cx))
+            .detach();
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |this, cx| this.may_close(window, cx))
+                .unwrap_or(true)
+        });
         let workspace = Self {
             services,
             icons,
@@ -137,6 +230,12 @@ impl WorkspaceView {
             is_dragging: false,
             closed: Vec::new(),
             left: 0,
+            jobs,
+            targets: HashMap::new(),
+            asking: None,
+            clip_work: Task::ready(()),
+            used_cut: None,
+            farewell: None,
         };
         workspace.arrive(window, cx);
         workspace
@@ -185,7 +284,10 @@ impl WorkspaceView {
     fn arrive(&self, window: &mut Window, cx: &mut Context<Self>) {
         let pane = &self.panes[self.active];
         pane.scroll.scroll_to_item(pane.tabs.active_ix());
-        pane.view().update(cx, |view, cx| view.focus(window, cx));
+        match &self.asking {
+            Some((_, question)) => question.update(cx, |question, cx| question.focus(window, cx)),
+            None => pane.view().update(cx, |view, cx| view.focus(window, cx)),
+        }
         self.show_title(window, cx);
         cx.notify();
     }
@@ -278,7 +380,7 @@ impl WorkspaceView {
             self.bury(&closed, cx);
         } else if self.panes.len() == 2 {
             self.close_pane(self.active, window, cx);
-        } else {
+        } else if self.may_close(window, cx) {
             window.remove_window();
         }
     }
@@ -310,6 +412,233 @@ impl WorkspaceView {
         self.panes.push(Pane::new(tab));
         self.active = 1;
         self.arrive(window, cx);
+    }
+
+    fn notice(&self, notice: Notice, cx: &mut Context<Self>) {
+        let browser = self.active_view().read(cx).browser.clone();
+        browser.update(cx, |browser, cx| browser.show_notice(notice, cx));
+    }
+
+    /// Starts a job with what is chosen, if anything is.
+    fn with_chosen(&self, request: fn(Vec<PathBuf>) -> Request, cx: &mut Context<Self>) {
+        let items = self.active_view().read(cx).browser.read(cx).chosen();
+        if !items.is_empty() {
+            self.jobs
+                .update(cx, |jobs, cx| jobs.start(request(items), cx));
+        }
+    }
+
+    fn start(&mut self, intent: Intent, items: Vec<PathBuf>, at: Target, cx: &mut Context<Self>) {
+        let to = at.folder.clone();
+        let request = match intent {
+            Intent::Copy => Request::Copy { items, to },
+            Intent::Move => Request::Move { items, to },
+        };
+        let id = self.jobs.update(cx, |jobs, cx| jobs.start(request, cx));
+        self.targets.insert(id, at);
+    }
+
+    /// Copies or moves what is chosen to where the other pane is.
+    fn across(&mut self, intent: Intent, cx: &mut Context<Self>) {
+        let Some(other) = self.panes.get(1 - self.active) else {
+            self.notice(Notice::NoOtherPane, cx);
+            return;
+        };
+        let items = self.active_view().read(cx).browser.read(cx).chosen();
+        if items.is_empty() {
+            return;
+        }
+        match Target::new(other.view(), cx) {
+            Some(at) => self.start(intent, items, at, cx),
+            None => self.notice(Notice::NoFolder, cx),
+        }
+    }
+
+    /// Uses the clipboard, which may have to wait for other programs, once it was used for
+    /// what came before.
+    fn use_clipboard<R: Send + 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&dyn FileClipboard) -> R + Send + 'static,
+        then: impl FnOnce(&mut Self, R, &mut Context<Self>) + 'static,
+    ) {
+        let before = std::mem::replace(&mut self.clip_work, Task::ready(()));
+        let clipboard = Arc::clone(&self.services.clipboard);
+        self.clip_work = cx.spawn(async move |this, cx| {
+            before.await;
+            let result = cx.background_spawn(async move { work(&*clipboard) }).await;
+            // Fails only when the window is gone.
+            let _ = this.update(cx, |this, cx| then(this, result, cx));
+        });
+    }
+
+    fn put(&mut self, intent: Intent, cx: &mut Context<Self>) {
+        let items = self.active_view().read(cx).browser.read(cx).chosen();
+        if items.is_empty() {
+            return;
+        }
+        self.use_clipboard(
+            cx,
+            move |clipboard| clipboard.put(&items, intent),
+            |this, result, cx| {
+                if let Err(error) = result {
+                    this.notice(Notice::Clipboard(error), cx);
+                }
+            },
+        );
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = Target::new(self.active_view(), cx) else {
+            self.notice(Notice::NoFolder, cx);
+            return;
+        };
+        let get = |clipboard: &dyn FileClipboard| clipboard.get();
+        self.use_clipboard(cx, get, |this, clip, cx| {
+            let Clip {
+                items,
+                intent,
+                ticket,
+            } = match clip {
+                Ok(Some(clip)) if this.used_cut != Some(clip.ticket) => clip,
+                Ok(_) => return this.notice(Notice::NothingToPaste, cx),
+                Err(error) => return this.notice(Notice::Clipboard(error), cx),
+            };
+            this.start(intent, items, at, cx);
+            if intent == Intent::Move {
+                // What has these names later may be something else.
+                this.used_cut = Some(ticket);
+                // If that fails, it is still not pasted twice here.
+                this.use_clipboard(
+                    cx,
+                    move |clipboard| clipboard.clear_if(ticket),
+                    |_, _, _| {},
+                );
+            }
+        });
+    }
+
+    /// Chooses the files that a job made, if the person still is where they wanted them and
+    /// did not choose anything else.
+    fn choose_new(&mut self, ended: &Ended, cx: &mut Context<Self>) {
+        let Some(at) = self.targets.remove(&ended.id) else {
+            return;
+        };
+        let Some(view) = at.view.upgrade() else {
+            return;
+        };
+        let added = ended.summary.added.iter();
+        let names = added
+            .filter(|path| path.parent() == Some(at.folder.as_path()))
+            .map(|path| Location::Folder(path.clone()).name())
+            .collect();
+        let browser = view.read(cx).browser.clone();
+        browser.update(cx, |browser, cx| {
+            if browser.picks() == at.picks {
+                browser.choose_names(names, cx);
+            }
+        });
+    }
+
+    /// Puts a question on top of everything, in place of the one before.
+    fn ask(&mut self, about: About, prompt: Prompt, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asking.is_none() {
+            self.leave(window, cx);
+        }
+        let question = cx.new(|cx| QuestionView::new(prompt, cx));
+        cx.subscribe_in(&question, window, |this, question, decided, window, cx| {
+            // A second press may come before the window is drawn again.
+            if this.asking.as_ref().is_some_and(|(_, now)| now == question) {
+                this.decide(*decided, window, cx);
+            }
+        })
+        .detach();
+        self.asking = Some((about, question));
+        self.arrive(window, cx);
+    }
+
+    /// Takes the question off the screen and shows the next one, if there is one.
+    fn stop_asking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.asking = None;
+        self.arrive(window, cx);
+        self.jobs_changed(window, cx);
+    }
+
+    fn decide(&mut self, decided: Decided, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((about, _)) = self.asking.take() else {
+            return;
+        };
+        match about {
+            About::Job(number) => {
+                let answer = match (self.jobs.read(cx).question(), decided) {
+                    (Some((now, question)), Decided::Button { ix, for_all }) if now == number => {
+                        let reply = question.replies().get(ix).copied();
+                        reply.map(|reply| Answer { reply, for_all })
+                    }
+                    _ => None,
+                };
+                let answer = answer.unwrap_or(Answer {
+                    reply: Reply::Cancel,
+                    for_all: false,
+                });
+                self.jobs
+                    .update(cx, |jobs, cx| jobs.answer(number, answer, cx));
+            }
+            About::Closing if matches!(decided, Decided::Button { ix: 1, .. }) => {
+                self.jobs.update(cx, JobList::stop_all);
+                let patience = cx.background_executor().timer(FAREWELL);
+                self.farewell = Some(cx.spawn_in(window, async move |_, cx| {
+                    patience.await;
+                    // Fails when the window is gone already.
+                    let _ = cx.update(|window, _| window.remove_window());
+                }));
+            }
+            About::Closing | About::Errors => {}
+        }
+        self.stop_asking(window, cx);
+    }
+
+    /// Whether the window can close now. If not, asks.
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let running = self.jobs.read(cx).running();
+        if running == 0 {
+            return true;
+        }
+        if self.farewell.is_none() && !matches!(self.asking, Some((About::Closing, _))) {
+            self.ask(About::Closing, text::closing(running), window, cx);
+        }
+        false
+    }
+
+    /// Brings the question on the screen in line with what the jobs ask.
+    fn jobs_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.notify();
+        let jobs = self.jobs.read(cx);
+        let is_idle = jobs.running() == 0;
+        let is_answered = match &self.asking {
+            Some((About::Job(number), _)) => jobs.question().is_none_or(|(now, _)| now != *number),
+            Some((About::Closing, _)) => is_idle,
+            Some((About::Errors, _)) | None => false,
+        };
+        // The person wanted it closed, unless there is something to read first.
+        let wants_to_close =
+            self.farewell.is_some() || matches!(self.asking, Some((About::Closing, _)));
+        if is_idle && wants_to_close && (self.farewell.is_some() || !jobs.went_wrong()) {
+            window.remove_window();
+            return;
+        }
+        if is_answered {
+            self.stop_asking(window, cx);
+            return;
+        }
+        if self.asking.is_none()
+            && self.farewell.is_none()
+            && let Some((number, question)) = jobs.question()
+        {
+            let dates = &self.services.dates;
+            let prompt = text::question(question, |modified| dates.date(modified));
+            self.ask(About::Job(number), prompt, window, cx);
+        }
     }
 
     fn activate(&mut self, pane: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -450,7 +779,7 @@ impl WorkspaceView {
         let is_split = self.panes.len() == 2;
         let is_active = ix == self.active;
         let view = self.panes[ix].view().clone();
-        view.update(cx, |view, _| view.set_width(width));
+        view.update(cx, |view, _| view.set_width(width, is_split));
         div()
             .id(("pane", ix))
             .h_full()
@@ -520,14 +849,12 @@ impl Render for WorkspaceView {
             content.push(self.divider(at, cx).into_any_element());
             content.push(self.pane(1, width - first - DIVIDER_WIDTH, cx));
         }
-        div()
+        let question = self.asking.as_ref().map(|(_, question)| question.clone());
+        let panes = div()
             .key_context("Workspace")
             .size_full()
             .flex()
-            .bg(theme.background)
-            .text_color(theme.text)
-            .font_family("Segoe UI")
-            .text_size(px(14.0))
+            .flex_col()
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 let active = this.panes[this.active].tabs.active_ix();
@@ -560,7 +887,32 @@ impl Render for WorkspaceView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.is_dragging = false),
             )
-            .children(content)
+            .on_action(cx.listener(|this, _: &Recycle, _, cx| {
+                this.with_chosen(|items| Request::Recycle { items }, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Erase, _, cx| {
+                this.with_chosen(|items| Request::Erase { items }, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyFiles, _, cx| this.put(Intent::Copy, cx)))
+            .on_action(cx.listener(|this, _: &CutFiles, _, cx| this.put(Intent::Move, cx)))
+            .on_action(cx.listener(|this, _: &PasteFiles, _, cx| this.paste(cx)))
+            .on_action(cx.listener(|this, _: &CopyAcross, _, cx| this.across(Intent::Copy, cx)))
+            .on_action(cx.listener(|this, _: &MoveAcross, _, cx| this.across(Intent::Move, cx)))
+            .on_action(cx.listener(|_, _: &NextButton, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &PreviousButton, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &LeaveJobs, window, cx| this.arrive(window, cx)))
+            .child(div().flex_1().min_h_0().w_full().flex().children(content))
+            .child(self.jobs.clone());
+        // Beside the panes and not inside, so that no key gets from a question to them.
+        div()
+            .relative()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.text)
+            .font_family("Segoe UI")
+            .text_size(px(14.0))
+            .child(panes)
+            .children(question)
     }
 }
 
@@ -610,12 +962,16 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use fm_core::Collation;
-    use fm_engine::{Change, DateText, Lister, OpenError, Opener, Watcher};
-    use fm_testkit::{Answer, FakeIcons, FakeSource, FakeWatch, Gate, folder};
-    use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
+    use fm_engine::ops::{Jobs, OpError};
+    use fm_engine::{Change, ClipError, DateText, Lister, OpenError, Opener, Watcher};
+    use fm_testkit::{
+        Answer, FakeClipboard, FakeDisk, FakeIcons, FakeSource, FakeWatch, Fault, Gate, folder,
+    };
+    use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, point};
 
     use super::*;
     use crate::browser::{Browser, Status};
+    use crate::jobs::State;
 
     struct Plain;
     impl Collation for Plain {
@@ -637,6 +993,8 @@ mod tests {
     struct Test<'a> {
         source: Arc<FakeSource>,
         watch: Arc<FakeWatch>,
+        disk: Arc<FakeDisk>,
+        clipboard: Arc<FakeClipboard>,
         workspace: Entity<WorkspaceView>,
         cx: &'a mut VisualTestContext,
     }
@@ -652,6 +1010,11 @@ mod tests {
             source.set(r"C:\b", Answer::names(&["b1"]));
             source.set(r"C:\c", Answer::names(&["c1"]));
             let watch = Arc::new(FakeWatch::default());
+            let disk = Arc::new(FakeDisk::new());
+            for file in [r"C:\a\a1", r"C:\a\a2", r"C:\b\b1", r"C:\c\c1", r"C:\note"] {
+                disk.file(file, file);
+            }
+            let clipboard = Arc::new(FakeClipboard::default());
             let services = Services {
                 lister: Lister::new(source.clone()),
                 watcher: Watcher::new(watch.clone()),
@@ -659,6 +1022,8 @@ mod tests {
                 opener: Arc::new(Plain),
                 dates: Arc::new(Plain),
                 icons: Arc::new(FakeIcons::default()),
+                jobs: Jobs::new(disk.clone(), disk.clone()),
+                clipboard: clipboard.clone(),
             };
             let (workspace, cx) = cx.add_window_view(|window, cx| {
                 WorkspaceView::new(services, folder(r"C:\"), window, cx)
@@ -666,6 +1031,8 @@ mod tests {
             let mut test = Self {
                 source,
                 watch,
+                disk,
+                clipboard,
                 workspace,
                 cx,
             };
@@ -725,6 +1092,65 @@ mod tests {
         fn active_pane(&mut self) -> usize {
             self.workspace
                 .read_with(self.cx, |workspace, _| workspace.active)
+        }
+
+        /// Presses and lets go, which is what a button waits for.
+        fn press(&mut self, key: &'static str) {
+            let keystroke = Keystroke::parse(key).unwrap();
+            self.cx.simulate_keystrokes(key);
+            self.cx.simulate_event(KeyUpEvent { keystroke });
+            self.cx.run_until_parked();
+        }
+
+        /// What the strip says about each job.
+        fn jobs(&mut self) -> Vec<String> {
+            self.workspace.read_with(self.cx, |workspace, cx| {
+                let jobs = workspace.jobs.read(cx).iter();
+                jobs.map(|job| match &job.state {
+                    State::Ended(summary) => text::ended(&job.request, summary),
+                    _ => format!("{}...", text::job(&job.request)),
+                })
+                .collect()
+            })
+        }
+
+        fn idle(&mut self) {
+            self.cx.run_until_parked();
+            self.until("the clipboard and the jobs", |workspace, cx| {
+                workspace.clip_work.is_ready() && workspace.jobs.read(cx).running() == 0
+            });
+        }
+
+        fn is_ticking(&mut self) -> bool {
+            self.workspace.read_with(self.cx, |workspace, cx| {
+                workspace.jobs.read(cx).is_ticking()
+            })
+        }
+
+        fn question(&mut self) -> Option<Prompt> {
+            self.workspace.read_with(self.cx, |workspace, cx| {
+                let (_, question) = workspace.asking.as_ref()?;
+                Some(question.read(cx).prompt().clone())
+            })
+        }
+
+        fn asked(&mut self) -> Prompt {
+            self.until("a question", |workspace, _| workspace.asking.is_some());
+            self.question().unwrap()
+        }
+
+        /// The names that are chosen in the active list.
+        fn chosen(&mut self) -> Vec<String> {
+            self.workspace.read_with(self.cx, |workspace, cx| {
+                let chosen = browser(workspace, cx).chosen();
+                chosen.iter().map(|path| text::name(path)).collect()
+            })
+        }
+
+        fn notice(&mut self) -> Option<Notice> {
+            self.workspace.read_with(self.cx, |workspace, cx| {
+                browser(workspace, cx).notice().cloned()
+            })
         }
 
         /// The names in the active list; the selected one in brackets.
@@ -997,5 +1423,453 @@ mod tests {
         assert_eq!(test.cx.windows().len(), 1);
         test.cx.simulate_keystrokes("ctrl-w");
         assert_eq!(test.cx.windows().len(), 0);
+    }
+
+    #[gpui::test]
+    fn delete_starts_a_recycle_job_with_what_is_chosen(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        // Nothing is chosen yet.
+        test.keys("delete");
+        assert_eq!(test.jobs(), [""; 0]);
+        test.keys("ctrl-a delete");
+        test.idle();
+        assert_eq!(
+            test.disk.recycled(),
+            [PathBuf::from(r"C:\a\a1"), PathBuf::from(r"C:\a\a2")]
+        );
+        assert_eq!(test.jobs(), ["Đã bỏ 2 mục vào Thùng rác"]);
+
+        // What the filter hides is not meant.
+        test.go(r"C:\b");
+        test.source.set(r"C:\b", Answer::names(&["b1", "x"]));
+        test.keys("f5 ctrl-a ctrl-f");
+        test.cx.simulate_input("x");
+        test.ready();
+        test.keys("enter delete");
+        test.idle();
+        assert_eq!(test.disk.recycled().len(), 2);
+        let failed = "Không làm được: Bỏ x vào Thùng rác, 1 mục lỗi";
+        assert_eq!(test.jobs(), [failed]);
+
+        // That stays to be read, until someone takes it away.
+        test.keys("escape home delete");
+        test.idle();
+        assert_eq!(test.jobs(), [failed, "Đã bỏ 1 mục vào Thùng rác"]);
+    }
+
+    #[gpui::test]
+    fn keys_in_a_text_field_do_not_touch_files(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        for field in ["ctrl-f", "ctrl-l"] {
+            test.keys("ctrl-a");
+            test.keys(field);
+            test.keys("delete shift-delete ctrl-c ctrl-x ctrl-v ctrl-shift-c ctrl-shift-x");
+            test.idle();
+            assert_eq!(test.jobs(), [""; 0], "{field}");
+            assert_eq!(test.clipboard.clip(), None, "{field}");
+            assert_eq!(test.question(), None, "{field}");
+            test.keys("escape");
+        }
+    }
+
+    #[gpui::test]
+    fn the_drive_page_offers_no_operations(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.clipboard
+            .put(&[r"C:\note".into()], Intent::Copy)
+            .unwrap();
+        test.source.set_drives(Answer::names(&["C:", "D:"]));
+        test.keys("alt-up ctrl-a delete shift-delete ctrl-x");
+        test.idle();
+        assert_eq!(test.clipboard.clip().unwrap().ticket, 1);
+        test.keys("ctrl-v");
+        test.idle();
+        assert_eq!(test.notice(), Some(Notice::NoFolder));
+        assert_eq!(test.jobs(), [""; 0]);
+    }
+
+    #[gpui::test]
+    fn shift_delete_asks_and_enter_keeps_the_files(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        let before = test.disk.tree();
+        for no in ["enter", "space", "escape"] {
+            test.keys("home shift-delete");
+            let prompt = test.asked();
+            assert_eq!(prompt.title, "Xóa hẳn a1?");
+            assert_eq!(prompt.buttons[0].label, "Không xóa");
+            test.press(no);
+            test.idle();
+            assert_eq!(test.question(), None);
+            assert_eq!(test.disk.tree(), before);
+            assert_eq!(test.jobs(), [""; 0], "{no}");
+        }
+        test.keys("ctrl-a shift-delete");
+        assert_eq!(test.asked().title, "Xóa hẳn 2 mục?");
+        test.press("tab");
+        test.press("enter");
+        test.idle();
+        assert_eq!(test.jobs(), ["Đã xóa hẳn 2 mục"]);
+        assert_ne!(test.disk.tree(), before);
+        assert_eq!(test.disk.recycled(), [""; 0].map(PathBuf::from));
+    }
+
+    #[gpui::test]
+    fn a_question_keeps_the_keyboard(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("home shift-delete");
+        test.asked();
+        for key in ["ctrl-a", "ctrl-t", "delete", "backspace", "ctrl-w", "f6"] {
+            test.press(key);
+        }
+        test.cx.simulate_input("a2");
+        // A click beside the box reaches nothing below it.
+        test.cx
+            .simulate_click(point(px(60.0), px(300.0)), Modifiers::default());
+        assert_eq!(test.tabs(), [r"[a]"]);
+        assert_eq!(test.shown(), ["[a1]", "a2"]);
+        assert_eq!(test.jobs(), ["Xóa hẳn a1..."]);
+        test.press("escape");
+        test.idle();
+        test.keys("down");
+        assert_eq!(test.shown(), ["a1", "[a2]"]);
+
+        // One who was typing goes on typing.
+        test.disk.have_no_bin("C:");
+        let gate = Gate::default();
+        let wait = gate.clone();
+        test.disk.before("recycle", move || wait.pass());
+        test.keys("delete ctrl-f");
+        test.cx.simulate_input("a");
+        gate.allow(1);
+        test.asked();
+        test.cx.simulate_input("b");
+        test.press("enter");
+        test.idle();
+        test.cx.simulate_input("2");
+        test.ready();
+        assert_eq!(test.shown(), ["[a2]"]);
+    }
+
+    #[gpui::test]
+    fn copy_to_the_other_pane_uses_its_active_tab(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("home ctrl-shift-c");
+        assert_eq!(test.notice(), Some(Notice::NoOtherPane));
+        assert_eq!(test.jobs(), [""; 0]);
+
+        test.keys("ctrl-\\");
+        test.go(r"C:\b");
+        test.keys("ctrl-t");
+        test.go(r"C:\c");
+        test.keys("f6 home ctrl-shift-c");
+        test.idle();
+        assert_eq!(test.jobs(), [r"Đã chép 1 mục sang C:\c"]);
+        test.keys("end ctrl-shift-x");
+        test.idle();
+        assert_eq!(test.jobs(), [r"Đã chuyển 1 mục sang C:\c"]);
+        let tree = test.disk.tree();
+        for (path, is_there) in [
+            (r"C:\a\a1", true),
+            (r"C:\a\a2", false),
+            (r"C:\c\a1", true),
+            (r"C:\c\a2", true),
+            (r"C:\b\a1", false),
+        ] {
+            let is_found = tree.iter().any(|line| line.starts_with(path));
+            assert_eq!(is_found, is_there, "{path} in {tree:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn what_is_cut_is_pasted_once(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("home ctrl-x");
+        test.clipboard.refuse_to_clear();
+        test.go(r"C:\b");
+        // As fast as one can.
+        test.cx.simulate_keystrokes("ctrl-v ctrl-v");
+        test.idle();
+        assert_eq!(test.jobs(), [r"Đã chuyển 1 mục sang C:\b"]);
+        assert_eq!(test.notice(), Some(Notice::NothingToPaste));
+
+        // Something else may have the name by now.
+        test.disk.file(r"C:\a\a1", "new");
+        test.keys("ctrl-v");
+        test.idle();
+        assert!(
+            test.disk
+                .tree()
+                .iter()
+                .any(|line| line.starts_with(r"C:\a\a1"))
+        );
+
+        // A copy can be pasted as often as one likes.
+        test.go(r"C:\a");
+        test.keys("end ctrl-c");
+        test.go(r"C:\b");
+        test.keys("ctrl-v");
+        test.idle();
+        test.keys("ctrl-v");
+        test.asked();
+        test.press("enter");
+        test.idle();
+        let copies = test.disk.tree();
+        let copies = copies.iter().filter(|line| line.starts_with(r"C:\b\a2"));
+        assert_eq!(copies.count(), 2);
+    }
+
+    #[gpui::test]
+    fn a_busy_clipboard_is_no_secret(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.clipboard.set_busy(true);
+        for key in ["ctrl-c", "ctrl-v"] {
+            test.keys("home");
+            test.keys(key);
+            test.idle();
+            assert_eq!(test.notice(), Some(Notice::Clipboard(ClipError::Busy)));
+        }
+        test.clipboard.set_busy(false);
+        test.keys("ctrl-v");
+        test.idle();
+        assert_eq!(test.notice(), Some(Notice::NothingToPaste));
+    }
+
+    #[gpui::test]
+    fn pasted_files_are_chosen_afterwards(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set(r"C:\b", Answer::names(&["b0", "b1"]));
+        test.go(r"C:\a");
+        test.keys("ctrl-a ctrl-c");
+        test.idle();
+        for (during, after, seconds, chosen) in [
+            ("f5", "f5", 0, ["a1", "a2"].as_slice()),
+            // The person went on to something else.
+            ("end", "f5", 0, &["b1"]),
+            ("f5", "end", 0, &["b1"]),
+            // Whoever makes these files now, they are not the pasted ones.
+            ("f5", "f5", 6, &["b0"]),
+        ] {
+            let gate = Gate::default();
+            let wait = gate.clone();
+            test.disk.before("copy", move || wait.pass());
+            test.go(r"C:\b");
+            test.keys("home ctrl-v");
+            test.until("the paste", |workspace, cx| {
+                workspace.jobs.read(cx).running() == 1
+            });
+            test.keys(during);
+            gate.allow(9);
+            test.idle();
+            test.keys(after);
+            // They show up only now.
+            let later = Duration::from_secs(seconds);
+            test.cx.executor().advance_clock(later);
+            let all = Answer::names(&["a1", "a2", "b0", "b1"]);
+            test.source.set(r"C:\b", all);
+            test.keys("f5");
+            test.until("the new files", |workspace, cx| {
+                browser(workspace, cx).len() == 4
+            });
+            assert_eq!(test.chosen(), chosen, "{during}, {after}, {seconds} s");
+            if chosen.len() == 2 {
+                assert_eq!(test.shown()[0], "[a1]");
+            }
+
+            test.source.set(r"C:\b", Answer::names(&["b0", "b1"]));
+            for gone in [r"C:\b\a1", r"C:\b\a2"] {
+                test.disk.take(gone);
+            }
+            test.go(r"C:\a");
+        }
+    }
+
+    #[gpui::test]
+    fn retry_runs_only_the_failed_items(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("ctrl-a ctrl-c");
+        test.go(r"C:\b");
+        test.disk.lock(r"C:\a\a2");
+        test.keys("ctrl-v");
+        test.idle();
+        assert_eq!(test.jobs(), [r"Đã chép 1 mục sang C:\b, 1 mục lỗi"]);
+
+        // The first button shows what went wrong.
+        test.press("tab");
+        test.press("enter");
+        let prompt = test.asked();
+        assert_eq!(prompt.lines, [r"C:\a\a2: chương trình khác đang dùng"]);
+        test.press("enter");
+        assert_eq!(test.question(), None);
+
+        test.disk.unlock();
+        test.press("tab");
+        test.press("tab");
+        test.press("enter");
+        test.idle();
+        assert_eq!(test.jobs(), [r"Đã chép 1 mục sang C:\b"]);
+        let tree = test.disk.tree();
+        let copies = tree.iter().filter(|line| line.starts_with(r"C:\b\a"));
+        assert_eq!(copies.count(), 2, "{tree:?}");
+        // The button is gone, and the list has the keyboard again.
+        test.keys("home");
+        assert_eq!(test.shown(), ["[b1]"]);
+    }
+
+    #[gpui::test]
+    fn a_job_can_be_held_and_stopped(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let gate = Gate::default();
+        let wait = gate.clone();
+        test.disk.before("recycle", move || wait.pass());
+        assert!(!test.is_ticking());
+        test.go(r"C:\a");
+        test.keys("home delete");
+        assert!(test.is_ticking());
+        test.press("tab");
+        test.press("enter");
+        test.cx.executor().advance_clock(Duration::from_secs(1));
+        test.cx.run_until_parked();
+        assert!(!test.is_ticking());
+        let is_paused = |workspace: &WorkspaceView, cx: &App| {
+            let jobs = workspace.jobs.read(cx);
+            jobs.iter().any(|job| job.control.is_paused())
+        };
+        assert!(test.workspace.read_with(test.cx, is_paused));
+
+        test.press("enter");
+        assert!(!test.workspace.read_with(test.cx, is_paused));
+        assert!(test.is_ticking());
+        test.press("shift-tab");
+        test.press("enter");
+        gate.allow(1);
+        test.idle();
+        test.cx.executor().advance_clock(Duration::from_secs(1));
+        test.cx.run_until_parked();
+        assert!(!test.is_ticking());
+    }
+
+    #[gpui::test]
+    fn closing_with_a_running_job_asks(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let gate = Gate::default();
+        let wait = gate.clone();
+        test.disk.before("recycle", move || wait.pass());
+        test.go(r"C:\a");
+        test.keys("home delete");
+        assert!(!test.cx.simulate_close());
+        assert_eq!(test.asked().title, "Còn 1 tác vụ đang chạy");
+        test.press("enter");
+        assert_eq!(test.question(), None);
+
+        test.cx.simulate_keystrokes("ctrl-w");
+        test.asked();
+        test.press("tab");
+        test.press("enter");
+        assert_eq!(test.cx.windows().len(), 1);
+        let is_stopped = |workspace: &WorkspaceView, cx: &App| {
+            let mut jobs = workspace.jobs.read(cx).iter();
+            jobs.all(|job| job.control.is_stopped())
+        };
+        assert!(test.workspace.read_with(test.cx, is_stopped));
+        gate.allow(1);
+        let start = Instant::now();
+        while !test.cx.windows().is_empty() {
+            test.cx.run_until_parked();
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+    }
+
+    #[gpui::test]
+    fn a_job_that_ends_meanwhile_answers_the_question(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let gate = Gate::default();
+        let wait = gate.clone();
+        test.disk.before("recycle", move || wait.pass());
+        test.go(r"C:\a");
+        // Something goes wrong, which the person has not seen yet.
+        test.disk.take(r"C:\a\a1");
+        test.keys("home delete");
+        assert!(!test.cx.simulate_close());
+        gate.allow(1);
+        test.idle();
+        assert_eq!(test.question(), None);
+        assert_eq!(test.cx.windows().len(), 1);
+
+        for key in ["tab", "tab", "tab", "enter"] {
+            test.press(key);
+        }
+        assert_eq!(test.jobs(), [""; 0]);
+        let wait = gate.clone();
+        test.disk.before("recycle", move || wait.pass());
+        test.keys("end delete");
+        assert!(!test.cx.simulate_close());
+        gate.allow(1);
+        let start = Instant::now();
+        while !test.cx.windows().is_empty() {
+            test.cx.run_until_parked();
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+    }
+
+    #[gpui::test]
+    fn a_job_that_does_not_stop_cannot_hold_the_window(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let gate = Gate::default();
+        let wait = gate.clone();
+        test.disk.before("recycle", move || wait.pass());
+        test.go(r"C:\a");
+        test.keys("home delete");
+        assert!(!test.cx.simulate_close());
+        test.press("right");
+        test.press("enter");
+        test.cx.executor().advance_clock(FAREWELL);
+        test.cx.run_until_parked();
+        assert_eq!(test.cx.windows().len(), 0);
+        gate.allow(1);
+    }
+
+    #[gpui::test]
+    fn one_answer_can_stand_for_all(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.disk.file(r"C:\b\a1", "old 1");
+        test.disk.file(r"C:\b\a2", "old 2");
+        test.go(r"C:\a");
+        test.keys("ctrl-a ctrl-c");
+        test.go(r"C:\b");
+        test.keys("ctrl-v");
+        let prompt = test.asked();
+        assert_eq!(prompt.title, r"a1 đã có trong C:\b");
+        assert!(prompt.can_repeat);
+        // Backwards to the box, then on to the second button.
+        for key in ["shift-tab", "space", "tab", "tab", "enter"] {
+            test.press(key);
+        }
+        test.idle();
+        assert_eq!(test.question(), None);
+        assert_eq!(
+            test.jobs(),
+            [r"Không có gì thay đổi: Chép 2 mục sang C:\b, 2 mục bỏ qua"]
+        );
+    }
+
+    #[gpui::test]
+    fn a_full_drive_asks_and_goes_on(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.disk.fail_at(3, Fault::Error(OpError::DiskFull));
+        test.go(r"C:\a");
+        test.keys("home ctrl-c");
+        test.go(r"C:\b");
+        test.keys("ctrl-v");
+        assert_eq!(test.asked().title, "Ổ đĩa đã đầy");
+        test.press("enter");
+        test.idle();
+        assert_eq!(test.jobs(), [r"Đã chép 1 mục sang C:\b"]);
     }
 }

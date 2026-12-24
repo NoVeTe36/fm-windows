@@ -14,8 +14,10 @@ use fm_engine::{
     Change, DirSource, FolderWatch, IconKey, IconPixels, IconSource, ListError, Stop, WatchError,
 };
 
+mod clipboard;
 mod disk;
 
+pub use clipboard::FakeClipboard;
 pub use disk::{FakeDisk, FakePerson, Fault};
 
 const FOLDER: u32 = 0x10;

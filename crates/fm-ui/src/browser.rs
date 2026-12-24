@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,8 +9,10 @@ use fm_core::{
     Collation, Entry, EntryTable, Filter, History, Location, Pick, Selection, Sort, SortBy,
     Visible, sorted, visible,
 };
+use fm_engine::ops::Jobs;
 use fm_engine::{
-    DateText, Event, Following, IconSource, ListError, Lister, OpenError, Opener, Signal, Watcher,
+    ClipError, DateText, Event, FileClipboard, Following, IconSource, ListError, Lister, OpenError,
+    Opener, Signal, Watcher,
 };
 use gpui::{AppContext, Context, EventEmitter, Task};
 
@@ -23,11 +25,16 @@ pub struct Services {
     pub opener: Arc<dyn Opener>,
     pub dates: Arc<dyn DateText>,
     pub icons: Arc<dyn IconSource>,
+    pub jobs: Jobs,
+    pub clipboard: Arc<dyn FileClipboard>,
 }
 
 /// How long a read waits for the watch. Only when the watch is ready first can no change
 /// fall between the two, but a list must not wait for that.
 const WATCH_FIRST: Duration = Duration::from_millis(200);
+
+/// How long new files may take to show up in the list and still be chosen there.
+const ARRIVAL: Duration = Duration::from_secs(5);
 
 /// How far reading the current location has come.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +53,15 @@ pub enum Status {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
     NotAPath,
-    CannotOpen { name: String, error: OpenError },
+    CannotOpen {
+        name: String,
+        error: OpenError,
+    },
+    NoOtherPane,
+    /// The list of drives takes no files.
+    NoFolder,
+    NothingToPaste,
+    Clipboard(ClipError),
 }
 
 /// What the parts of the window around the list need to know.
@@ -73,6 +88,10 @@ pub struct Browser {
     chooses_found: bool,
     /// Where the keyboard was, if that row disappeared by itself.
     gone_from: Option<usize>,
+    /// Names that are to be chosen when they show up, until then.
+    awaited: Option<Awaited>,
+    /// How often the person chose something here.
+    picks: u64,
     sort: Sort,
     filter: Filter,
     show_hidden: bool,
@@ -120,6 +139,14 @@ struct Rows {
     visible: Arc<Visible>,
 }
 
+/// Files that will show up soon.
+struct Awaited {
+    names: HashSet<Vec<u16>>,
+    until: Instant,
+    /// None of them is there yet, so what was chosen before still is.
+    is_first: bool,
+}
+
 /// A running arrangement, which stops when dropped.
 struct Arranging {
     is_cancelled: Arc<AtomicBool>,
@@ -144,6 +171,8 @@ impl Browser {
             selection: Selection::default(),
             chooses_found: true,
             gone_from: None,
+            awaited: None,
+            picks: 0,
             sort: Sort::default(),
             filter: Filter::default(),
             show_hidden: false,
@@ -235,10 +264,6 @@ impl Browser {
 
     /// The paths of the chosen rows, which are all on screen or a scroll away. Empty in the
     /// list of drives, where there is nothing to copy or delete.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "for copying, moving and deleting")
-    )]
     pub fn chosen(&self) -> Vec<PathBuf> {
         let at = self.location();
         if *at == Location::Drives {
@@ -402,7 +427,7 @@ impl Browser {
         let name = entry.name().to_vec();
         self.history.select(Some(name));
         self.selection.pick(position, how);
-        self.chooses_found = false;
+        self.picked();
         self.gone_from = None;
         self.notice = None;
         cx.emit(BrowserEvent::Reveal);
@@ -411,9 +436,66 @@ impl Browser {
 
     pub fn choose_all(&mut self, cx: &mut Context<Self>) {
         self.selection.choose_all(self.len());
-        self.chooses_found = false;
+        self.picked();
         self.notice = None;
         cx.notify();
+    }
+
+    /// The person chose, so nothing else is to be chosen for them.
+    fn picked(&mut self) {
+        self.chooses_found = false;
+        self.awaited = None;
+        self.picks += 1;
+    }
+
+    /// Changes whenever the person chooses something else here.
+    pub fn picks(&self) -> u64 {
+        self.picks
+    }
+
+    /// Chooses these names instead of what is chosen now, some perhaps only once they show up.
+    pub fn choose_names(&mut self, names: HashSet<Vec<u16>>, cx: &mut Context<Self>) {
+        if names.is_empty() {
+            return;
+        }
+        self.awaited = Some(Awaited {
+            names,
+            until: cx.background_executor().now() + ARRIVAL,
+            is_first: true,
+        });
+        self.choose_awaited(cx);
+        cx.notify();
+    }
+
+    fn choose_awaited(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let awaited = self.awaited.take();
+        let Some(mut awaited) = awaited.filter(|awaited| now < awaited.until) else {
+            return;
+        };
+        let found: Vec<_> = (0..self.len())
+            .filter(|&position| {
+                self.entry(position)
+                    .is_some_and(|entry| awaited.names.remove(entry.name()))
+            })
+            .collect();
+        if !found.is_empty() {
+            if awaited.is_first {
+                self.selection = Selection::default();
+                self.chooses_found = false;
+                self.gone_from = None;
+            }
+            self.selection.add(&found);
+            if std::mem::take(&mut awaited.is_first) {
+                let first = self.focused().and_then(|position| self.entry(position));
+                let first = first.map(|entry| entry.name().to_vec());
+                self.history.select(first);
+                cx.emit(BrowserEvent::Reveal);
+            }
+        }
+        if !awaited.names.is_empty() {
+            self.awaited = Some(awaited);
+        }
     }
 
     /// Moves by some rows; from nowhere, goes to the first one. When the row the keyboard was
@@ -425,6 +507,11 @@ impl Browser {
             (None, None) => 0,
         };
         self.pick(position, how, cx);
+    }
+
+    pub fn show_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
+        self.notice = Some(notice);
+        cx.notify();
     }
 
     pub fn clear_notice(&mut self, cx: &mut Context<Self>) {
@@ -481,8 +568,9 @@ impl Browser {
     fn moved(&mut self, cx: &mut Context<Self>) {
         self.shown = Rows::default();
         self.selection = Selection::default();
-        self.chooses_found = true;
         self.gone_from = None;
+        self.picked();
+        self.chooses_found = true;
         self.filter = Filter::default();
         self.notice = None;
         self.follow_and_read(false, cx);
@@ -702,6 +790,8 @@ impl Browser {
     /// Arranges again from the start, for another order or filter.
     fn rearrange(&mut self, cx: &mut Context<Self>) {
         self.is_dirty = true;
+        // What the person looks for now may be something else.
+        self.awaited = None;
         self.arranging = None;
         self.arrange(cx);
         cx.notify();
@@ -798,6 +888,7 @@ impl Browser {
         if is_there && (is_changed || before.is_none() && !self.is_quiet) {
             cx.emit(BrowserEvent::Reveal);
         }
+        self.choose_awaited(cx);
         cx.notify();
     }
 
@@ -909,7 +1000,10 @@ mod tests {
 
     use fm_core::RawEntry;
     use fm_engine::{Change, OpenError};
-    use fm_testkit::{Answer, FakeIcons, FakeSource, FakeWatch, Gate, WatchAnswer, folder};
+    use fm_testkit::{
+        Answer, FakeClipboard, FakeDisk, FakeIcons, FakeSource, FakeWatch, Gate, WatchAnswer,
+        folder,
+    };
     use gpui::{Entity, TestAppContext};
 
     use super::*;
@@ -964,6 +1058,8 @@ mod tests {
                 opener: opened.clone(),
                 dates: Arc::new(NoDates),
                 icons: Arc::new(FakeIcons::default()),
+                jobs: Jobs::new(Arc::new(FakeDisk::new()), Arc::new(FakeDisk::new())),
+                clipboard: Arc::new(FakeClipboard::default()),
             };
             let browser = cx.new(|cx| Browser::new(services, folder(r"C:\"), cx));
             Self {

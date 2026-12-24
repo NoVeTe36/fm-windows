@@ -28,6 +28,16 @@ impl Selection {
         self.chosen = (0..len).collect();
     }
 
+    /// Adds rows that came by themselves. The keyboard goes to the first of them if it is
+    /// nowhere yet.
+    pub fn add(&mut self, positions: &[usize]) {
+        self.chosen.extend(positions);
+        if self.focus.is_none() {
+            self.focus = positions.first().copied();
+            self.anchor = self.focus;
+        }
+    }
+
     pub fn pick(&mut self, position: usize, how: Pick) {
         match how {
             Pick::Only => self.chosen = BTreeSet::from([position]),
@@ -154,5 +164,18 @@ mod tests {
         selection.choose_all(100_000);
         assert_eq!(selection.len(), 100_000);
         assert_eq!(selection.focus(), Some(2));
+    }
+
+    #[test]
+    fn rows_that_came_by_themselves_leave_the_keyboard_alone() {
+        let mut selection = Selection::default();
+        selection.add(&[3, 5]);
+        assert_eq!(chosen(&selection), [3, 5]);
+        assert_eq!(selection.focus(), Some(3));
+        selection.add(&[1]);
+        assert_eq!(chosen(&selection), [1, 3, 5]);
+        assert_eq!(selection.focus(), Some(3));
+        selection.pick(6, Pick::Extend);
+        assert_eq!(chosen(&selection), [3, 4, 5, 6]);
     }
 }

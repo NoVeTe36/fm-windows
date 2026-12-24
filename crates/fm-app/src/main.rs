@@ -11,10 +11,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use fm_engine::ops::Jobs;
 use fm_engine::{Lister, Watcher, ui_thread};
 use fm_ui::Services;
 use fm_win::{
-    LocalDates, ShellIcons, ShellOpener, WindowsCollation, WindowsSource, WindowsWatch, show_error,
+    LocalDates, ShellIcons, ShellOpener, ShellRecycleBin, WindowsClipboard, WindowsCollation,
+    WindowsDisk, WindowsSource, WindowsWatch, show_error,
 };
 
 fn main() -> ExitCode {
@@ -41,6 +43,8 @@ fn run() -> Result<()> {
         opener: Arc::new(ShellOpener),
         dates: Arc::new(LocalDates),
         icons: Arc::new(ShellIcons),
+        jobs: Jobs::new(Arc::new(WindowsDisk), Arc::new(ShellRecycleBin)),
+        clipboard: Arc::new(WindowsClipboard),
     };
 
     let failure = Rc::new(Cell::new(None));

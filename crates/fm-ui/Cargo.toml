@@ -7,11 +7,11 @@ publish.workspace = true
 
 [features]
 # Scrolls by itself and writes down times, for measuring.
-bench = ["dep:async-channel"]
+bench = []
 
 [dependencies]
 anyhow.workspace = true
-async-channel = { workspace = true, optional = true }
+async-channel.workspace = true
 fm-core.workspace = true
 fm-engine.workspace = true
 gpui.workspace = true

@@ -34,10 +34,14 @@ const ICON_FILE: &str = "\u{E8A5}";
 const ICON_DRIVE: &str = "\u{EDA2}";
 const ICON_LINK: &str = "\u{E71B}";
 const ICON_CLOUD: &str = "\u{E753}";
+const ICON_COPY: &str = "\u{E8C8}";
+const ICON_MOVE: &str = "\u{E8DE}";
 
 actions!(
     browser,
     [
+        CopyAcross,
+        MoveAcross,
         ToggleChosen,
         ChooseAll,
         Open,
@@ -119,6 +123,32 @@ pub enum BrowserViewEvent {
     OpenInTab(Location),
 }
 
+fn icon_button(
+    id: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    is_enabled: bool,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let theme = Theme::of(cx);
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .size(px(30.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .font_family(ICONS)
+        .text_color(if is_enabled { theme.text } else { theme.border })
+        .when(is_enabled, |button| {
+            button.hover(|button| button.bg(theme.hovered))
+        })
+        .child(icon)
+}
+
 /// The parts of a tab that the keyboard can be in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Part {
@@ -146,6 +176,7 @@ pub struct BrowserView {
     /// Where the keyboard was when the tab was left.
     left_in: Part,
     columns: Columns,
+    is_split: bool,
     /// Its rows were given back to save memory, and with them the place in the list.
     has_forgotten: bool,
 }
@@ -195,6 +226,7 @@ impl BrowserView {
             going_back: None,
             left_in: Part::default(),
             columns: workspace::columns(f32::MAX),
+            is_split: false,
             has_forgotten: false,
         };
         view.moved(cx);
@@ -265,8 +297,10 @@ impl BrowserView {
     }
 
     /// Leaves out columns that have no room. Called for each frame before this is drawn.
-    pub fn set_width(&mut self, width: f32) {
+    /// `is_split` says that there is another pane beside it.
+    pub fn set_width(&mut self, width: f32, is_split: bool) {
         self.columns = workspace::columns(width);
+        self.is_split = is_split;
     }
 
     fn open_in_tab(&mut self, position: usize, cx: &mut Context<Self>) -> bool {
@@ -437,27 +471,26 @@ impl BrowserView {
         cx: &mut Context<Self>,
         act: fn(&mut Browser, &mut Context<Browser>),
     ) -> impl IntoElement + use<> {
-        let theme = Theme::of(cx);
-        div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label)
-            .size(px(30.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(4.0))
-            .font_family(ICONS)
-            .text_color(if is_enabled { theme.text } else { theme.border })
-            .when(is_enabled, |button| {
-                button
-                    .hover(|button| button.bg(theme.hovered))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.browser.update(cx, act);
-                    }))
-            })
-            .child(icon)
+        icon_button(id, icon, label, is_enabled, cx).when(is_enabled, |button| {
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                this.browser.update(cx, act);
+            }))
+        })
+    }
+
+    /// A button for what is chosen here and the other pane.
+    fn across(
+        &self,
+        id: &'static str,
+        icon: &'static str,
+        label: &'static str,
+        action: Box<dyn Action>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let is_chosen = self.browser.read(cx).chosen_total().0 > 0;
+        icon_button(id, icon, label, is_chosen, cx).when(is_chosen, |button| {
+            button.on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+        })
     }
 
     fn bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -490,6 +523,22 @@ impl BrowserView {
                 Browser::forward,
             ))
             .child(self.button("up", ICON_UP, text::UP, can_go_up, cx, Browser::up))
+            .when(self.is_split, |bar| {
+                bar.child(self.across(
+                    "copy across",
+                    ICON_COPY,
+                    text::COPY_ACROSS,
+                    Box::new(CopyAcross),
+                    cx,
+                ))
+                .child(self.across(
+                    "move across",
+                    ICON_MOVE,
+                    text::MOVE_ACROSS,
+                    Box::new(MoveAcross),
+                    cx,
+                ))
+            })
             .child(
                 div()
                     .id("address")
@@ -999,8 +1048,9 @@ mod tests {
     use std::time::Instant;
 
     use fm_core::Collation;
+    use fm_engine::ops::Jobs;
     use fm_engine::{Change, DateText, Lister, OpenError, Opener, Watcher};
-    use fm_testkit::{Answer, FakeIcons, FakeSource, FakeWatch, folder};
+    use fm_testkit::{Answer, FakeClipboard, FakeDisk, FakeIcons, FakeSource, FakeWatch, folder};
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
 
     use super::*;
@@ -1050,6 +1100,8 @@ mod tests {
                 opener: Arc::new(Plain),
                 dates: Arc::new(Plain),
                 icons: icons.clone(),
+                jobs: Jobs::new(Arc::new(FakeDisk::new()), Arc::new(FakeDisk::new())),
+                clipboard: Arc::new(FakeClipboard::default()),
             };
             let (view, cx) = cx.add_window_view(|window, cx| {
                 let icons = cx.new(|cx| IconCache::new(Arc::clone(&services.icons), cx));
