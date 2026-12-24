@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
-use fm_engine::ops::{Copied, Disk, Facts, Kind, OpError};
+use fm_engine::ops::{Copied, Disk, Facts, IfThere, Kind, OpError};
 use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Storage::FileSystem::{
     COPY_FILE_COPY_SYMLINK, COPY_FILE_FAIL_IF_EXISTS, COPYFILE2_CALLBACK_CHUNK_FINISHED,
@@ -16,7 +16,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{FSCTL_GET_REPARSE_POINT, FSCTL_SET_REPARSE_POINT};
 
-use crate::disk::{KEPT_ATTRIBUTES, WindowsDisk};
+use crate::disk::{KEPT_ATTRIBUTES, WindowsDisk, put};
 use crate::file::{File, op_error, path_error, wide};
 
 type OnBytes<'a> = dyn FnMut(u64) -> ControlFlow<()> + 'a;
@@ -43,31 +43,33 @@ pub(crate) fn copy(
     if !source_facts.is_still(&WindowsDisk.facts(from)?) {
         return Err(OpError::Changed);
     }
-    let copy_facts = match source_facts.kind {
-        Kind::File => keep_creation_time(&source, temp)?,
-        _ => WindowsDisk.facts(temp)?,
-    };
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let access = DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+    // Opening a new file takes long, since programs that look for viruses do it first. So
+    // this serves until the copy has its real name.
+    let copy = File::open(temp, access.0, share)?;
+    if source_facts.kind == Kind::File {
+        keep_creation_time(&source, &copy)?;
+    }
     Ok(Box::new(WindowsCopied {
         from: from.to_owned(),
         temp: temp.to_owned(),
         source,
         source_facts,
-        copy_facts,
+        copy_facts: copy.facts()?,
+        copy,
     }))
 }
 
 /// Windows copies all times but the one when the file was made.
-fn keep_creation_time(source: &File, copy: &Path) -> Result<Facts, OpError> {
-    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    let access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
-    let copy = File::open(copy, access.0, share)?;
+fn keep_creation_time(source: &File, copy: &File) -> Result<(), OpError> {
     let info: FILE_BASIC_INFO = source.read().map_err(op_error)?;
     // Zeros leave the rest as it is. A drive that cannot do this has a good copy all the same.
     let _ = copy.write(&FILE_BASIC_INFO {
         CreationTime: info.CreationTime,
         ..Default::default()
     });
-    copy.facts()
+    Ok(())
 }
 
 struct WindowsCopied {
@@ -76,6 +78,8 @@ struct WindowsCopied {
     source: File,
     source_facts: Facts,
     copy_facts: Facts,
+    /// Whoever holds the name `temp` by now, this is the copy.
+    copy: File,
 }
 
 impl Copied for WindowsCopied {
@@ -95,21 +99,24 @@ impl Copied for WindowsCopied {
         }
         let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
         let is_read_only = self.copy_facts.attributes & FILE_ATTRIBUTE_READONLY.0 != 0;
-        let attributes = is_read_only
-            .then(|| File::open(&self.temp, FILE_WRITE_ATTRIBUTES.0, share))
-            .transpose()?;
         // A read-only file cannot be opened in the way that flushing needs.
-        if let Some(file) = &attributes {
-            file.set_attributes(self.copy_facts.attributes & !FILE_ATTRIBUTE_READONLY.0)?;
+        if is_read_only {
+            self.copy
+                .set_attributes(self.copy_facts.attributes & !FILE_ATTRIBUTE_READONLY.0)?;
         }
         let flushed = File::open(&self.temp, GENERIC_WRITE.0, share).and_then(|file| {
             // SAFETY: The handle is open.
             unsafe { FlushFileBuffers(file.handle()) }.map_err(op_error)
         });
-        if let Some(file) = &attributes {
-            file.set_attributes(self.copy_facts.attributes)?;
+        if is_read_only {
+            self.copy.set_attributes(self.copy_facts.attributes)?;
         }
         flushed
+    }
+
+    fn rename(&self, to: &Path, there: IfThere) -> Result<(), OpError> {
+        fm_engine::ui_thread::assert_not_here();
+        put(&self.copy, to, there)
     }
 
     fn remove_source(self: Box<Self>) -> Result<(), OpError> {

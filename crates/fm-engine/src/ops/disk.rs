@@ -181,6 +181,13 @@ pub trait Copied: Send {
     /// Fails when the drive could not take it.
     fn flush(&mut self) -> Result<(), OpError>;
 
+    /// Gives the copy its real name, on the same volume.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `there` does not allow it. The copy keeps the name it has.
+    fn rename(&self, to: &Path, there: IfThere) -> Result<(), OpError>;
+
     /// Erases the source.
     ///
     /// # Errors

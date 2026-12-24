@@ -342,6 +342,26 @@ fn only_the_case_of_a_name_can_change() {
 }
 
 #[test]
+fn a_copy_gets_its_real_name_whoever_took_its_first_one() {
+    let folder = TempFolder::new("real-name");
+    let from = folder.file("from", "content");
+    let to = folder.file("to", "old");
+    let theirs = DISK.facts(&to).unwrap();
+    let temp = folder.join("temp");
+    let copied = DISK.copy(&from, &temp, &mut go_on).unwrap();
+    fs::rename(&temp, folder.join("elsewhere")).unwrap();
+    folder.file("temp", "another");
+
+    assert_eq!(copied.rename(&to, IfThere::Fail), Err(OpError::Exists));
+    assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+    copied.rename(&to, IfThere::Replace(theirs)).unwrap();
+    drop(copied);
+    assert_eq!(folder.names(), ["from", "temp", "to"]);
+    assert_eq!(fs::read_to_string(&to).unwrap(), "content");
+    assert_eq!(fs::read_to_string(&temp).unwrap(), "another");
+}
+
+#[test]
 fn a_source_open_for_writing_is_not_moved() {
     let folder = TempFolder::new("writer");
     let from = folder.file("from", "content");

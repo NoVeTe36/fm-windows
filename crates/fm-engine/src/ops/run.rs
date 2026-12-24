@@ -472,7 +472,9 @@ impl Work<'_> {
             if self.control.go_on().is_break() {
                 return Err(OpError::Stopped.into());
             }
-            match self.settle(&step.from, &facts, step, &mut way) {
+            match self.settle(&facts, step, &mut way, &|to, there| {
+                self.disk.rename(&step.from, &facts, to, there)
+            }) {
                 Err(Halt::Failed(error)) if error.stops_everything() => {
                     if !self.is_worth_another_try(&step.from, error, seen) {
                         return Err(OpError::Stopped.into());
@@ -848,7 +850,9 @@ impl Work<'_> {
         if is_move {
             copied.flush()?;
         }
-        match self.settle(temp, copied.written(), step, way)? {
+        match self.settle(copied.written(), step, way, &|to, there| {
+            copied.rename(to, there)
+        })? {
             Named::At(path) => Ok((path, copied)),
             Named::Merge(_) => Err(OpError::Changed.into()),
         }
@@ -889,8 +893,15 @@ impl Work<'_> {
 
     // Names.
 
-    /// Gives `at` its real name in the new place, and asks when that is taken.
-    fn settle(&self, at: &Path, facts: &Facts, step: &Step, way: &mut Way) -> Result<Named, Halt> {
+    /// Lets `rename` give something its real name in the new place, and asks when that is
+    /// taken. `facts` are those of the thing itself.
+    fn settle(
+        &self,
+        facts: &Facts,
+        step: &Step,
+        way: &mut Way,
+        rename: &dyn Fn(&Path, IfThere) -> Result<(), OpError>,
+    ) -> Result<Named, Halt> {
         /// A file that others write to all the time would never be what it was.
         const TRIES: usize = 5;
         let mut tries = 0;
@@ -901,7 +912,7 @@ impl Work<'_> {
                 Way::Fresh | Way::Beside(_) => IfThere::Fail,
                 Way::Into => return Ok(Named::Merge(target)),
             };
-            match self.disk.rename(at, facts, &target, there) {
+            match rename(&target, there) {
                 Ok(()) => {
                     if facts.kind != Kind::Folder {
                         self.arrived().insert(self.mark(facts, &target));

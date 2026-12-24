@@ -437,6 +437,34 @@ impl State {
         Ok(())
     }
 
+    fn rename(&mut self, id: u128, to: &Path, there: IfThere) -> Outcome<()> {
+        if self.locked.contains(&id) {
+            return Err(OpError::InUse);
+        }
+        let (parent, name) = self.parent_of(to)?;
+        let drive = &self.nodes.get(&id).ok_or(OpError::NotFound)?.drive;
+        if self.nodes[&parent].drive != *drive {
+            return Err(OpError::OtherVolume);
+        }
+        let name = name.unwrap();
+        let theirs = self.child(parent, &name).filter(|theirs| *theirs != id);
+        match (there, theirs) {
+            (IfThere::Fail, Some(_)) => return Err(OpError::Exists),
+            (IfThere::Replace(_), None) => return Err(OpError::Changed),
+            (IfThere::Replace(expected), Some(theirs)) => {
+                if !expected.is_still(&self.facts(theirs)) {
+                    return Err(OpError::Changed);
+                }
+                self.remove(theirs)?;
+            }
+            (IfThere::Fail, None) => {}
+        }
+        let node = self.nodes.get_mut(&id).unwrap();
+        node.parent = parent;
+        node.name = name;
+        Ok(())
+    }
+
     /// Takes a whole folder away.
     fn remove_all(&mut self, id: u128) {
         let inside: Vec<_> = self
@@ -540,6 +568,7 @@ impl Disk for FakeDisk {
             disk: self.clone(),
             path: from.to_owned(),
             source,
+            copy,
             source_facts: self.with(|state| state.facts(source)),
             copy_facts: self.with(|state| state.facts(copy)),
         };
@@ -606,30 +635,7 @@ impl Disk for FakeDisk {
             if !expected.is_still(&state.facts(node)) {
                 return Err(OpError::Changed);
             }
-            if state.locked.contains(&node) {
-                return Err(OpError::InUse);
-            }
-            let (parent, name) = state.parent_of(to)?;
-            if state.nodes[&parent].drive != state.nodes[&node].drive {
-                return Err(OpError::OtherVolume);
-            }
-            let name = name.unwrap();
-            let theirs = state.child(parent, &name).filter(|theirs| *theirs != node);
-            match (there, theirs) {
-                (IfThere::Fail, Some(_)) => return Err(OpError::Exists),
-                (IfThere::Replace(_), None) => return Err(OpError::Changed),
-                (IfThere::Replace(expected), Some(theirs)) => {
-                    if !expected.is_still(&state.facts(theirs)) {
-                        return Err(OpError::Changed);
-                    }
-                    state.remove(theirs)?;
-                }
-                (IfThere::Fail, None) => {}
-            }
-            let node = state.nodes.get_mut(&node).unwrap();
-            node.parent = parent;
-            node.name = name;
-            Ok(())
+            state.rename(node, to, there)
         })
     }
 
@@ -649,6 +655,7 @@ struct FakeCopied {
     disk: FakeDisk,
     path: PathBuf,
     source: u128,
+    copy: u128,
     source_facts: Facts,
     copy_facts: Facts,
 }
@@ -675,6 +682,11 @@ impl Copied for FakeCopied {
 
     fn flush(&mut self) -> Outcome<()> {
         self.disk.call("flush", &self.path)
+    }
+
+    fn rename(&self, to: &Path, there: IfThere) -> Outcome<()> {
+        self.disk.call("rename", to)?;
+        self.disk.with(|state| state.rename(self.copy, to, there))
     }
 
     fn remove_source(self: Box<Self>) -> Outcome<()> {
