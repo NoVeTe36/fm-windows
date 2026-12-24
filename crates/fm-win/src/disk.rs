@@ -324,6 +324,12 @@ impl Info for FILE_REMOTE_PROTOCOL_INFO {
     const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileRemoteProtocolInfo;
 }
 
+/// Whether a folder is on another computer, also when a link on the way leads there.
+pub(crate) fn is_remote(folder: &Path) -> Result<bool, OpError> {
+    let open = follow(folder, FILE_READ_ATTRIBUTES.0)?;
+    Ok(open.read::<FILE_REMOTE_PROTOCOL_INFO>().is_ok())
+}
+
 /// How the drive below an open folder likes to be used.
 fn media(folder: &File) -> Media {
     if folder.read::<FILE_REMOTE_PROTOCOL_INFO>().is_ok() {

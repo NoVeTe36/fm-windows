@@ -11,6 +11,7 @@ mod icons;
 mod list;
 mod message;
 mod path;
+mod recycle;
 mod shell;
 mod watch;
 
@@ -20,5 +21,6 @@ pub use disk::WindowsDisk;
 pub use icons::ShellIcons;
 pub use list::WindowsSource;
 pub use message::show_error;
+pub use recycle::ShellRecycleBin;
 pub use shell::ShellOpener;
 pub use watch::WindowsWatch;
