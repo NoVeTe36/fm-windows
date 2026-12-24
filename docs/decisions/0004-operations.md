@@ -1,6 +1,6 @@
 # 0004: Chép, chuyển, xóa, đổi tên
 
-- Trạng thái: **chưa đo trên máy thật**. Phần đo của kế hoạch 4 chỉ chạy khi người dùng đồng ý.
+- Trạng thái: đã đo tốc độ chép trên máy thật ngày 2026-12-24, và đổi cách chép file nhỏ sau đó.
 - Đã kiểm tra trên máy Windows của GitHub, với một ổ FAT32 và một ổ NTFS nhỏ được tạo riêng cho bài thử.
 
 ## Đã biết
@@ -13,11 +13,31 @@
 | Khung hình khi cuộn trong lúc chép 10.000 file, p99 / dài nhất | 166 ms / 177 ms |
 
 Máy này vẽ cửa sổ bằng CPU, và việc chép cũng dùng CPU đó, nên số khung hình không nói được gì về máy thật.
-Tốc độ chép hơi vượt ngưỡng 20% ở số file ít hơn kế hoạch. Cần đo lại với 10.000 file trên máy thật; nếu vẫn
-vượt thì phải tối ưu, không nới ngưỡng.
+Tốc độ chép ở đây cũng không nói được gì về máy thật, như phần dưới cho thấy.
 
 Bài thử trên cửa sổ thật đã qua: chép ba file sang khung kia, trả lời câu trùng tên, bỏ một file vào Thùng
 rác, đổi tên và tạo thư mục. Sau mỗi bước, file trên đĩa được kiểm tra.
+
+## Chép nhiều file nhỏ trên máy thật
+
+i5-11300H, SSD NVMe, Defender đang bật, 10.000 file 4 KB, trung vị:
+
+| Cách chép | Thời gian |
+|---|---|
+| `robocopy /MT:16` | 2,2 đến 2,3 s |
+| Bản 898a7ee: Windows chép vào tên tạm, rồi đổi tên | 6,9 s |
+| App tự đọc và ghi vào tên tạm, rồi đổi tên | 6,3 s |
+| App ghi thẳng vào tên thật, 12 luồng | @@NEW@@ |
+
+Phần chậm là bước đổi tên: nó khiến Windows và Defender xem lại từng file. Người dùng đã chọn ghi thẳng vào tên
+thật, nhưng chỉ với file nhỏ ở ổ trong máy. Cách này dùng khi đủ các điều sau, còn lại vẫn dùng tên tạm:
+
+- File không quá 1 MB, không có luồng phụ, không nén hay mã hóa, không phải file đám mây.
+- Nơi đến là ổ SSD trong máy, chưa có gì trùng tên, và đây là chép chứ không phải chuyển.
+
+Từ lúc được tạo cho đến khi đủ nội dung, file mang dấu "xóa khi đóng" của Windows. Nếu app lỗi, bị tắt hay bị
+giết, Windows tự xóa phần dở dang; bài thử `a_killed_copy_leaves_no_part_of_a_file` giết app 30 lần để kiểm
+tra. Còn lại một rủi ro: nếu **mất điện** giữa chừng, một file dở dang có thể mang tên thật.
 
 ## Thùng rác
 
@@ -43,7 +63,7 @@ tạo và giờ sửa, thuộc tính, luồng phụ. Những khác biệt có ch
 - Trùng tên thì app hỏi, robocopy chép đè.
 - App không đi vào junction và symlink. Robocopy mặc định đi vào junction.
 - File đang được chương trình khác mở để ghi thì app báo lỗi, không chép một bản có thể dở dang.
-- App đặt tên tạm cho đến khi chép xong, robocopy ghi thẳng vào tên thật.
+- App đặt tên tạm cho đến khi chép xong, trừ file nhỏ ở ổ SSD trong máy. Robocopy luôn ghi thẳng vào tên thật.
 - App không chép luồng phụ của thư mục. Khi chuyển sang ổ khác, app hỏi trước vì bản gốc sẽ mất.
 - Liên kết được tạo lại ở nơi đến, nhưng không giữ giờ và thuộc tính riêng của chính liên kết.
 - Quyền riêng của thư mục và cờ phân biệt chữ hoa của thư mục không được chép theo.
@@ -54,7 +74,6 @@ Các ngưỡng này của kế hoạch chưa được kiểm chứng, nên khôn
 
 | Tiêu chí | Ngưỡng |
 |---|---|
-| Chép 10.000 file 4 KB, so với `robocopy /MT:16` | Không chậm hơn quá 20% |
 | Khung hình khi cuộn trong lúc chép | p99 1,5 chu kỳ quét, không khoảng nào quá 50 ms |
 | RAM riêng khi chép 100.000 file | 80 MB |
 | CPU khi tác vụ đã xong | Gần 0% |

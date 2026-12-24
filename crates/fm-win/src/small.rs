@@ -7,9 +7,10 @@ use windows::Wdk::Storage::FileSystem::{
 use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Storage::FileSystem::{
     CREATE_NEW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_ON_CLOSE,
-    FILE_DISPOSITION_INFO_EX, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
-    FileStreamInfo, GetFileInformationByHandleEx, ReadFile, WriteFile,
+    FILE_DISPOSITION_INFO_EX, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_MODE, FILE_SHARE_READ, FileStreamInfo, GetFileInformationByHandleEx, ReadFile,
+    WriteFile,
 };
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -72,6 +73,8 @@ fn create(
     share: FILE_SHARE_MODE,
     flags: FILE_FLAGS_AND_ATTRIBUTES,
 ) -> Result<File, OpError> {
+    // A link of that name is something that is there, even when it leads nowhere.
+    let flags = flags | FILE_FLAG_OPEN_REPARSE_POINT;
     let access = GENERIC_WRITE.0 | DELETE.0 | FILE_READ_ATTRIBUTES.0;
     File::open_with(path, access, share, CREATE_NEW, flags)
 }

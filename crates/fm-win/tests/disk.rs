@@ -239,6 +239,20 @@ fn a_copy_in_place_is_like_its_source() {
     assert!(!folder.join("new").exists());
 }
 
+#[test]
+fn a_copy_does_not_go_where_a_link_leads() {
+    let folder = TempFolder::new("led-away");
+    let from = folder.file("from", "content");
+    let link = folder.join("link");
+    let nowhere = folder.join("nowhere");
+    if std::os::windows::fs::symlink_file(&nowhere, &link).is_err() {
+        // Not everybody may make one.
+        return;
+    }
+    assert_eq!(DISK.copy_in_place(&from, &link), Err(OpError::Exists));
+    assert_eq!(folder.names(), ["from", "link"]);
+}
+
 /// Set for the copy of this test program that gets killed.
 const KILLED: &str = "FM_TEST_KILLED_IN";
 

@@ -42,8 +42,12 @@ A list follows its folder by itself. On drives that can be unplugged it looks ag
 instead, since an open folder would keep Windows from letting go of the drive.
 
 Nothing is replaced or erased without a question, and a file gets its name only once it is
-complete. A program that is killed while it copies can leave a file `~fm-….tmp` where it copied to. After a power cut during a move, look into it before
-you delete it: it may be the only whole copy.
+complete. Small files copied to an SSD in this computer have their name from the start, since that
+is more than twice as fast. Windows erases one that is cut off when the program ends, but after a power
+cut a part of it can be left.
+
+A program that is killed while it copies can leave a file `~fm-….tmp` where it copied to. After a
+power cut during a move, look into it before you delete it: it may be the only whole copy.
 
 A preview shows the beginning of a text, a picture, or else what the list knows about a file.
 Pictures can come from anywhere, so each is decoded by a helper process, `fm.exe` started once

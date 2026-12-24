@@ -1,6 +1,6 @@
 # 0002: Duyệt thư mục
 
-- Trạng thái: **chưa đo trên máy thật**. Người dùng chọn bỏ qua phần đo của kế hoạch 2 ngày 2026-12-23.
+- Trạng thái: đã đo tốc độ đọc trên máy thật ngày 2026-12-24. Số của cửa sổ mới là **tạm**, vì lúc đo màn hình đang khóa.
 - Đã kiểm tra trên máy Windows của GitHub, máy này không có card đồ họa.
 
 ## Đã biết
@@ -11,17 +11,25 @@
 | CPU khi để yên, trung bình 5 giây | 0,3% một lõi |
 | Kết nối mạng | 0 |
 
-## Chưa biết
+## Trên máy thật
 
-Các ngưỡng này của kế hoạch chưa được kiểm chứng, nên không được coi là đạt:
+i5-11300H, 34 GB RAM, SSD NVMe, màn hình 144 Hz, Defender đang bật; bản 898a7ee, thư mục 100.000 file.
 
-| Tiêu chí, thư mục 100.000 file | Ngưỡng |
-|---|---|
-| Dòng đầu tiên hiện ra, đã đọc trước đó | 100 ms |
-| Đủ danh sách, đã sắp xếp | 400 ms |
-| Lọc sau mỗi phím | 30 ms |
-| Khung hình khi cuộn, p99 | 1,5 chu kỳ màn hình, không khung nào quá 50 ms |
-| RAM riêng | 80 MB |
+| Tiêu chí | Ngưỡng | Kết quả |
+|---|---|---|
+| Phần đầu của danh sách, trung vị / p95 | | 0,5 / 0,5 ms |
+| Đọc hết | | 47 / 104 ms |
+| Sắp xếp | | 77 / 79 ms |
+| Lọc sau mỗi phím | 30 ms | 8,5 / 9,3 ms |
+| Dòng đầu tiên hiện ra (tạm) | 100 ms | 13 đến 86 ms |
+| Đủ danh sách, đã sắp xếp (tạm) | 400 ms | 159 đến 321 ms |
+| Khung hình khi cuộn, p99 / dài nhất (tạm) | 1,5 chu kỳ quét (10,4 ms), không khung nào quá 50 ms | 8,7 / 20,4 ms |
+| RAM riêng khi để yên (tạm) | 80 MB | 28,3 MB |
+| CPU khi để yên, ba lần (tạm) | 1% một lõi | 3,0%, 0,05% và 4,3%: **chưa đạt** |
+
+Lúc để yên, CPU thỉnh thoảng tăng. Nguyên nhân nhiều khả năng nằm trong GPUI: luồng theo nhịp quét của nó đánh
+dấu mọi cửa sổ là cần vẽ lại. Đây là suy luận từ mã nguồn, chưa được chứng minh. Sửa nó cần một bản GPUI riêng,
+nên chưa làm.
 
 Cũng chưa thử tay trên máy thật: gõ bằng UniKey, Narrator, file OneDrive chưa tải về, và lời nhắc của
 Windows khi mở một file `.exe` tải từ mạng.
