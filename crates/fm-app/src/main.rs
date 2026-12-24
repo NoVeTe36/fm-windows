@@ -12,14 +12,22 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use fm_engine::ops::Jobs;
-use fm_engine::{Lister, Watcher, ui_thread};
+use fm_engine::{Finder, Lister, Watcher, ui_thread};
 use fm_ui::Services;
 use fm_win::{
-    LocalDates, ShellIcons, ShellOpener, ShellRecycleBin, WindowsClipboard, WindowsCollation,
-    WindowsDisk, WindowsSource, WindowsWatch, show_error,
+    DECODE_PICTURE, LocalDates, ShellIcons, ShellOpener, ShellRecycleBin, WindowsClipboard,
+    WindowsCollation, WindowsDisk, WindowsPreview, WindowsSource, WindowsWatch, decode_picture,
+    show_error,
 };
 
 fn main() -> ExitCode {
+    // This program starts itself once more for each picture. Then it does only that.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == DECODE_PICTURE)
+    {
+        return decode_picture();
+    }
     ui_thread::mark();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -36,8 +44,10 @@ fn run() -> Result<()> {
     #[cfg(feature = "bench")]
     let (args, bench) = bench::split(args)?;
     let start = start::location(&args, std::env::home_dir())?;
+    let program = std::env::current_exe().context("Không biết app nằm ở đâu")?;
     let services = Services {
         lister: Lister::new(Arc::new(WindowsSource)),
+        finder: Finder::new(Arc::new(WindowsSource)),
         watcher: Watcher::new(Arc::new(WindowsWatch)),
         names: Arc::new(WindowsCollation),
         opener: Arc::new(ShellOpener),
@@ -45,6 +55,7 @@ fn run() -> Result<()> {
         icons: Arc::new(ShellIcons),
         jobs: Jobs::new(Arc::new(WindowsDisk), Arc::new(ShellRecycleBin)),
         clipboard: Arc::new(WindowsClipboard),
+        previews: Arc::new(WindowsPreview::new(program)),
     };
 
     let failure = Rc::new(Cell::new(None));

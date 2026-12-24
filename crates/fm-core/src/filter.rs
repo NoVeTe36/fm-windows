@@ -37,7 +37,7 @@ impl Filter {
     }
 
     /// As [`Filter::matches`], reusing `buffer` from one name to the next.
-    pub(crate) fn matches_using(&self, name: &[u16], buffer: &mut String) -> bool {
+    pub fn matches_using(&self, name: &[u16], buffer: &mut String) -> bool {
         if self.is_empty() {
             return true;
         }

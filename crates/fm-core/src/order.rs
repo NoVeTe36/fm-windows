@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 
-use crate::{EntryTable, Filter};
+use crate::{EntryTable, Filter, Found};
 
 /// How many entries to handle between two looks at whether to stop.
 const CHECK_EVERY: usize = 1024;
@@ -19,6 +21,8 @@ pub enum SortBy {
     /// By extension.
     Kind,
     Size,
+    /// By the folder the entries are in. In one folder, that is the order of the names.
+    Folder,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +53,82 @@ pub fn sorted(
     table: &EntryTable,
     sort: Sort,
     names: &dyn Collation,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<u32>> {
+    sorted_by(
+        table,
+        sort,
+        names,
+        &|_| 0,
+        &|_, _| Ordering::Equal,
+        cancelled,
+    )
+}
+
+/// Like [`sorted`], for entries from many folders. Those of the same name are ordered by their
+/// folder, so that they are in the same place when the same is found once more.
+pub fn sorted_found(
+    found: &Found,
+    sort: Sort,
+    names: &dyn Collation,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<u32>> {
+    let ranks = if sort.by == SortBy::Folder {
+        folder_ranks(found, names)
+    } else {
+        Vec::new()
+    };
+    let rank = |ix| {
+        let number = found.folder_number(ix)?;
+        ranks.get(number as usize).copied()
+    };
+    let path = |ix| found.folder(ix).map(Path::as_os_str);
+    sorted_by(
+        found.table(),
+        sort,
+        names,
+        &|ix| rank(ix).unwrap_or(0),
+        &|a, b| path(a).cmp(&path(b)),
+        cancelled,
+    )
+}
+
+/// The place of each folder in the order of their paths, the same for the same path.
+fn folder_ranks(found: &Found, names: &dyn Collation) -> Vec<u64> {
+    let mut folders: Vec<_> = found
+        .folders()
+        .iter()
+        .enumerate()
+        .map(|(number, path)| {
+            let mut key = Vec::new();
+            for part in path {
+                let part: Vec<u16> = part.encode_wide().collect();
+                names.key(&part, &mut key);
+                // Folders come before what is in them, whatever their neighbors are called.
+                key.push(0);
+            }
+            (key, path, number)
+        })
+        .collect();
+    folders.sort_unstable();
+    let mut ranks = vec![0; folders.len()];
+    let mut rank = 0;
+    let mut last = None;
+    for (_, path, number) in &folders {
+        if last.replace(*path) != Some(*path) {
+            rank += 1;
+        }
+        ranks[*number] = rank;
+    }
+    ranks
+}
+
+fn sorted_by(
+    table: &EntryTable,
+    sort: Sort,
+    names: &dyn Collation,
+    folder: &dyn Fn(u32) -> u64,
+    of_same_name: &dyn Fn(u32, u32) -> Ordering,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Vec<u32>> {
     let mut keys = Keys {
@@ -82,6 +162,7 @@ pub fn sorted(
             SortBy::Size if entry.is_folder() => 0,
             SortBy::Size => entry.size(),
             SortBy::Modified => u64::try_from(entry.modified()).unwrap_or(0),
+            SortBy::Folder => folder(ix as u32),
         };
         rows.push(Row {
             is_file: !entry.is_folder(),
@@ -97,7 +178,7 @@ pub fn sorted(
         let by_value = a.value.cmp(&b.value).then_with(|| match sort.by {
             SortBy::Name => keys.of(a.ix).cmp(keys.of(b.ix)),
             SortBy::Kind => kinds.of(a.ix).cmp(kinds.of(b.ix)),
-            SortBy::Size | SortBy::Modified => Ordering::Equal,
+            SortBy::Size | SortBy::Modified | SortBy::Folder => Ordering::Equal,
         });
         let by_value = if sort.descending {
             by_value.reverse()
@@ -108,6 +189,7 @@ pub fn sorted(
             .cmp(&b.is_file)
             .then(by_value)
             .then_with(|| keys.of(a.ix).cmp(keys.of(b.ix)))
+            .then_with(|| of_same_name(a.ix, b.ix))
             .then(a.ix.cmp(&b.ix))
     });
     if cancelled() {
@@ -236,6 +318,43 @@ mod tests {
             sort_names(&sample(), SortBy::Name, true),
             ["z", "y", "c.doc", "b.txt", "a.txt"]
         );
+    }
+
+    #[test]
+    fn entries_of_many_folders_sort_by_their_folder() {
+        let mut found = Found::default();
+        for (folder, names) in [
+            (r"C:\b", ["z", "a"]),
+            (r"C:\a b", ["y", "x"]),
+            (r"C:\a\c", ["w", "v"]),
+            (r"C:\a", ["u", "t"]),
+            (r"C:\b", ["s", "b"]),
+        ] {
+            let folder = found.add_folder(folder.into()).unwrap();
+            for entry in table(&names.map(|name| (name, 0, 0, 0))).iter() {
+                found.push(folder, entry.raw()).unwrap();
+            }
+        }
+        for (descending, expected) in [
+            (false, ["t", "u", "v", "w", "x", "y", "a", "b", "s", "z"]),
+            (true, ["a", "b", "s", "z", "x", "y", "v", "w", "t", "u"]),
+        ] {
+            let by = SortBy::Folder;
+            let order = sorted_found(&found, Sort { by, descending }, &ByUnit, &|| false).unwrap();
+            assert_eq!(names(found.table(), &order), expected);
+        }
+    }
+
+    #[test]
+    fn the_same_name_is_ordered_by_folder() {
+        let mut found = Found::default();
+        for folder in [r"C:\c", r"C:\a", r"C:\b"] {
+            let number = found.add_folder(folder.into()).unwrap();
+            let table = table(&[("same", 0, 0, 0)]);
+            found.push(number, table.get(0).unwrap().raw()).unwrap();
+        }
+        let order = sorted_found(&found, Sort::default(), &ByUnit, &|| false);
+        assert_eq!(order, Some(vec![1, 2, 0]));
     }
 
     #[test]

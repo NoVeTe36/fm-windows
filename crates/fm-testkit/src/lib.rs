@@ -16,9 +16,11 @@ use fm_engine::{
 
 mod clipboard;
 mod disk;
+mod preview;
 
 pub use clipboard::FakeClipboard;
 pub use disk::{FakeDisk, FakePerson, Fault};
+pub use preview::FakePreview;
 
 const FOLDER: u32 = 0x10;
 
@@ -166,6 +168,11 @@ impl DirSource for FakeSource {
         }
         wait();
         answer.error.map_or(Ok(()), Err)
+    }
+
+    /// Everything but servers.
+    fn is_near(&self, path: &Path) -> bool {
+        !path.as_os_str().as_encoded_bytes().starts_with(br"\\")
     }
 }
 

@@ -150,6 +150,18 @@ impl<'a> Entry<'a> {
         self.name
     }
 
+    /// The entry as it was added.
+    pub fn raw(&self) -> RawEntry<'a> {
+        RawEntry {
+            name: self.name,
+            size: self.record.size,
+            modified: self.record.modified,
+            attributes: self.record.attributes,
+            reparse_tag: self.record.reparse_tag,
+            drive: self.record.drive,
+        }
+    }
+
     /// The name for the screen. Units that are not valid Unicode show as `U+FFFD`.
     pub fn display_name(&self) -> String {
         String::from_utf16_lossy(self.name)

@@ -1,0 +1,73 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use fm_engine::{Picture, PreviewError, PreviewSource, Stop};
+
+use crate::Gate;
+
+type Content = (Vec<u8>, Option<Gate>);
+
+/// Files with made-up content for a preview. Remembers which ones were read.
+#[derive(Debug, Default)]
+pub struct FakePreview {
+    files: Mutex<HashMap<PathBuf, Content>>,
+    reads: Mutex<Vec<PathBuf>>,
+}
+
+impl FakePreview {
+    pub fn set(&self, path: impl AsRef<Path>, content: impl AsRef<[u8]>) {
+        let content = (content.as_ref().to_vec(), None);
+        let path = path.as_ref().to_owned();
+        self.files.lock().unwrap().insert(path, content);
+    }
+
+    /// Reading this file waits at `gate`, and does not notice when nobody wants it.
+    pub fn set_behind(&self, path: impl AsRef<Path>, content: impl AsRef<[u8]>, gate: &Gate) {
+        let content = (content.as_ref().to_vec(), Some(gate.clone()));
+        let path = path.as_ref().to_owned();
+        self.files.lock().unwrap().insert(path, content);
+    }
+
+    pub fn remove(&self, path: impl AsRef<Path>) {
+        self.files.lock().unwrap().remove(path.as_ref());
+    }
+
+    /// Every file read so far, in order.
+    pub fn reads(&self) -> Vec<PathBuf> {
+        self.reads.lock().unwrap().clone()
+    }
+}
+
+impl PreviewSource for FakePreview {
+    fn read(&self, path: &Path, limit: u64, stop: &Stop) -> Result<Vec<u8>, PreviewError> {
+        self.reads.lock().unwrap().push(path.to_owned());
+        let file = self.files.lock().unwrap().get(path).cloned();
+        let (mut content, gate) = file.ok_or(PreviewError::NotFound)?;
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+        if stop.is_stopped() {
+            return Err(PreviewError::Stopped);
+        }
+        content.truncate(usize::try_from(limit).unwrap());
+        Ok(content)
+    }
+
+    fn system_text(&self, bytes: &[u8]) -> Option<String> {
+        Some(bytes.iter().map(|&byte| char::from(byte)).collect())
+    }
+
+    /// Every picture is one gray pixel.
+    fn picture(&self, _: Vec<u8>, _: (u32, u32), stop: &Stop) -> Result<Picture, PreviewError> {
+        if stop.is_stopped() {
+            return Err(PreviewError::Stopped);
+        }
+        Ok(Picture {
+            width: 1,
+            height: 1,
+            original: (400, 300),
+            bgra: vec![128; 4],
+        })
+    }
+}

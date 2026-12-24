@@ -1,8 +1,10 @@
-//! Measures a running application from the outside, and listing, sorting and filtering on
-//! their own.
+//! Measures a running application from the outside, and listing, sorting, filtering
+//! and finding on their own.
 
 #[cfg(windows)]
 pub mod copy;
+#[cfg(windows)]
+pub mod find;
 #[cfg(windows)]
 pub mod list;
 #[cfg(windows)]

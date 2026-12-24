@@ -12,10 +12,14 @@ use gpui::{
     WindowBounds, WindowHandle, WindowOptions, actions, div, prelude::*, px, size,
 };
 
-use crate::browser::{Notice, Services};
-use crate::browser_view::{self, BrowserView, BrowserViewEvent, CopyAcross, ICONS, MoveAcross};
+use crate::browser::{Browser, Notice, Services};
+use crate::browser_view::{
+    self, BrowserView, BrowserViewEvent, ClosePreview, CopyAcross, ICONS, MoveAcross,
+    PageDownInPreview, PageUpInPreview,
+};
 use crate::icon_cache::IconCache;
 use crate::jobs::{Ended, JobList, ShowErrors};
+use crate::preview::{Over, PreviewView};
 use crate::question_view::{self, Decided, QuestionView};
 use crate::text::{self, Prompt};
 use crate::theme::Theme;
@@ -143,12 +147,12 @@ struct Target {
 }
 
 impl Target {
-    /// Nothing for the list of drives.
-    fn new(view: &Entity<BrowserView>, cx: &App) -> Option<Self> {
+    /// Gives the reason when nothing can be put there.
+    fn new(view: &Entity<BrowserView>, cx: &App) -> Result<Self, Notice> {
         let browser = view.read(cx).browser.read(cx);
-        Some(Self {
+        Ok(Self {
             view: view.downgrade(),
-            folder: browser.location().path()?.to_owned(),
+            folder: browser.folder_for_new()?.to_owned(),
             picks: browser.picks(),
         })
     }
@@ -175,6 +179,8 @@ pub struct WorkspaceView {
     /// Where names were typed that are not yet given.
     namings: HashMap<u64, (WeakEntity<BrowserView>, Request)>,
     asking: Option<(About, Entity<QuestionView>)>,
+    /// What the keyboard is at in the active list, on top of the panes.
+    preview: Option<Entity<PreviewView>>,
     /// Uses the clipboard, one thing after another in the order of the keys.
     clip_work: Task<()>,
     /// The cut that was pasted last. It must not be pasted again.
@@ -212,6 +218,7 @@ impl WorkspaceView {
                     view.named(&request, &ended.summary, window, cx);
                 });
             }
+            this.search_again(cx);
         })
         .detach();
         cx.subscribe_in(&jobs, window, |this, jobs, &ShowErrors(id), window, cx| {
@@ -242,6 +249,7 @@ impl WorkspaceView {
             targets: HashMap::new(),
             namings: HashMap::new(),
             asking: None,
+            preview: None,
             clip_work: Task::ready(()),
             used_cut: None,
             farewell: None,
@@ -275,6 +283,7 @@ impl WorkspaceView {
                 cx.notify();
             }
             BrowserViewEvent::OpenInTab(folder) => this.open(folder.clone(), window, cx),
+            BrowserViewEvent::Preview => this.toggle_preview(window, cx),
             BrowserViewEvent::Name(request) => {
                 let jobs = &this.jobs;
                 let id = jobs.update(cx, |jobs, cx| jobs.start(request.clone(), cx));
@@ -290,12 +299,57 @@ impl WorkspaceView {
         Tab { view, left_at: 0 }
     }
 
+    /// After a job, what was found before may be elsewhere or gone.
+    fn search_again(&self, cx: &mut Context<Self>) {
+        for tab in self.panes.iter().flat_map(|pane| pane.tabs.iter()) {
+            let browser = tab.view.read(cx).browser.clone();
+            browser.update(cx, Browser::search_again);
+        }
+    }
+
+    fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview.is_some() {
+            self.close_preview(cx);
+            return;
+        }
+        let list = self.active_view().clone();
+        let services = &self.services;
+        let Some(preview) = PreviewView::open(&list, services, window, cx) else {
+            return;
+        };
+        cx.subscribe(&preview, |this, preview, _: &Over, cx| {
+            if this.preview.as_ref() == Some(&preview) {
+                this.close_preview(cx);
+            }
+        })
+        .detach();
+        list.update(cx, |list, cx| list.set_previewing(true, cx));
+        self.preview = Some(preview);
+        cx.notify();
+    }
+
+    fn close_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(preview) = self.preview.take() {
+            preview.update(cx, PreviewView::close);
+            self.active_view()
+                .update(cx, |list, cx| list.set_previewing(false, cx));
+            cx.notify();
+        }
+    }
+
+    fn page_in_preview(&self, is_down: bool, cx: &mut Context<Self>) {
+        if let Some(preview) = &self.preview {
+            preview.update(cx, |preview, cx| preview.page(is_down, cx));
+        }
+    }
+
     fn show_title(&self, window: &mut Window, cx: &App) {
         window.set_window_title(&title(self.active_view().read(cx).location(cx)));
     }
 
     /// Before another tab or pane becomes the active one.
-    fn leave(&self, window: &Window, cx: &mut Context<Self>) {
+    fn leave(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.close_preview(cx);
         self.active_view()
             .update(cx, |view, cx| view.leave(window, cx));
     }
@@ -467,8 +521,8 @@ impl WorkspaceView {
             return;
         }
         match Target::new(other.view(), cx) {
-            Some(at) => self.start(intent, items, at, cx),
-            None => self.notice(Notice::NoFolder, cx),
+            Ok(at) => self.start(intent, items, at, cx),
+            Err(notice) => self.notice(notice, cx),
         }
     }
 
@@ -507,9 +561,9 @@ impl WorkspaceView {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(at) = Target::new(self.active_view(), cx) else {
-            self.notice(Notice::NoFolder, cx);
-            return;
+        let at = match Target::new(self.active_view(), cx) {
+            Ok(at) => at,
+            Err(notice) => return self.notice(notice, cx),
         };
         let get = |clipboard: &dyn FileClipboard| clipboard.get();
         self.use_clipboard(cx, get, |this, clip, cx| {
@@ -553,7 +607,7 @@ impl WorkspaceView {
         let browser = view.read(cx).browser.clone();
         browser.update(cx, |browser, cx| {
             if browser.picks() == at.picks {
-                browser.choose_names(names, cx);
+                browser.choose_names(at.folder, names, cx);
             }
         });
     }
@@ -918,6 +972,13 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &MoveAcross, _, cx| this.across(Intent::Move, cx)))
             .on_action(cx.listener(|_, _: &NextButton, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &PreviousButton, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &ClosePreview, _, cx| this.close_preview(cx)))
+            .on_action(cx.listener(|this, _: &PageUpInPreview, _, cx| {
+                this.page_in_preview(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PageDownInPreview, _, cx| {
+                this.page_in_preview(true, cx);
+            }))
             .on_action(cx.listener(|this, _: &LeaveJobs, window, cx| this.arrive(window, cx)))
             .child(div().flex_1().min_h_0().w_full().flex().children(content))
             .child(self.jobs.clone());
@@ -930,6 +991,7 @@ impl Render for WorkspaceView {
             .font_family("Segoe UI")
             .text_size(px(14.0))
             .child(panes)
+            .children(self.preview.clone())
             .children(question)
     }
 }
@@ -979,20 +1041,22 @@ mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use fm_core::Collation;
+    use fm_core::{Collation, EntryTable, RawEntry};
     use fm_engine::ops::{Jobs, OpError};
-    use fm_engine::{Change, ClipError, DateText, Lister, OpenError, Opener, Watcher};
+    use fm_engine::{Change, ClipError, DateText, Finder, Lister, OpenError, Opener, Watcher};
     use fm_testkit::{
-        Answer, FakeClipboard, FakeDisk, FakeIcons, FakeSource, FakeWatch, Fault, Gate, folder,
+        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePreview, FakeSource, FakeWatch, Fault,
+        Gate, folder,
     };
     use gpui::{
-        EntityInputHandler, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext,
-        point,
+        EntityInputHandler, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext,
+        VisualTestContext, point,
     };
 
     use super::*;
     use crate::browser::{Browser, Status};
     use crate::jobs::State;
+    use crate::preview::Content;
 
     struct Plain;
     impl Collation for Plain {
@@ -1016,6 +1080,7 @@ mod tests {
         watch: Arc<FakeWatch>,
         disk: Arc<FakeDisk>,
         clipboard: Arc<FakeClipboard>,
+        previews: Arc<FakePreview>,
         workspace: Entity<WorkspaceView>,
         cx: &'a mut VisualTestContext,
     }
@@ -1036,8 +1101,10 @@ mod tests {
                 disk.file(file, file);
             }
             let clipboard = Arc::new(FakeClipboard::default());
+            let previews = Arc::new(FakePreview::default());
             let services = Services {
                 lister: Lister::new(source.clone()),
+                finder: Finder::new(source.clone()),
                 watcher: Watcher::new(watch.clone()),
                 names: Arc::new(Plain),
                 opener: Arc::new(Plain),
@@ -1045,6 +1112,7 @@ mod tests {
                 icons: Arc::new(FakeIcons::default()),
                 jobs: Jobs::new(disk.clone(), disk.clone()),
                 clipboard: clipboard.clone(),
+                previews: previews.clone(),
             };
             let (workspace, cx) = cx.add_window_view(|window, cx| {
                 WorkspaceView::new(services, folder(r"C:\"), window, cx)
@@ -1054,6 +1122,7 @@ mod tests {
                 watch,
                 disk,
                 clipboard,
+                previews,
                 workspace,
                 cx,
             };
@@ -1179,6 +1248,37 @@ mod tests {
             self.workspace.read_with(self.cx, |workspace, cx| {
                 browser(workspace, cx).notice().cloned()
             })
+        }
+
+        /// What the preview shows: the name of a file and what is below it.
+        fn preview(&mut self) -> Option<(String, String)> {
+            self.workspace.read_with(self.cx, |workspace, cx| {
+                let preview = workspace.preview.as_ref()?.read(cx);
+                let content = match &preview.content {
+                    Content::Reading { .. } => "...".to_owned(),
+                    Content::Text(text) => text.file.lines.join("|"),
+                    Content::Picture { original, .. } => text::pixels(*original),
+                    Content::Nothing(reason) => format!("{reason:?}"),
+                };
+                Some((preview.about.name.clone(), content))
+            })
+        }
+
+        fn wait_for_preview(&mut self, name: &str, content: &str) {
+            let wanted = Some((name.to_owned(), content.to_owned()));
+            let start = Instant::now();
+            loop {
+                self.cx.run_until_parked();
+                let shown = self.preview();
+                if shown == wanted {
+                    return;
+                }
+                let is_late = start.elapsed() > Duration::from_secs(10);
+                assert!(!is_late, "{shown:?} instead of {wanted:?}");
+                // Real time passes for the files, and this one for the window.
+                self.cx.executor().advance_clock(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
 
         /// The names in the active list; the selected one in brackets.
@@ -2154,5 +2254,531 @@ mod tests {
         test.press("enter");
         test.idle();
         assert_eq!(test.jobs(), [r"Đã chép 1 mục sang C:\b"]);
+    }
+
+    impl Test<'_> {
+        /// Opens the field and types, without waiting for anything to begin.
+        fn type_search(&mut self, text: &str) {
+            self.cx.simulate_keystrokes("ctrl-shift-f");
+            self.cx.run_until_parked();
+            self.cx.simulate_input(text);
+            self.cx.run_until_parked();
+        }
+
+        /// Searches below the folder of the active tab and goes to the results.
+        fn search(&mut self, text: &str) {
+            self.type_search(text);
+            self.keys("enter");
+        }
+
+        /// How often the source was asked for this folder.
+        fn reads_of(&self, path: &str) -> usize {
+            let calls = self.source.calls();
+            calls.iter().filter(|call| **call == folder(path)).count()
+        }
+
+        fn wait(&mut self, time: u64) {
+            let clock = self.cx.executor().clone();
+            clock.advance_clock(Duration::from_millis(time));
+            self.ready();
+        }
+    }
+
+    #[gpui::test]
+    fn typing_waits_before_it_searches(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.type_search("a");
+        test.wait(100);
+        test.cx.simulate_input("1");
+        test.wait(100);
+        test.cx.simulate_input(" ");
+        test.wait(250);
+        assert_eq!(test.reads_of(r"C:\a"), 0);
+        test.wait(100);
+        assert_eq!(test.reads_of(r"C:\a"), 1);
+        assert_eq!(test.shown(), ["a1"]);
+        // Without letters it is the folder again.
+        test.keys("ctrl-a backspace");
+        assert_eq!(test.shown().len(), 4);
+
+        // A server is asked only when that is wanted.
+        let server = r"\\máy\chung";
+        test.source.set(server, Answer::names(&["x\\"]));
+        test.source
+            .set(r"\\máy\chung\x", Answer::names(&["ảnh.png"]));
+        test.keys("escape");
+        test.go(server);
+        test.type_search("anh");
+        test.wait(5000);
+        assert_eq!(test.reads_of(r"\\máy\chung\x"), 0);
+        test.keys("enter");
+        assert_eq!(test.reads_of(r"\\máy\chung\x"), 1);
+        assert_eq!(test.shown(), ["ảnh.png"]);
+    }
+
+    #[gpui::test]
+    fn old_results_never_mix_with_new_ones(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let gate = Gate::default();
+        let late = Answer::names(&["a1"]).then(&["a1 late"]).behind(&gate);
+        test.source.set(r"C:\a", late);
+        gate.allow(1);
+        test.type_search("a1");
+        test.cx.simulate_keystrokes("enter");
+        test.until("the first result", |workspace, cx| {
+            browser(workspace, cx).len() == 1
+        });
+
+        test.source.set(r"C:\a", Answer::names(&["a1", "a2"]));
+        test.search("2");
+        assert_eq!(test.shown(), ["a2"]);
+        gate.allow(5);
+        std::thread::sleep(Duration::from_millis(50));
+        test.ready();
+        assert_eq!(test.shown(), ["a2"]);
+    }
+
+    #[gpui::test]
+    fn a_folder_and_its_file_are_deleted_once(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set(r"C:\b", Answer::names(&["a0"]));
+        test.disk.file(r"C:\b\a0", "");
+        test.search("a");
+        assert_eq!(test.shown(), ["a", "a0", "a1", "a2"]);
+        test.keys("ctrl-a delete");
+        test.idle();
+        assert_eq!(
+            test.disk.recycled(),
+            [PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b\a0")]
+        );
+        // What is gone does not stay among the results.
+        test.source.set(r"C:\", Answer::names(&["b\\"]));
+        test.source.set(r"C:\b", Answer::names(&["b1"]));
+        test.keys("f5");
+        assert_eq!(test.shown(), [""; 0]);
+    }
+
+    #[gpui::test]
+    fn results_follow_what_a_job_did(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.search("a1");
+        let source = Arc::clone(&test.source);
+        test.disk.before("recycle", move || {
+            source.set(r"C:\a", Answer::names(&["a2"]));
+        });
+        test.keys("home delete");
+        test.idle();
+        test.until("a new search", |workspace, cx| {
+            browser(workspace, cx).len() == 0
+        });
+    }
+
+    #[gpui::test]
+    fn two_files_of_one_name_are_both_copied(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set(r"C:\a", Answer::names(&["same"]));
+        test.source.set(r"C:\b", Answer::names(&["same"]));
+        test.disk.file(r"C:\a\same", "from a");
+        test.disk.file(r"C:\b\same", "from b");
+        test.search("same");
+        test.keys("ctrl-a ctrl-c escape");
+        test.idle();
+        test.go(r"C:\c");
+        test.keys("ctrl-v");
+        test.idle();
+        assert_eq!(test.jobs(), [r"Đã chép 2 mục sang C:\c"]);
+        let tree = test.disk.tree();
+        let copies = tree.iter().filter(|line| line.starts_with(r"C:\c\same"));
+        let mut contents: Vec<_> = copies.filter_map(|line| line.split(" = ").nth(1)).collect();
+        contents.sort_unstable();
+        assert_eq!(contents, ["from a", "from b"], "{tree:?}");
+    }
+
+    #[gpui::test]
+    fn escape_goes_back_to_the_folder(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let names: Vec<_> = (0..500).map(|ix| format!("x{ix:03}")).collect();
+        let mut names: Vec<_> = names.iter().map(String::as_str).collect();
+        names.push("sub\\");
+        test.source.set(r"C:\a", Answer::names(&names));
+        test.source.set(r"C:\a\sub", Answer::names(&["y1", "y2"]));
+        test.go(r"C:\a");
+        test.keys("end up up");
+        let before = test.shown();
+        let top = |test: &mut Test| {
+            test.workspace.read_with(test.cx, |workspace, cx| {
+                workspace.active_view().read(cx).first_row_for_tests()
+            })
+        };
+        let first = top(&mut test);
+        assert!(first > 100, "{first}");
+
+        test.search("y");
+        test.keys("home");
+        assert_eq!(test.shown(), ["[y1]", "y2"]);
+        assert_eq!(top(&mut test), 0);
+        test.keys("escape");
+        assert_eq!(test.shown(), before);
+        assert_eq!(test.chosen(), ["x497"]);
+        assert_eq!(top(&mut test), first);
+
+        // Alt+Left leads there as well.
+        test.search("y");
+        test.keys("home");
+        test.keys("alt-left");
+        assert_eq!(test.shown(), before);
+        assert_eq!(top(&mut test), first);
+    }
+
+    #[gpui::test]
+    fn results_have_a_filter_of_their_own(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let filter = |test: &mut Test| {
+            test.workspace.read_with(test.cx, |workspace, cx| {
+                let view = workspace.active_view().read(cx);
+                view.filter.read(cx).text().to_string()
+            })
+        };
+        test.keys("ctrl-f");
+        test.cx.simulate_input("note");
+        test.keys("enter");
+        test.search("1");
+        assert_eq!(test.shown(), ["a1", "b1", "c1"]);
+        assert_eq!(filter(&mut test), "");
+        test.keys("ctrl-f");
+        test.cx.simulate_input("b");
+        test.keys("enter");
+        assert_eq!(test.shown(), ["[b1]"]);
+        test.keys("escape");
+        assert_eq!(test.shown(), ["[note]"]);
+        assert_eq!(filter(&mut test), "note");
+    }
+
+    #[gpui::test]
+    fn a_result_leads_to_its_folder(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.search("a2");
+        test.keys("home ctrl-shift-enter");
+        assert_eq!(test.tabs(), ["[a]"]);
+        assert_eq!(test.shown(), ["a1", "[a2]"]);
+        // From a found folder on, one goes back to where the search began.
+        test.keys("alt-left");
+        assert_eq!(test.tabs(), [r"[C:\]"]);
+        test.search("b");
+        test.keys("home enter");
+        assert_eq!(test.tabs(), ["[b]"]);
+        assert_eq!(test.shown(), ["b1"]);
+    }
+
+    #[gpui::test]
+    fn a_result_is_renamed_in_its_own_folder(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.search("a2");
+        test.keys("home f2");
+        test.cx.simulate_input("new");
+        test.keys("enter");
+        test.idle();
+        let tree = test.disk.tree().join("\n");
+        assert!(tree.contains(r"C:\a\new"), "{tree}");
+    }
+
+    #[gpui::test]
+    fn a_renamed_result_is_not_mistaken_for_another(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set(r"C:\a", Answer::names(&["report"]));
+        test.source.set(r"C:\b", Answer::names(&["report old"]));
+        test.disk.file(r"C:\a\report", "first");
+        test.disk.file(r"C:\b\report old", "second");
+        test.search("report");
+        assert_eq!(test.shown(), ["report", "report old"]);
+        test.source.set(r"C:\b", Answer::names(&["report"]));
+        test.keys("end f2 ctrl-a");
+        test.cx.simulate_input("report");
+        test.keys("enter");
+        test.idle();
+        test.until("the renamed file", |workspace, cx| {
+            browser(workspace, cx).chosen() == [PathBuf::from(r"C:\b\report")]
+        });
+    }
+
+    #[gpui::test]
+    fn results_of_the_same_name_keep_their_place(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let folders: Vec<_> = (100..400).map(|ix| format!("{ix}\\")).collect();
+        let names: Vec<_> = folders.iter().map(String::as_str).collect();
+        test.source.set(r"C:\", Answer::names(&names));
+        for folder in &folders {
+            let folder = format!(r"C:\{}", folder.trim_end_matches('\\'));
+            test.source.set(folder, Answer::names(&["index"]));
+        }
+        test.search("index");
+        assert_eq!(test.shown().len(), 300);
+        test.keys("home end");
+        let first = |test: &mut Test<'_>| {
+            test.workspace.read_with(test.cx, |workspace, cx| {
+                workspace.active_view().read(cx).first_row_for_tests()
+            })
+        };
+        let before = first(&mut test);
+        assert!(before > 100, "{before}");
+        // One more, to see that the new results are there.
+        test.source
+            .set(r"C:\100", Answer::names(&["index", "index 2"]));
+        test.workspace
+            .update(test.cx, |workspace, cx| workspace.search_again(cx));
+        test.until("the new results", |workspace, cx| {
+            browser(workspace, cx).len() == 301
+        });
+        assert_eq!(first(&mut test), before);
+    }
+
+    #[gpui::test]
+    fn nothing_new_goes_into_results(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.clipboard
+            .put(&[r"C:\note".into()], Intent::Copy)
+            .unwrap();
+        test.search("a1");
+        for key in ["ctrl-v", "ctrl-shift-n"] {
+            test.keys(key);
+            test.idle();
+            assert_eq!(test.notice(), Some(Notice::InResults), "{key}");
+            assert_eq!(test.name_field(), None, "{key}");
+        }
+        assert_eq!(test.jobs(), [""; 0]);
+
+        test.source.set_drives(Answer::names(&["C:", "D:"]));
+        test.keys("escape alt-up ctrl-shift-f");
+        assert_eq!(test.notice(), Some(Notice::NoSearchHere));
+    }
+
+    #[gpui::test]
+    fn keys_in_the_search_field_do_not_touch_files(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("ctrl-a");
+        test.type_search("a1");
+        test.wait(400);
+        assert_eq!(test.shown(), ["a1"]);
+        test.keys("home shift-end delete f2 shift-delete ctrl-a delete ctrl-x ctrl-shift-x");
+        test.idle();
+        assert_eq!(test.jobs(), [""; 0]);
+        assert_eq!(test.name_field(), None);
+        assert_eq!(test.question(), None);
+        assert_eq!(test.clipboard.clip(), None);
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n and more";
+
+    #[gpui::test]
+    fn space_opens_and_closes(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.previews.set(r"C:\note", "one\ntwo");
+        // At first the keyboard is at nothing.
+        test.keys("space");
+        assert_eq!(test.preview(), None);
+        test.keys("end space");
+        test.wait_for_preview("note", "one|two");
+        test.keys("space");
+        assert_eq!(test.preview(), None);
+        test.keys("space");
+        test.wait_for_preview("note", "one|two");
+        test.keys("escape");
+        assert_eq!(test.preview(), None);
+        // The list has the keyboard all the time.
+        test.keys("up");
+        assert_eq!(test.shown(), ["a", "b", "[c]", "note"]);
+    }
+
+    #[gpui::test]
+    fn holding_space_does_not_flicker(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.previews.set(r"C:\note", "text");
+        test.keys("end space");
+        for _ in 0..3 {
+            test.cx.simulate_event(KeyDownEvent {
+                keystroke: Keystroke::parse("space").unwrap(),
+                is_held: true,
+                prefer_character_input: false,
+            });
+        }
+        test.wait_for_preview("note", "text");
+    }
+
+    #[gpui::test]
+    fn space_between_letters_is_a_letter(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let names = Answer::names(&["bao", "bao bi", "bao cao"]);
+        test.source.set(r"C:\a", names);
+        test.go(r"C:\a");
+        for key in "b a o space c a o".split(' ') {
+            test.keys(key);
+        }
+        assert_eq!(test.shown(), ["bao", "bao bi", "[bao cao]"]);
+        assert_eq!(test.preview(), None);
+        test.cx.executor().advance_clock(Duration::from_secs(2));
+        test.keys("space");
+        assert_eq!(test.preview().unwrap().0, "bao cao");
+    }
+
+    #[gpui::test]
+    fn the_preview_follows_the_list(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source
+            .set(r"C:\a", Answer::names(&["1", "2", "3", "4\\"]));
+        test.source.set(r"C:\a\4", Answer::names(&["x"]));
+        test.previews.set(r"C:\a\1", "first");
+        test.previews.set(r"C:\a\2", PNG);
+        test.previews.set(r"C:\a\3", b"\0\x01");
+        test.go(r"C:\a");
+        test.keys("home space");
+        // Folders come first, and have nothing to read.
+        test.wait_for_preview("4", "None");
+        test.keys("down");
+        test.wait_for_preview("1", "first");
+        test.keys("down");
+        test.wait_for_preview("2", "400 × 300");
+        test.keys("down");
+        test.wait_for_preview("3", "Some(NotSupported)");
+        test.keys("up up");
+        test.wait_for_preview("1", "first");
+        // In another folder it is over.
+        test.keys("up enter");
+        assert_eq!(test.preview(), None);
+    }
+
+    #[gpui::test]
+    fn holding_an_arrow_shows_only_the_last_file(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let names: Vec<_> = (100..=200).map(|ix| ix.to_string()).collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        test.source.set(r"C:\a", Answer::names(&names));
+        let gate = Gate::default();
+        let first = r"C:\a\100";
+        test.previews.set_behind(first, "first", &gate);
+        test.previews.set(r"C:\a\200", "last");
+        test.go(r"C:\a");
+        test.keys("home space");
+        let previews = Arc::clone(&test.previews);
+        test.until("the first read", |_, _| !previews.reads().is_empty());
+        test.cx.simulate_keystrokes(&["down"; 100].join(" "));
+        gate.allow(1);
+        test.wait_for_preview("200", "last");
+        assert!(previews.reads().len() <= 2, "{:?}", previews.reads());
+    }
+
+    #[gpui::test]
+    fn online_files_show_only_facts(cx: &mut TestAppContext) {
+        const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+        const REPARSE_POINT: u32 = 0x400;
+        const SYMLINK: u32 = 0xA000_000C;
+        let mut test = Test::new(cx);
+        let mut table = EntryTable::default();
+        for (name, attributes, reparse_tag) in [
+            ("link", REPARSE_POINT, SYMLINK),
+            ("online", RECALL_ON_DATA_ACCESS, 0),
+        ] {
+            let name: Vec<u16> = name.encode_utf16().collect();
+            let entry = RawEntry {
+                name: &name,
+                size: 5000,
+                modified: 0,
+                attributes,
+                reparse_tag,
+                drive: None,
+            };
+            table.push(entry).unwrap();
+        }
+        test.source
+            .set(r"C:\a", Answer::default().then_table(table));
+        test.go(r"C:\a");
+        test.keys("end space");
+        test.wait_for_preview("online", "Some(OnlineOnly)");
+        test.keys("up");
+        test.wait_for_preview("link", "None");
+        assert!(test.previews.reads().is_empty());
+    }
+
+    #[gpui::test]
+    fn the_file_can_change_under_the_preview(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set(r"C:\a", Answer::names(&["1", "2", "3"]));
+        test.previews.set(r"C:\a\2", "before");
+        test.previews.set(r"C:\a\3", "other");
+        test.go(r"C:\a");
+        test.keys("home down space");
+        test.wait_for_preview("2", "before");
+        let change = |test: &mut Test<'_>, names: &[&str]| {
+            test.source.set(r"C:\a", Answer::names(names));
+            let watch = Arc::clone(&test.watch);
+            test.until("the watch", |_, _| {
+                watch.running().contains(&PathBuf::from(r"C:\a"))
+            });
+            test.watch.report(r"C:\a", Change::Changed);
+            let len = names.len();
+            let start = Instant::now();
+            loop {
+                test.cx.executor().advance_clock(Duration::from_secs(1));
+                test.cx.run_until_parked();
+                if test.shown().len() == len {
+                    return;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "no refresh");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        change(&mut test, &["1", "3"]);
+        test.wait_for_preview("2", "Some(NotFound)");
+        // An arrow goes on from there.
+        test.keys("down");
+        test.wait_for_preview("3", "other");
+        change(&mut test, &["0", "1", "3"]);
+        test.wait_for_preview("3", "other");
+        assert_eq!(test.previews.reads().len(), 2);
+    }
+
+    #[gpui::test]
+    fn a_preview_ends_when_the_keyboard_goes_elsewhere(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        // Windows in tests are in the background, where nothing has the keyboard.
+        test.cx.update(|window, _| window.activate_window());
+        test.previews.set(r"C:\note", "text");
+        for keys in ["ctrl-f", "ctrl-l", "ctrl-t", "f6", "ctrl-shift-f"] {
+            // Two panes, so that there is another one to go to.
+            if keys == "f6" {
+                test.keys("ctrl-\\");
+            }
+            test.go(r"C:\");
+            test.keys("end space");
+            test.wait_for_preview("note", "text");
+            test.keys(keys);
+            assert_eq!(test.preview(), None, "{keys}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_long_text_scrolls_by_pages(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.previews.set(r"C:\note", "line\n".repeat(1000));
+        test.keys("end space");
+        test.until("a text", |workspace, cx| {
+            let preview = workspace.preview.as_ref().unwrap().read(cx);
+            matches!(preview.content, Content::Text(_))
+        });
+        let top = |test: &mut Test<'_>| {
+            test.workspace.read_with(test.cx, |workspace, cx| {
+                let preview = workspace.preview.as_ref().unwrap().read(cx);
+                preview.top()
+            })
+        };
+        test.keys("pagedown");
+        let page = top(&mut test);
+        assert!((5..100).contains(&page), "{page}");
+        test.keys("pagedown");
+        assert_eq!(top(&mut test), 2 * page);
+        test.keys("pageup pageup pageup");
+        assert_eq!(top(&mut test), 0);
+        // The list stayed where it was.
+        assert_eq!(test.shown(), ["a", "b", "c", "[note]"]);
     }
 }

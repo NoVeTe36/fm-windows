@@ -8,7 +8,7 @@ A native file manager for Windows 11, written in Rust. `fm` is a working name.
 
 ## What it does today
 
-It browses folders, copies, moves, renames and deletes. `fm.exe` opens the folder given on the command line, or your own folder without one.
+It browses folders, finds files by name, previews them, copies, moves, renames and deletes. `fm.exe` opens the folder given on the command line, or your own folder without one.
 
 | Key | |
 | --- | --- |
@@ -17,6 +17,7 @@ It browses folders, copies, moves, renames and deletes. `fm.exe` opens the folde
 | Ctrl+Space, Ctrl+A | Choose or leave out one, choose all that is shown |
 | Letters | Jump to a name that starts with them |
 | Enter | Open the folder, or the file with its application |
+| Space | Preview the file; arrows go on to the next one, Space or Esc closes it |
 | Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut and paste files, also from and to Explorer |
 | Ctrl+Shift+C, Ctrl+Shift+X | Copy or move to the other pane |
 | Delete | To the Recycle Bin |
@@ -27,6 +28,8 @@ It browses folders, copies, moves, renames and deletes. `fm.exe` opens the folde
 | Alt+Up | Parent folder |
 | Ctrl+L | Type an address |
 | Ctrl+F, Esc | Filter by name, clear the filter |
+| Ctrl+Shift+F, Esc | Find by name in all folders below, back to the folder |
+| Ctrl+Shift+Enter | Open the folder of what was found |
 | Ctrl+H | Show or leave out hidden files |
 | F5 | Read the folder again |
 | Ctrl+T, Ctrl+W, Ctrl+Shift+T | New tab, close it, open the last closed one again |
@@ -45,6 +48,11 @@ cut a part of it can be left.
 
 A program that is killed while it copies can leave a file `~fm-….tmp` where it copied to. After a
 power cut during a move, look into it before you delete it: it may be the only whole copy.
+
+A preview shows the beginning of a text, a picture, or else what the list knows about a file.
+Pictures can come from anywhere, so each is decoded by a helper process, `fm.exe` started once
+more, that Windows lets reach neither files nor the network. Files that are kept online are
+never downloaded for a preview or a search.
 
 ## Crates
 

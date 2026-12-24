@@ -215,6 +215,38 @@ try {
     Assert-Name 'way out of a missing folder' 'Thư mục, 1 trong \d+'
     $app.Kill()
 
+    # Finding a file three folders down, and looking into it and a picture.
+    $deep = "$work\find\một\hai\ba"
+    New-Item -ItemType Directory $deep | Out-Null
+    "xin chào`ndòng hai" | Set-Content "$deep\Báo cáo.txt" -Encoding utf8
+    Add-Type -AssemblyName System.Drawing
+    $bitmap = [System.Drawing.Bitmap]::new(400, 300)
+    $bitmap.Save("$deep\Báo cáo.png", [System.Drawing.Imaging.ImageFormat]::Png)
+    $bitmap.Dispose()
+    Open-Window "$work\find"
+    Assert-Name 'the top folder' 'một, Thư mục, 1 trong 1'
+    Send-Keys '^+f'
+    Assert-Name 'a field to search in' 'Tìm trong mọi thư mục con'
+    Send-Keys 'bao cao'
+    Assert-Name 'the text three folders down' 'Báo cáo\.txt, TXT, .*2 trong 2'
+    Send-Keys '{ENTER}{END}'
+    Send-Keys ' '
+    Assert-Name 'a preview' 'Xem trước Báo cáo\.txt'
+    Assert-Name 'the text in it' 'Nội dung văn bản'
+    Send-Keys '{UP}'
+    Assert-Name 'the preview follows' 'Xem trước Báo cáo\.png'
+    Assert-Name 'the picture' 'Hình ảnh'
+    & $FmBench watch --pid $app.Id --seconds 2 --out "$work/preview.json" --max-mb 150 --max-cpu 50 --max-sockets 0
+    if ($LASTEXITCODE -ne 0) { throw 'the preview uses too much' }
+    Send-Keys '{ESC}'
+    Assert-Count 'no preview any more' 'Image' 0
+    $helpers = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id)")
+    if ($helpers) { throw "still running: $($helpers.CommandLine)" }
+    'ok: no helper is left'
+    Send-Keys '^+{ENTER}'
+    Assert-Name 'the folder of what was found' 'Báo cáo\.txt, TXT, 2 trong 2'
+    $app.Kill()
+
     & $FmBench tree "$work/many" --count 20000 --seed 1
     $run = Start-Process $BenchExe -PassThru -ArgumentList "`"$work\many`"", '--trace', "$work/trace.csv", '--switch-tab', '--new-file', "`"$work\many\zz-new.txt`"", '--autoscroll', '5', '--frames', "$work/frames.csv"
     if (-not $run.WaitForExit(60000)) { $run.Kill(); throw 'the measured run did not finish' }
@@ -239,6 +271,10 @@ try {
 
     & $FmBench list "$work/many" --runs 3 --out "$work/list.json"
     if ($LASTEXITCODE -ne 0) { throw 'listing was not measured' }
+
+    foreach ($ix in 1..20) { & $FmBench tree "$work/wide/$ix/deep" --count 1000 --seed $ix }
+    & $FmBench find "$work/wide" --name a --runs 5 --out "$work/find.json"
+    if ($LASTEXITCODE -ne 0) { throw 'finding was not measured' }
 }
 finally {
     if ($app -and -not $app.HasExited) { $app.Kill() }

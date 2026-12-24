@@ -75,6 +75,12 @@ pub(crate) fn is_network_drive(letter: char) -> bool {
     kind(letter) == DriveKind::Network
 }
 
+/// Whether the drive is connected to this computer itself. One that some program makes up has no
+/// connection to tell of, and may well be a server.
+pub(crate) fn is_near(letter: char) -> bool {
+    matches!(kind(letter), DriveKind::Fixed | DriveKind::Removable) && bus(letter).is_some()
+}
+
 /// Whether the drive is built in, so that reading files there for looks is quick.
 pub(crate) fn is_built_in(letter: char) -> bool {
     kind(letter) == DriveKind::Fixed && bus(letter).is_some_and(is_inside)

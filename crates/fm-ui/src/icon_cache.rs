@@ -137,8 +137,13 @@ fn forget(old: impl IntoIterator<Item = Cached>, cx: &mut Context<IconCache>) {
 }
 
 fn image(pixels: IconPixels) -> Option<Arc<RenderImage>> {
+    render_image(pixels.size, pixels.size, pixels.bgra)
+}
+
+/// An image from rows of blue, green, red and opacity.
+pub(crate) fn render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
     // GPUI wants blue first, whatever the type is called.
-    let buffer = RgbaImage::from_raw(pixels.size, pixels.size, pixels.bgra)?;
+    let buffer = RgbaImage::from_raw(width, height, bgra)?;
     Some(Arc::new(RenderImage::new(SmallVec::from_const([
         Frame::new(buffer),
     ]))))

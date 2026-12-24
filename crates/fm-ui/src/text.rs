@@ -4,13 +4,17 @@ use std::path::{Path, PathBuf};
 
 use fm_core::{DriveKind, Entry, NameError, SortBy};
 use fm_engine::ops::{Facts, Failure, Kind, OpError, Progress, Question, Reply, Request, Summary};
-use fm_engine::{ClipError, ListError, OpenError};
+use fm_engine::{ClipError, FindSummary, ListError, OpenError, PreviewError};
 
-use crate::browser::{Notice, Status};
+use crate::browser::{Notice, Searched, Status};
 
 pub const DRIVES: &str = "Các ổ đĩa";
 pub const ADDRESS: &str = "Địa chỉ";
 pub const FILTER: &str = "Lọc theo tên";
+pub const SEARCH: &str = "Tìm trong mọi thư mục con";
+pub const SEARCH_HINT: &str = "Esc để về thư mục";
+pub const SEARCH_HINT_FAR: &str = "Enter để tìm, Esc để về thư mục";
+pub const NOTHING_FOUND: &str = "Không tìm thấy tên nào khớp";
 pub const FILES: &str = "Danh sách file";
 pub const BACK: &str = "Lùi";
 pub const FORWARD: &str = "Tới";
@@ -33,6 +37,11 @@ pub const STOP: &str = "Hủy";
 pub const CLOSE: &str = "Đóng";
 pub const SHOW_ERRORS: &str = "Xem lỗi";
 pub const RETRY: &str = "Thử lại mục lỗi";
+pub const PREVIEW_READING: &str = "Đang đọc…";
+pub const PREVIEW_EMPTY: &str = "Tệp rỗng";
+pub const PREVIEW_CUT: &str = "Chỉ hiện phần đầu của tệp";
+pub const PREVIEW_TEXT: &str = "Nội dung văn bản";
+pub const PREVIEW_PICTURE: &str = "Hình ảnh";
 pub const FOR_ALL: &str = "Làm vậy với mọi trường hợp giống thế này trong tác vụ";
 
 pub fn close_tab(name: &str) -> String {
@@ -45,6 +54,7 @@ pub fn column(by: SortBy) -> &'static str {
         SortBy::Modified => "Ngày sửa",
         SortBy::Kind => "Loại",
         SortBy::Size => "Kích thước",
+        SortBy::Folder => "Thư mục",
     }
 }
 
@@ -116,6 +126,34 @@ pub fn count(number: u64) -> String {
     text
 }
 
+pub fn preview(name: &str) -> String {
+    format!("Xem trước {name}")
+}
+
+/// Width and height of a picture.
+pub fn pixels((width, height): (u32, u32)) -> String {
+    format!("{} × {}", count(width.into()), count(height.into()))
+}
+
+/// Why a file shows nothing but the facts about it.
+pub fn no_preview(error: PreviewError) -> String {
+    match error {
+        PreviewError::NotFound => "Tệp này không còn ở đó",
+        PreviewError::AccessDenied => "Bạn không có quyền đọc tệp này",
+        PreviewError::InUse => "Một chương trình khác đang giữ tệp này",
+        PreviewError::OnlineOnly => "Tệp chỉ có trên đám mây. Nhấn Enter để tải về và mở",
+        PreviewError::TooLarge => "Ảnh quá lớn để xem trước. Nhấn Enter để mở",
+        PreviewError::Damaged => "Nội dung ảnh bị hỏng",
+        PreviewError::TooSlow => "Ảnh này đọc quá lâu. Nhấn Enter để mở",
+        PreviewError::NotSupported => "Loại này không xem trước được. Nhấn Enter để mở",
+        PreviewError::Stopped => "",
+        PreviewError::Other { code } => {
+            return format!("Không đọc được tệp này (lỗi {code})");
+        }
+    }
+    .to_owned()
+}
+
 /// How many entries there are and how many of them the list shows.
 #[derive(Clone, Copy, Debug)]
 pub struct Counts {
@@ -145,7 +183,12 @@ pub fn status(status: Status, counts: Counts) -> String {
     if counts.hidden > 0 {
         text.push_str(&format!(", {} mục đang ẩn", count(counts.hidden as u64)));
     }
-    match counts.chosen {
+    push_chosen(&mut text, counts.chosen);
+    text
+}
+
+fn push_chosen(text: &mut String, chosen: (usize, Option<u64>)) {
+    match chosen {
         (0, _) => {}
         (chosen, None) => text.push_str(&format!(", đã chọn {}", count(chosen as u64))),
         (chosen, Some(bytes)) => {
@@ -156,6 +199,53 @@ pub fn status(status: Status, counts: Counts) -> String {
             ));
         }
     }
+}
+
+/// Where something was found, behind its name.
+pub fn found_in(folder: &str) -> String {
+    format!(", trong {folder}")
+}
+
+/// How far a search is, or what became of it.
+pub fn search_status(status: Status, counts: Counts, searched: Searched) -> String {
+    let found = |shown: usize| format!("{} kết quả", count(shown as u64));
+    let mut text = match status {
+        Status::Loading => format!(
+            "Đang tìm: {}, đã xem {} thư mục",
+            found(counts.total),
+            count(searched.folders)
+        ),
+        Status::Slow => return "Ổ đĩa hoặc máy chủ chưa trả lời, vẫn đang chờ".to_owned(),
+        Status::Failed(_) if counts.total == 0 => return String::new(),
+        _ if counts.is_filtered => {
+            format!(
+                "{} trong {}",
+                count(counts.shown as u64),
+                found(counts.total)
+            )
+        }
+        _ => found(counts.total),
+    };
+    if status == Status::Ready {
+        let FindSummary {
+            unread,
+            online_only,
+            is_cut,
+        } = searched.left_out;
+        if is_cut {
+            text.push_str(" đầu tiên, còn nữa, hãy gõ thêm chữ");
+        }
+        if unread > 0 {
+            text.push_str(&format!(", không đọc được {} thư mục", count(unread)));
+        }
+        if online_only > 0 {
+            text.push_str(&format!(
+                ", bỏ qua {} thư mục chỉ có trên đám mây",
+                count(online_only)
+            ));
+        }
+    }
+    push_chosen(&mut text, counts.chosen);
     text
 }
 
@@ -192,6 +282,8 @@ pub fn notice(notice: &Notice) -> String {
             format!("Không đặt được tên {name}: {}", op_error(*error))
         }
         Notice::NoFolder => "Hãy mở một ổ đĩa trước, trang này không chứa file".to_owned(),
+        Notice::InResults => "Đang xem kết quả tìm. Bấm Esc để về thư mục rồi làm lại".to_owned(),
+        Notice::NoSearchHere => "Hãy mở một ổ đĩa hoặc thư mục trước rồi mới tìm".to_owned(),
         Notice::NothingToPaste => "Clipboard không có file nào để dán".to_owned(),
         Notice::Clipboard(error) => match error {
             ClipError::Busy => "Ứng dụng khác đang giữ clipboard, hãy thử lại".to_owned(),
