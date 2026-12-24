@@ -212,6 +212,93 @@ fn a_copy_that_is_stopped_says_so() {
 }
 
 #[test]
+fn a_copy_in_place_is_like_its_source() {
+    let folder = TempFolder::new("in-place");
+    for (name, size) in [("empty", 0), ("small", 5000)] {
+        let from = folder.join(name);
+        fs::write(&from, vec![7; size]).unwrap();
+        cmd(&["attrib", "+h", "+s", "+r", from.to_str().unwrap()]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let to = folder.join(&format!("{name}-copy"));
+        let written = DISK.copy_in_place(&from, &to).unwrap().unwrap();
+        assert_eq!(written, DISK.facts(&to).unwrap(), "{name}");
+        assert!(fs::read(&to).unwrap() == vec![7; size], "{name}");
+        let (from, to) = (fs::metadata(from).unwrap(), fs::metadata(to).unwrap());
+        assert_eq!(from.file_attributes(), to.file_attributes(), "{name}");
+        assert_eq!(from.last_write_time(), to.last_write_time(), "{name}");
+        assert_eq!(from.creation_time(), to.creation_time(), "{name}");
+    }
+
+    // Nothing is overwritten, and what needs more care is not even begun.
+    let old = folder.file("old", "old");
+    let copied = DISK.copy_in_place(&folder.join("small"), &old);
+    assert_eq!(copied, Err(OpError::Exists));
+    assert_eq!(fs::read_to_string(&old).unwrap(), "old");
+    fs::write(folder.join("old:extra"), "beside").unwrap();
+    assert_eq!(DISK.copy_in_place(&old, &folder.join("new")), Ok(None));
+    assert!(!folder.join("new").exists());
+}
+
+/// Set for the copy of this test program that gets killed.
+const KILLED: &str = "FM_TEST_KILLED_IN";
+
+/// Copies over and over until it is killed. Does nothing in an ordinary run.
+#[test]
+fn killed_while_copying() {
+    let Some(folder) = std::env::var_os(KILLED).map(PathBuf::from) else {
+        return;
+    };
+    for round in 0..1000 {
+        let to = folder.join(format!("to{round}"));
+        fs::create_dir(&to).unwrap();
+        std::thread::scope(|scope| {
+            for part in 0..4 {
+                let (folder, to) = (&folder, &to);
+                scope.spawn(move || {
+                    for n in (part..200).step_by(4) {
+                        let to = to.join(format!("{n}"));
+                        let copied = DISK.copy_in_place(&folder.join("from"), &to);
+                        assert!(copied.unwrap().is_some());
+                    }
+                });
+            }
+        });
+    }
+}
+
+#[test]
+fn a_killed_copy_leaves_no_part_of_a_file() {
+    for round in 0..10 {
+        let folder = TempFolder::new(&format!("killed{round}"));
+        let content = vec![7; 200_000];
+        fs::write(folder.join("from"), &content).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["killed_while_copying", "--exact"])
+            .env(KILLED, &folder.0)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while !folder.join("to1").exists() {
+            assert!(start.elapsed().as_secs() < 30, "{:?}", child.try_wait());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(3 * round));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let mut copies = 0;
+        for to in folder.names().iter().filter(|name| *name != "from") {
+            for copy in fs::read_dir(folder.join(to)).unwrap() {
+                let copy = copy.unwrap().path();
+                assert!(fs::read(&copy).unwrap() == content, "{copy:?}");
+                copies += 1;
+            }
+        }
+        assert!(copies >= 200, "{copies}");
+    }
+}
+
+#[test]
 fn every_name_and_length_works() {
     let folder = TempFolder::new("names");
     let lone = OsString::from_wide(&[u16::from(b'x'), 0xD800]);

@@ -4,7 +4,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use fm_core::{check_new_name, child_path, numbered};
 
@@ -117,6 +117,7 @@ pub fn run(
         answers: Mutex::default(),
         retries: AtomicU64::new(0),
         arrived: Mutex::default(),
+        names: Names::default(),
         hasher: RandomState::new(),
     };
     match request {
@@ -220,7 +221,46 @@ struct Work<'a> {
     /// Stands for every file that this job put in its new place. A hash is enough: to take
     /// another file for one of them only keeps both.
     arrived: Mutex<HashSet<u64>>,
+    names: Names,
     hasher: RandomState,
+}
+
+/// The new names that threads are working on. While a copy is made in place, nobody can look
+/// at it, so two files that want the same name have to come one after the other.
+#[derive(Default)]
+struct Names {
+    held: Mutex<HashSet<String>>,
+    one_is_free: Condvar,
+}
+
+/// A name that no other thread works on. Whoever has one must not ask for a second one.
+struct Held<'a> {
+    names: &'a Names,
+    name: String,
+}
+
+impl Names {
+    fn hold(&self, path: &Path) -> Held<'_> {
+        let name = plain(path);
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        while held.contains(&name) {
+            held = self
+                .one_is_free
+                .wait(held)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        held.insert(name.clone());
+        Held { names: self, name }
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let held = self.names.held.lock();
+        held.unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.name);
+        self.names.one_is_free.notify_all();
+    }
 }
 
 /// Hands files to other threads, or handles them right here.
@@ -389,7 +429,7 @@ impl Work<'_> {
         let from = copied.first().and_then(|step| step.from.parent());
         let from = from.and_then(|from| self.disk.volume(from).ok());
         let from = from.map_or(Media::Unknown, |volume| volume.media);
-        let workers = workers(from).min(workers(place.volume.media));
+        let workers = workers(mode, from).min(workers(mode, place.volume.media));
         self.walk(mode, copied, &place.volume, workers);
     }
 
@@ -624,7 +664,11 @@ impl Work<'_> {
                 let mut way = step.way;
                 loop {
                     let target = step.target(way);
-                    match self.patiently(&target, || self.disk.make_folder(&target)) {
+                    let made = self.patiently(&target, || {
+                        let _held = self.names.hold(&target);
+                        self.disk.make_folder(&target)
+                    });
+                    match made {
                         Ok(()) => break (target, true),
                         Err(OpError::Exists) => match self.next_way(step, way)? {
                             Next::Way(next) => way = next,
@@ -772,11 +816,12 @@ impl Work<'_> {
         let mut way = step.way;
         if !step.is_alone && matches!(way, Way::Fresh) {
             // Asks before a long copy and not after it.
-            way = match self.patiently(&step.to, || match self.disk.facts(&step.target(way)) {
+            let is_taken = self.patiently(&step.to, || match self.look_at(&step.target(way)) {
                 Ok(_) => Ok(true),
                 Err(OpError::NotFound) => Ok(false),
                 Err(error) => Err(error),
-            })? {
+            })?;
+            way = match is_taken {
                 true => match self.next_way(step, way)? {
                     Next::Way(way) => way,
                     Next::Merge => return Err(OpError::Changed.into()),
@@ -784,12 +829,20 @@ impl Work<'_> {
                 false => way,
             };
         }
+        // A move erases the original, so its copy is on the drive before it has its name. And a
+        // drive that can be pulled out would not take back the half of a file.
+        let is_in_place = is_file && !is_move && volume.media == Media::Solid;
         loop {
             if self.control.go_on().is_break() {
                 return Err(OpError::Stopped.into());
             }
             let seen = self.retries.load(Ordering::Acquire);
-            match self.copy_once(step, &mut way, is_move) {
+            let copied = match self.copy_in_place(step, &mut way, is_in_place) {
+                Ok(None) => self.copy_once(step, &mut way, is_move),
+                Ok(Some(path)) => Ok(path),
+                Err(halt) => Err(halt),
+            };
+            match copied {
                 Err(Halt::Failed(error)) if error.stops_everything() => {
                     if !self.is_worth_another_try(&step.to, error, seen) {
                         return Err(OpError::Stopped.into());
@@ -804,6 +857,45 @@ impl Work<'_> {
                 halt => return halt,
             }
         }
+    }
+
+    /// Copies a small file right to its real name. Gives nothing when that is not possible.
+    fn copy_in_place(
+        &self,
+        step: &Step,
+        way: &mut Way,
+        is_possible: bool,
+    ) -> Result<Option<PathBuf>, Halt> {
+        if !is_possible {
+            return Ok(None);
+        }
+        while let Way::Fresh | Way::Beside(_) = way {
+            let target = step.target(*way);
+            let held = self.names.hold(&target);
+            match self.disk.copy_in_place(&step.from, &target) {
+                Ok(None) => return Ok(None),
+                Ok(Some(written)) => {
+                    self.arrived().insert(self.mark(&written, &target));
+                    self.control.add_bytes(written.size);
+                    return Ok(Some(target));
+                }
+                Err(OpError::Exists) => {}
+                Err(error) => return Err(error.into()),
+            }
+            drop(held);
+            match self.next_way(step, *way)? {
+                Next::Way(next) => *way = next,
+                Next::Merge => return Err(OpError::Changed.into()),
+            }
+        }
+        // To take the place of another file, a copy has to be complete first.
+        Ok(None)
+    }
+
+    /// What has a name in the new place, once no other thread works on that name.
+    fn look_at(&self, target: &Path) -> Result<Facts, OpError> {
+        let _held = self.names.hold(target);
+        self.disk.facts(target)
     }
 
     /// Copies under a name nobody uses and gives the copy its real name at the end. The
@@ -912,17 +1004,20 @@ impl Work<'_> {
                 Way::Fresh | Way::Beside(_) => IfThere::Fail,
                 Way::Into => return Ok(Named::Merge(target)),
             };
+            let held = self.names.hold(&target);
             match rename(&target, there) {
                 Ok(()) => {
                     if facts.kind != Kind::Folder {
                         self.arrived().insert(self.mark(facts, &target));
                     }
+                    drop(held);
                     return Ok(Named::At(target));
                 }
                 Err(OpError::Exists) => {}
                 Err(OpError::Changed) if matches!(way, Way::Over(_)) && tries < TRIES => tries += 1,
                 Err(error) => return Err(error.into()),
             }
+            drop(held);
             match self.next_way(step, *way)? {
                 Next::Way(next) => *way = next,
                 Next::Merge => return Ok(Named::Merge(target)),
@@ -937,7 +1032,7 @@ impl Work<'_> {
             return Ok(Next::Way(Way::Beside(next)));
         }
         let to = step.target(Way::Fresh);
-        let theirs = match self.patiently(&to, || self.disk.facts(&to)) {
+        let theirs = match self.patiently(&to, || self.look_at(&to)) {
             Ok(theirs) => theirs,
             // Gone again.
             Err(OpError::NotFound) => return Ok(Next::Way(Way::Fresh)),
@@ -1046,7 +1141,12 @@ impl Work<'_> {
         match self.patiently(&folder, || self.disk.volume(&folder)) {
             Ok(volume) => {
                 self.count(&steps);
-                self.walk(Mode::Erase, steps, &volume, workers(volume.media));
+                self.walk(
+                    Mode::Erase,
+                    steps,
+                    &volume,
+                    workers(Mode::Erase, volume.media),
+                );
             }
             Err(error) => {
                 for step in steps {
@@ -1170,8 +1270,10 @@ fn plain(path: &Path) -> String {
 }
 
 /// How many files a drive handles well at the same time.
-fn workers(media: Media) -> usize {
+fn workers(mode: Mode, media: Media) -> usize {
     match media {
+        // Copies in place do not wait for each other as much as renaming does.
+        Media::Solid if mode == Mode::Copy => 12,
         Media::Solid => 8,
         Media::Network => 4,
         Media::Spinning | Media::Unknown => 1,

@@ -1,12 +1,13 @@
 use std::path::Path;
 
-use fm_engine::ops::{Facts, OpError};
+use fm_engine::ops::{Facts, Kind, OpError};
 use windows::Wdk::Storage::FileSystem::{
     FILE_EA_INFORMATION, FileEaInformation, NtQueryInformationFile,
 };
 use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Storage::FileSystem::{
-    CREATE_NEW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_READ_ATTRIBUTES,
+    CREATE_NEW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
+    FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
     FileStreamInfo, GetFileInformationByHandleEx, ReadFile, WriteFile,
 };
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
@@ -25,13 +26,61 @@ const LARGEST: u64 = 1024 * 1024;
 /// longer than all the rest. Here the source is open already and the copy stays open until
 /// it has its real name.
 pub(crate) fn copy(source: &File, facts: &Facts, temp: &Path) -> Result<Option<File>, OpError> {
-    if facts.size > LARGEST || !is_simple(facts.attributes) || !has_only_content(source) {
+    if !is_small_and_plain(source, facts) {
         return Ok(None);
     }
     let content = read_all(source, facts.size)?;
+    let copy = create(temp, SHARE_ALL)?;
+    fill(&copy, source, &content, temp)?;
+    Ok(Some(copy))
+}
+
+/// Copies such a file right to its real name.
+///
+/// Renaming a new file makes Windows and its virus scanner look at it once more, and that
+/// takes longer than all the rest. So the copy has its name at once, but is marked to be
+/// erased until it is complete: nobody else can open it, and Windows erases it when this
+/// fails or when the program ends in any way.
+pub(crate) fn copy_in_place(from: &Path, to: &Path) -> Result<Option<Facts>, OpError> {
+    let share = FILE_SHARE_READ | FILE_SHARE_DELETE;
+    let source = File::open(from, FILE_GENERIC_READ.0, share)?;
+    let facts = source.facts()?;
+    if facts.kind != Kind::File || !is_small_and_plain(&source, &facts) {
+        return Ok(None);
+    }
+    let content = read_all(&source, facts.size)?;
+    let copy = create(to, share)?;
+    if let Err(error) = keep(&copy, false) {
+        // What cannot be marked must not stay there, empty as it is.
+        copy.erase()?;
+        return Err(op_error(error));
+    }
+    fill(&copy, &source, &content, to)?;
+    let written = copy.facts()?;
+    if written.size != facts.size {
+        return Err(OpError::Changed);
+    }
+    keep(&copy, true).map_err(op_error)?;
+    Ok(Some(written))
+}
+
+/// Says whether a file stays when nobody has it open any more.
+fn keep(file: &File, stays: bool) -> windows::core::Result<()> {
+    file.write(&FILE_DISPOSITION_INFO { DeleteFile: !stays })
+}
+
+fn is_small_and_plain(source: &File, facts: &Facts) -> bool {
+    facts.size <= LARGEST && is_simple(facts.attributes) && has_only_content(source)
+}
+
+fn create(path: &Path, share: FILE_SHARE_MODE) -> Result<File, OpError> {
     let access = GENERIC_WRITE.0 | DELETE.0 | FILE_READ_ATTRIBUTES.0;
-    let copy = File::open_with(temp, access, SHARE_ALL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL)?;
-    write_all(&copy, &content, temp)?;
+    File::open_with(path, access, share, CREATE_NEW, FILE_ATTRIBUTE_NORMAL)
+}
+
+/// Writes the content, the times and the attributes.
+fn fill(copy: &File, source: &File, content: &[u8], path: &Path) -> Result<(), OpError> {
+    write_all(copy, content, path)?;
     let info: FILE_BASIC_INFO = source.read().map_err(op_error)?;
     copy.write(&FILE_BASIC_INFO {
         CreationTime: info.CreationTime,
@@ -43,8 +92,7 @@ pub(crate) fn copy(source: &File, facts: &Facts, temp: &Path) -> Result<Option<F
         },
         ..Default::default()
     })
-    .map_err(|error| path_error(error, temp))?;
-    Ok(Some(copy))
+    .map_err(|error| path_error(error, path))
 }
 
 /// Not compressed, encrypted, sparse, kept online or anything else that needs care.
@@ -154,7 +202,7 @@ mod tests {
         FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED,
         FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY,
         FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_ATTRIBUTE_SPARSE_FILE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_ATTRIBUTE_SPARSE_FILE, FILE_GENERIC_WRITE,
     };
 
     use super::*;

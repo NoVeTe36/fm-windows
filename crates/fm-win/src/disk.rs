@@ -31,6 +31,7 @@ use crate::copy::copy;
 use crate::drives::query_bus;
 use crate::file::{File, Info, facts, file_id, is_unknown, op_error, path_error, wide};
 use crate::list::{bytes, no_dialogs, read};
+use crate::small;
 
 pub(crate) const SHARE_ALL: FILE_SHARE_MODE =
     FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0);
@@ -194,6 +195,11 @@ impl Disk for WindowsDisk {
     ) -> Result<Box<dyn Copied>, OpError> {
         begin();
         copy(from, temp, on)
+    }
+
+    fn copy_in_place(&self, from: &Path, to: &Path) -> Result<Option<Facts>, OpError> {
+        begin();
+        small::copy_in_place(from, to)
     }
 
     fn make_folder(&self, path: &Path) -> Result<(), OpError> {

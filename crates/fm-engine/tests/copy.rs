@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use fm_engine::ops::{Control, OpError, Question, Reply, Request, Summary, run};
+use fm_engine::ops::{Control, Media, OpError, Question, Reply, Request, Summary, run};
 use fm_testkit::{FakeDisk, FakePerson, Fault};
 
 fn paths(paths: &[&str]) -> Vec<PathBuf> {
@@ -93,12 +93,24 @@ fn a_tree_arrives_whole_beside_what_was_there() {
     assert_eq!(summary.added, paths(&added));
 }
 
+/// The same drives, which also copy right to the real name.
+fn tree_in_place() -> FakeDisk {
+    let disk = tree();
+    disk.allow_in_place();
+    disk
+}
+
 #[test]
 fn every_single_failure_leaves_the_files_whole() {
+    fail_everywhere(tree);
+    fail_everywhere(tree_in_place);
+}
+
+fn fail_everywhere(tree: fn() -> FakeDisk) {
     let undisturbed = tree();
     copy_safely(&undisturbed, &TOP, r"D:\to");
     let calls = undisturbed.calls().len();
-    assert!(calls > 60, "{calls}");
+    assert!(calls > 50, "{calls}");
     let whole = on(&undisturbed, "D:");
     let source = on(&tree(), "C:");
     let before = on(&tree(), "D:");
@@ -144,6 +156,11 @@ fn every_single_failure_leaves_the_files_whole() {
 
 #[test]
 fn trying_again_after_a_full_drive_finishes_the_job() {
+    retry_everywhere(tree);
+    retry_everywhere(tree_in_place);
+}
+
+fn retry_everywhere(tree: fn() -> FakeDisk) {
     let undisturbed = tree();
     copy_safely(&undisturbed, &TOP, r"D:\to");
     for n in 1..=undisturbed.calls().len() {
@@ -172,6 +189,94 @@ fn a_file_that_appears_late_is_not_overwritten() {
         [r"D:\to\a (2).txt = new", r"D:\to\a.txt = late"]
     );
     assert_eq!(summary.added, paths(&[r"D:\to\a (2).txt"]));
+}
+
+#[test]
+fn small_files_go_right_to_their_name() {
+    let disk = tree_in_place();
+    let (summary, asked) = copy_safely(&disk, &TOP, r"D:\to");
+    let usual = tree();
+    let (usual_summary, usual_asked) = copy_safely(&usual, &TOP, r"D:\to");
+    assert_eq!(disk.tree(), usual.tree());
+    assert_eq!(summary.added, usual_summary.added);
+    assert_eq!(asked.len(), usual_asked.len());
+    // Only the link still needs another name first.
+    let renames = |disk: &FakeDisk| {
+        let calls = disk.calls();
+        calls
+            .iter()
+            .filter(|call| call.starts_with("rename"))
+            .count()
+    };
+    assert_eq!((renames(&disk), renames(&usual)), (1, 8));
+}
+
+#[test]
+fn only_a_plain_copy_goes_right_to_its_name() {
+    // On a drive that can be pulled out, to replace something, and for a move, which
+    // erases the original.
+    for case in 0..3 {
+        let disk = FakeDisk::new();
+        disk.allow_in_place();
+        disk.file(r"C:\a", "new");
+        disk.folder(r"D:\to");
+        let mut request = copy(&[r"C:\a"], r"D:\to");
+        match case {
+            0 => disk.set_volume("D:", |volume| volume.media = Media::Unknown),
+            1 => disk.file(r"D:\to\a", "old"),
+            _ => {
+                request = Request::Move {
+                    items: paths(&[r"C:\a"]),
+                    to: r"D:\to".into(),
+                }
+            }
+        }
+        let person = FakePerson::new(|_| Reply::Replace);
+        run(&request, &disk, &disk, &person, &Control::default());
+        assert_eq!(on(&disk, "D:"), [r"D:\to\a = new"]);
+        let is_in_place = |call: &String| call.starts_with("copy_in_place");
+        assert!(!disk.calls().iter().any(is_in_place), "{case}");
+    }
+}
+
+#[test]
+fn files_of_one_name_wait_for_each_other() {
+    for seed in 0..200 {
+        let disk = FakeDisk::new();
+        disk.allow_in_place();
+        for folder in ["a", "b", "c", "d"] {
+            disk.file(&format!(r"C:\{folder}\same"), folder);
+        }
+        disk.folder(r"D:\to");
+        disk.set_volume("C:", |volume| volume.media = Media::Solid);
+        disk.shake(seed);
+        let items = [r"C:\a\same", r"C:\b\SAME", r"C:\c\same", r"C:\d\same"];
+        let (summary, asked) = copy_safely(&disk, &items, r"D:\to");
+        assert_eq!(summary.failed, [], "{seed}");
+        assert_eq!(asked, [], "{seed}");
+        let tree = on(&disk, "D:");
+        for content in ["a", "b", "c", "d"] {
+            let end = format!(" = {content}");
+            let copies = tree.iter().filter(|line| line.ends_with(&end));
+            assert_eq!(copies.count(), 1, "{seed}: {tree:?}");
+        }
+    }
+}
+
+#[test]
+fn a_late_file_is_not_overwritten_in_place_either() {
+    let disk = FakeDisk::new();
+    disk.allow_in_place();
+    disk.file(r"C:\a.txt", "new");
+    disk.folder(r"D:\to");
+    let late = disk.clone();
+    disk.before("copy_in_place", move || late.file(r"D:\to\a.txt", "late"));
+    let (_, asked) = copy_safely(&disk, &[r"C:\a.txt"], r"D:\to");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(
+        on(&disk, "D:"),
+        [r"D:\to\a (2).txt = new", r"D:\to\a.txt = late"]
+    );
 }
 
 #[test]
