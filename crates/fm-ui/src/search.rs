@@ -10,7 +10,7 @@ use gpui::{
     SharedString, Styled, Task, Window, div, prelude::*, px,
 };
 
-use crate::browser::{Browser, Notice};
+use crate::browser::{Browser, Notice, Row};
 use crate::browser_view::{BrowserView, FindBelow, Part};
 use crate::text;
 use crate::text_input::{Changed, TextInput};
@@ -37,7 +37,7 @@ pub struct Left {
     filter: SharedString,
     seen_from: usize,
     seen_offset: Pixels,
-    seen: Vec<Vec<u16>>,
+    seen: Vec<Row>,
 }
 
 impl BrowserView {

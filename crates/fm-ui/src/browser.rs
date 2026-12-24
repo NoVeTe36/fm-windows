@@ -36,6 +36,13 @@ pub struct Services {
 /// fall between the two, but a list must not wait for that.
 const WATCH_FIRST: Duration = Duration::from_millis(200);
 
+/// A name and the folder it is in, if it is in one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    folder: Option<PathBuf>,
+    name: Vec<u16>,
+}
+
 /// How long new files may take to show up in the list and still be chosen there.
 const ARRIVAL: Duration = Duration::from_secs(5);
 
@@ -182,6 +189,7 @@ struct Rows {
 
 /// Files that will show up soon.
 struct Awaited {
+    folder: PathBuf,
     names: HashSet<Vec<u16>>,
     until: Instant,
     /// None of them is there yet, so what was chosen before still is.
@@ -307,6 +315,27 @@ impl Browser {
         let ix = *self.shown.visible.order.get(position)?;
         let folder = self.shown.table.folder(ix).map(Path::to_owned);
         Some(folder.map_or(Location::Drives, Location::Folder))
+    }
+
+    fn folder_of(&self, position: usize) -> Option<&Path> {
+        let ix = *self.shown.visible.order.get(position)?;
+        self.shown.table.folder(ix)
+    }
+
+    /// What tells the entry from all others, now and after the list changed.
+    pub fn row(&self, position: usize) -> Option<Row> {
+        Some(Row {
+            folder: self.folder_of(position).map(Path::to_owned),
+            name: self.entry(position)?.name().to_vec(),
+        })
+    }
+
+    pub fn position_of(&self, row: &Row) -> Option<usize> {
+        (0..self.len()).find(|&position| {
+            self.entry(position)
+                .is_some_and(|entry| entry.name() == row.name)
+                && self.folder_of(position) == row.folder.as_deref()
+        })
     }
 
     /// What the entry stands for.
@@ -451,7 +480,9 @@ impl Browser {
     /// Shows the thing with this name in its folder.
     pub fn go_to_file(&mut self, folder: Location, name: Vec<u16>, cx: &mut Context<Self>) {
         if folder == *self.location() {
-            self.choose_names(HashSet::from([name]), cx);
+            if let Location::Folder(folder) = folder {
+                self.choose_names(folder, HashSet::from([name]), cx);
+            }
             return;
         }
         self.history.visit(folder);
@@ -638,12 +669,19 @@ impl Browser {
         self.picks
     }
 
-    /// Chooses these names instead of what is chosen now, some perhaps only once they show up.
-    pub fn choose_names(&mut self, names: HashSet<Vec<u16>>, cx: &mut Context<Self>) {
+    /// Chooses these names in `folder` instead of what is chosen now, some perhaps only once
+    /// they show up.
+    pub fn choose_names(
+        &mut self,
+        folder: PathBuf,
+        names: HashSet<Vec<u16>>,
+        cx: &mut Context<Self>,
+    ) {
         if names.is_empty() {
             return;
         }
         self.awaited = Some(Awaited {
+            folder,
             names,
             until: cx.background_executor().now() + ARRIVAL,
             is_first: true,
@@ -660,8 +698,11 @@ impl Browser {
         };
         let found: Vec<_> = (0..self.len())
             .filter(|&position| {
-                self.entry(position)
-                    .is_some_and(|entry| awaited.names.remove(entry.name()))
+                // Results can have the same name in many folders.
+                self.folder_of(position) == Some(&awaited.folder)
+                    && self
+                        .entry(position)
+                        .is_some_and(|entry| awaited.names.remove(entry.name()))
             })
             .collect();
         if !found.is_empty() {

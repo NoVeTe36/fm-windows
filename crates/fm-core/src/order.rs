@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 
 use crate::{EntryTable, Filter, Found};
 
@@ -54,10 +55,18 @@ pub fn sorted(
     names: &dyn Collation,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Vec<u32>> {
-    sorted_by(table, sort, names, &|_| 0, cancelled)
+    sorted_by(
+        table,
+        sort,
+        names,
+        &|_| 0,
+        &|_, _| Ordering::Equal,
+        cancelled,
+    )
 }
 
-/// Like [`sorted`], for entries from many folders.
+/// Like [`sorted`], for entries from many folders. Those of the same name are ordered by their
+/// folder, so that they are in the same place when the same is found once more.
 pub fn sorted_found(
     found: &Found,
     sort: Sort,
@@ -73,11 +82,13 @@ pub fn sorted_found(
         let number = found.folder_number(ix)?;
         ranks.get(number as usize).copied()
     };
+    let path = |ix| found.folder(ix).map(Path::as_os_str);
     sorted_by(
         found.table(),
         sort,
         names,
         &|ix| rank(ix).unwrap_or(0),
+        &|a, b| path(a).cmp(&path(b)),
         cancelled,
     )
 }
@@ -117,6 +128,7 @@ fn sorted_by(
     sort: Sort,
     names: &dyn Collation,
     folder: &dyn Fn(u32) -> u64,
+    of_same_name: &dyn Fn(u32, u32) -> Ordering,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Vec<u32>> {
     let mut keys = Keys {
@@ -177,6 +189,7 @@ fn sorted_by(
             .cmp(&b.is_file)
             .then(by_value)
             .then_with(|| keys.of(a.ix).cmp(keys.of(b.ix)))
+            .then_with(|| of_same_name(a.ix, b.ix))
             .then(a.ix.cmp(&b.ix))
     });
     if cancelled() {
@@ -330,6 +343,18 @@ mod tests {
             let order = sorted_found(&found, Sort { by, descending }, &ByUnit, &|| false).unwrap();
             assert_eq!(names(found.table(), &order), expected);
         }
+    }
+
+    #[test]
+    fn the_same_name_is_ordered_by_folder() {
+        let mut found = Found::default();
+        for folder in [r"C:\c", r"C:\a", r"C:\b"] {
+            let number = found.add_folder(folder.into()).unwrap();
+            let table = table(&[("same", 0, 0, 0)]);
+            found.push(number, table.get(0).unwrap().raw()).unwrap();
+        }
+        let order = sorted_found(&found, Sort::default(), &ByUnit, &|| false);
+        assert_eq!(order, Some(vec![1, 2, 0]));
     }
 
     #[test]

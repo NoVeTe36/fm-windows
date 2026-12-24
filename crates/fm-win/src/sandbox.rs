@@ -7,13 +7,13 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
 use std::time::Duration;
 
 use fm_engine::{PreviewError, Stop};
-use windows::Win32::Foundation::{
-    HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation, WAIT_TIMEOUT,
-};
+use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
 use windows::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
@@ -32,7 +32,7 @@ use windows::Win32::System::Threading::{
     LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
     PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
-    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    TerminateProcess, UpdateProcThreadAttribute,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -59,34 +59,47 @@ pub(crate) fn run(
 ) -> Result<Vec<u8>, PreviewError> {
     let (their_input, to_them) = pipe(End::Read).map_err(error)?;
     let (from_them, their_output) = pipe(End::Write).map_err(error)?;
-    let job = Arc::new(Job::new().map_err(error)?);
-    let process = start(program, arguments, &their_input, &their_output, &job).map_err(error)?;
+    let job = Job::new().map_err(error)?;
+    start(program, arguments, &their_input, &their_output, &job).map_err(error)?;
     // Now only the program holds these ends, so its own end is the end of the pipes.
     drop((their_input, their_output));
 
-    let ended = Arc::clone(&job);
-    stop.on_stop(Box::new(move || ended.end()));
+    // `stop` comes from the thread of the window, which leaves everything else to `watch`.
+    let (tell, told) = mpsc::channel();
+    let stopped = tell.clone();
+    stop.on_stop(Box::new(move || {
+        let _ = stopped.send(());
+    }));
     let mut output = Vec::new();
-    let is_late = std::thread::scope(|scope| {
-        scope.spawn(move || {
+    let job = &job;
+    let is_late = thread::scope(|scope| {
+        let thread = || thread::Builder::new().name("picture".to_owned());
+        let watch = thread().spawn_scoped(scope, move || {
+            let answer = told.recv_timeout(time);
+            job.end();
+            answer == Err(RecvTimeoutError::Timeout)
+        });
+        let write = thread().spawn_scoped(scope, move || {
             // It may well end without having read all of it.
             let _ = std::fs::File::from(to_them).write_all(input);
         });
-        let watch = scope.spawn(|| {
-            let time = u32::try_from(time.as_millis()).unwrap_or(u32::MAX - 1);
-            // SAFETY: The handle is open.
-            let waited = unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), time) };
-            job.end();
-            waited == WAIT_TIMEOUT
-        });
+        let watch = watch
+            .and_then(|watch| write.map(|_| watch))
+            .map_err(|error| {
+                // Without it, one of the threads that did start could wait for ever.
+                job.end();
+                let _ = tell.send(());
+                PreviewError::Other {
+                    code: error.raw_os_error().unwrap_or_default().cast_unsigned(),
+                }
+            })?;
         let mut from_them = std::fs::File::from(from_them).take(most as u64);
-        let read = from_them.read_to_end(&mut output);
-        if read.is_err() || output.len() == most {
-            // It would wait for somebody to read the rest.
-            job.end();
-        }
-        watch.join().unwrap_or(true)
-    });
+        // An error leaves less than expected, which the caller notices.
+        let _ = from_them.read_to_end(&mut output);
+        // That was all, or more than it may write.
+        let _ = tell.send(());
+        Ok(watch.join().unwrap_or(true))
+    })?;
     if stop.is_stopped() {
         Err(PreviewError::Stopped)
     } else if is_late {
@@ -185,11 +198,20 @@ struct Identity(PSID);
 
 impl Identity {
     fn new() -> windows::core::Result<Self> {
+        /// Whether the profile is known to be there. Making it once more would disturb a
+        /// program that is being started with it right then.
+        static IS_MADE: Mutex<bool> = Mutex::new(false);
+        let mut is_made = IS_MADE.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: The string is a constant.
+        let derive = || unsafe { DeriveAppContainerSidFromAppContainerName(NAME) };
+        if *is_made {
+            return derive().map(Self);
+        }
         // SAFETY: The strings are constants.
         let made = unsafe { CreateAppContainerProfile(NAME, NAME, NAME, None) };
         // Nearly always it is there already.
-        // SAFETY: The string is a constant.
-        let sid = made.or_else(|_| unsafe { DeriveAppContainerSidFromAppContainerName(NAME) })?;
+        let sid = made.or_else(|_| derive())?;
+        *is_made = true;
         Ok(Self(sid))
     }
 }
@@ -256,7 +278,7 @@ fn start(
     input: &OwnedHandle,
     output: &OwnedHandle,
     job: &Job,
-) -> windows::core::Result<OwnedHandle> {
+) -> windows::core::Result<()> {
     let identity = Identity::new()?;
     let capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: identity.0,
@@ -337,7 +359,7 @@ fn start(
     }
     // SAFETY: The handle is open. This lets the one thread go for the first time.
     unsafe { ResumeThread(HANDLE(thread.as_raw_handle())) };
-    Ok(process)
+    Ok(())
 }
 
 /// Nothing that says who the person is or what else runs here.

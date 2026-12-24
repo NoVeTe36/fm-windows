@@ -14,7 +14,7 @@ use gpui::{
     uniform_list,
 };
 
-use crate::browser::{Browser, BrowserEvent, Notice, Services, Status};
+use crate::browser::{Browser, BrowserEvent, Notice, Row, Services, Status};
 use crate::icon_cache::IconCache;
 use crate::search::Searching;
 use crate::text;
@@ -226,7 +226,7 @@ pub struct BrowserView {
     /// Where the rows on screen begin, and their names.
     pub(crate) seen_from: usize,
     pub(crate) seen_offset: Pixels,
-    pub(crate) seen: Vec<Vec<u16>>,
+    pub(crate) seen: Vec<Row>,
     typed: TypeAhead,
     /// A Backspace that goes back, unless a letter comes first.
     going_back: Option<Task<()>>,
@@ -461,14 +461,7 @@ impl BrowserView {
             .iter()
             .take(TRIES)
             .enumerate()
-            .find_map(|(ix, name)| {
-                let now = (0..browser.len()).find(|&position| {
-                    browser
-                        .entry(position)
-                        .is_some_and(|entry| entry.name() == name)
-                })?;
-                Some((ix, now))
-            });
+            .find_map(|(ix, row)| Some((ix, browser.position_of(row)?)));
         if let Some((ix, now)) = found {
             let before = self.seen_from + ix;
             offset.y -= px((now as f32 - before as f32) * ROW_HEIGHT);
@@ -481,7 +474,7 @@ impl BrowserView {
 
     /// Puts another list in the place of this one, `offset` down from its top. Gives back how far
     /// down the list was before.
-    pub(crate) fn scroll_to(&mut self, from: usize, offset: Pixels, seen: Vec<Vec<u16>>) -> Pixels {
+    pub(crate) fn scroll_to(&mut self, from: usize, offset: Pixels, seen: Vec<Row>) -> Pixels {
         let handle = self.scroll.0.borrow().base_handle.clone();
         let mut place = handle.offset();
         let before = std::mem::replace(&mut place.y, offset);
@@ -772,12 +765,14 @@ impl BrowserView {
                 } else {
                     self.stop_naming();
                 }
-                let added = summary.added.iter();
-                let names: HashSet<_> = added
-                    .map(|path| Location::Folder(path.clone()).name())
-                    .collect();
-                self.browser
-                    .update(cx, |browser, cx| browser.choose_names(names, cx));
+                if let [path] = summary.added.as_slice()
+                    && let Some(folder) = path.parent()
+                {
+                    let names = HashSet::from([Location::Folder(path.clone()).name()]);
+                    self.browser.update(cx, |browser, cx| {
+                        browser.choose_names(folder.to_owned(), names, cx);
+                    });
+                }
             }
             Some(error) => naming.problem = Some(text::op_error(error)),
         }
@@ -1195,7 +1190,7 @@ impl BrowserView {
                 this.seen_offset = this.scroll.0.borrow().base_handle.offset().y;
                 this.seen = range
                     .clone()
-                    .filter_map(|position| Some(browser.entry(position)?.name().to_vec()))
+                    .filter_map(|position| browser.row(position))
                     .collect();
                 let keys: Vec<_> = range
                     .clone()
@@ -1820,10 +1815,7 @@ mod tests {
         });
         test.view.update(test.cx, |_, cx| cx.notify());
         test.ready();
-        assert_eq!(
-            test.read(|view, _| view.seen.first().cloned()),
-            Some("f0500".encode_utf16().collect())
-        );
+        assert!(test.read(|view, cx| view.seen.first() == view.browser.read(cx).row(500).as_ref()));
 
         names.splice(0..0, ["a", "b", "c"].map(str::to_owned));
         names.retain(|name| name != "f0500");

@@ -68,12 +68,19 @@ impl About {
             symbol: symbol(&entry),
             path,
             raw_name: entry.name().to_vec(),
-            icon: icon_key(&folder, &entry),
+            icon: general_icon(&folder, &entry),
             folder,
             version: (entry.modified(), entry.size(), entry.attributes()),
             readable,
         })
     }
+}
+
+/// An icon inside a file is a picture like any other, so here it stays unread. The kind of file
+/// has one too.
+fn general_icon(folder: &Location, entry: &Entry<'_>) -> IconKey {
+    let icon = icon_key(folder, entry);
+    icon.general().unwrap_or(icon)
 }
 
 fn facts(browser: &Browser, entry: &Entry<'_>) -> String {

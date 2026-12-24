@@ -37,6 +37,8 @@ làm app hay tiến trình phụ treo.
 
 - WebP và HEIF cần gói của Microsoft Store, và gói đó không chạy được trong vùng cô lập trên máy đã thử. App chỉ hiện thông tin
   của file. Không giải mã chúng ở ngoài vùng cô lập.
+- Khung xem trước hiện icon chung của loại file, không lấy icon nằm trong file `.exe` hay `.ico`, vì đó cũng là
+  ảnh từ bất cứ đâu. Danh sách file vẫn đọc icon nhỏ trong các file đó bằng Windows, như từ kế hoạch 3.
 - App nhận ra ảnh và văn bản theo nội dung, không theo phần mở rộng.
 - File chỉ có trên đám mây, liên kết và thư mục không bị đọc.
 - Windows ghi một thư mục và một khóa registry tên `fm.preview` cho AppContainer. Chúng trống, và vẫn còn đó

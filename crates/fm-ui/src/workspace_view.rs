@@ -607,7 +607,7 @@ impl WorkspaceView {
         let browser = view.read(cx).browser.clone();
         browser.update(cx, |browser, cx| {
             if browser.picks() == at.picks {
-                browser.choose_names(names, cx);
+                browser.choose_names(at.folder, names, cx);
             }
         });
     }
@@ -2480,6 +2480,56 @@ mod tests {
         test.idle();
         let tree = test.disk.tree().join("\n");
         assert!(tree.contains(r"C:\a\new"), "{tree}");
+    }
+
+    #[gpui::test]
+    fn a_renamed_result_is_not_mistaken_for_another(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set(r"C:\a", Answer::names(&["report"]));
+        test.source.set(r"C:\b", Answer::names(&["report old"]));
+        test.disk.file(r"C:\a\report", "first");
+        test.disk.file(r"C:\b\report old", "second");
+        test.search("report");
+        assert_eq!(test.shown(), ["report", "report old"]);
+        test.source.set(r"C:\b", Answer::names(&["report"]));
+        test.keys("end f2 ctrl-a");
+        test.cx.simulate_input("report");
+        test.keys("enter");
+        test.idle();
+        test.until("the renamed file", |workspace, cx| {
+            browser(workspace, cx).chosen() == [PathBuf::from(r"C:\b\report")]
+        });
+    }
+
+    #[gpui::test]
+    fn results_of_the_same_name_keep_their_place(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let folders: Vec<_> = (100..400).map(|ix| format!("{ix}\\")).collect();
+        let names: Vec<_> = folders.iter().map(String::as_str).collect();
+        test.source.set(r"C:\", Answer::names(&names));
+        for folder in &folders {
+            let folder = format!(r"C:\{}", folder.trim_end_matches('\\'));
+            test.source.set(folder, Answer::names(&["index"]));
+        }
+        test.search("index");
+        assert_eq!(test.shown().len(), 300);
+        test.keys("home end");
+        let first = |test: &mut Test<'_>| {
+            test.workspace.read_with(test.cx, |workspace, cx| {
+                workspace.active_view().read(cx).first_row_for_tests()
+            })
+        };
+        let before = first(&mut test);
+        assert!(before > 100, "{before}");
+        // One more, to see that the new results are there.
+        test.source
+            .set(r"C:\100", Answer::names(&["index", "index 2"]));
+        test.workspace
+            .update(test.cx, |workspace, cx| workspace.search_again(cx));
+        test.until("the new results", |workspace, cx| {
+            browser(workspace, cx).len() == 301
+        });
+        assert_eq!(first(&mut test), before);
     }
 
     #[gpui::test]
