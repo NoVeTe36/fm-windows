@@ -161,6 +161,32 @@ fn a_copy_is_like_its_source() {
 }
 
 #[test]
+fn a_small_and_a_large_copy_keep_the_same() {
+    let folder = TempFolder::new("sizes");
+    for (name, size) in [("empty", 0), ("small", 5000), ("large", 3 * 1024 * 1024)] {
+        let from = folder.join(name);
+        fs::write(&from, vec![7; size]).unwrap();
+        cmd(&["attrib", "+h", "+s", "+r", from.to_str().unwrap()]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let to = folder.join(&format!("{name}-copy"));
+        let mut bytes = 0;
+        let copied = DISK.copy(&from, &to, &mut |more| {
+            bytes += more;
+            ControlFlow::Continue(())
+        });
+        let mut copied = copied.unwrap();
+        copied.flush().unwrap();
+        drop(copied);
+        assert_eq!(bytes, size as u64, "{name}");
+        assert!(fs::read(&to).unwrap() == vec![7; size], "{name}");
+        let (from, to) = (fs::metadata(from).unwrap(), fs::metadata(to).unwrap());
+        assert_eq!(from.file_attributes(), to.file_attributes(), "{name}");
+        assert_eq!(from.last_write_time(), to.last_write_time(), "{name}");
+        assert_eq!(from.creation_time(), to.creation_time(), "{name}");
+    }
+}
+
+#[test]
 fn a_copy_never_overwrites() {
     let folder = TempFolder::new("no-overwrite");
     let from = folder.file("from", "new");

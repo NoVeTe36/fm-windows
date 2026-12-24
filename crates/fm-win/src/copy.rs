@@ -16,8 +16,9 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{FSCTL_GET_REPARSE_POINT, FSCTL_SET_REPARSE_POINT};
 
-use crate::disk::{KEPT_ATTRIBUTES, WindowsDisk, put};
+use crate::disk::{KEPT_ATTRIBUTES, SHARE_ALL, WindowsDisk, put};
 use crate::file::{File, op_error, path_error, wide};
+use crate::small;
 
 type OnBytes<'a> = dyn FnMut(u64) -> ControlFlow<()> + 'a;
 
@@ -34,23 +35,22 @@ pub(crate) fn copy(
         FILE_SHARE_READ | FILE_SHARE_DELETE,
     )?;
     let source_facts = source.facts()?;
-    match source_facts.kind {
-        Kind::File => copy_file(from, temp, source_facts.size, on)?,
-        Kind::Link => copy_link(&source, &source_facts, temp)?,
+    let copy = match source_facts.kind {
+        Kind::File => match small::copy(&source, &source_facts, temp)? {
+            Some(copy) => {
+                if on(source_facts.size).is_break() {
+                    return Err(OpError::Stopped);
+                }
+                copy
+            }
+            None => copy_by_name(from, temp, &source, &source_facts, on)?,
+        },
+        Kind::Link => {
+            copy_link(&source, &source_facts, temp)?;
+            open_copy(temp)?
+        }
         Kind::Folder => return Err(OpError::Changed),
-    }
-    // Windows copied what had the name. Someone may have put another file there.
-    if !source_facts.is_still(&WindowsDisk.facts(from)?) {
-        return Err(OpError::Changed);
-    }
-    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    let access = DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
-    // Opening a new file takes long, since programs that look for viruses do it first. So
-    // this serves until the copy has its real name.
-    let copy = File::open(temp, access.0, share)?;
-    if source_facts.kind == Kind::File {
-        keep_creation_time(&source, &copy)?;
-    }
+    };
     Ok(Box::new(WindowsCopied {
         from: from.to_owned(),
         temp: temp.to_owned(),
@@ -59,6 +59,30 @@ pub(crate) fn copy(
         copy_facts: copy.facts()?,
         copy,
     }))
+}
+
+/// Lets Windows copy a file, with everything that is stored beside its content.
+fn copy_by_name(
+    from: &Path,
+    temp: &Path,
+    source: &File,
+    source_facts: &Facts,
+    on: &mut OnBytes<'_>,
+) -> Result<File, OpError> {
+    copy_file(from, temp, source_facts.size, on)?;
+    // Windows copied what had the name. Someone may have put another file there.
+    if !source_facts.is_still(&WindowsDisk.facts(from)?) {
+        return Err(OpError::Changed);
+    }
+    let copy = open_copy(temp)?;
+    keep_creation_time(source, &copy)?;
+    Ok(copy)
+}
+
+/// Opens a finished copy until it has its real name.
+fn open_copy(temp: &Path) -> Result<File, OpError> {
+    let access = DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+    File::open(temp, access.0, SHARE_ALL)
 }
 
 /// Windows copies all times but the one when the file was made.

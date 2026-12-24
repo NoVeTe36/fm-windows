@@ -32,7 +32,7 @@ use crate::drives::query_bus;
 use crate::file::{File, Info, facts, file_id, is_unknown, op_error, path_error, wide};
 use crate::list::{bytes, no_dialogs, read};
 
-const SHARE_ALL: FILE_SHARE_MODE =
+pub(crate) const SHARE_ALL: FILE_SHARE_MODE =
     FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0);
 
 /// Room for a few hundred entries. Windows needs it aligned to 8 bytes, hence `u64`.
