@@ -32,8 +32,13 @@ impl Drop for TempFolder {
     }
 }
 
+/// Pictures are not decoded here, so there is no helper.
+fn source() -> WindowsPreview {
+    WindowsPreview::new(PathBuf::new())
+}
+
 fn read(path: &std::path::Path, limit: u64) -> Result<Vec<u8>, PreviewError> {
-    WindowsPreview.read(path, limit, &Stop::default())
+    source().read(path, limit, &Stop::default())
 }
 
 #[test]
@@ -47,7 +52,7 @@ fn only_the_start_is_read() {
 
     let stop = Stop::default();
     stop.stop();
-    let stopped = WindowsPreview.read(&file, 10, &stop);
+    let stopped = source().read(&file, 10, &stop);
     assert_eq!(stopped, Err(PreviewError::Stopped));
     let missing = read(&folder.0.join("missing"), 10);
     assert_eq!(missing, Err(PreviewError::NotFound));
@@ -117,9 +122,9 @@ fn files_that_windows_compressed_are_read() {
 
 #[test]
 fn text_in_the_code_page_of_the_system() {
-    assert_eq!(WindowsPreview.system_text(b"abc").as_deref(), Some("abc"));
-    assert_eq!(WindowsPreview.system_text(b"").as_deref(), Some(""));
+    assert_eq!(source().system_text(b"abc").as_deref(), Some("abc"));
+    assert_eq!(source().system_text(b"").as_deref(), Some(""));
     // All of the usual pages have something for these.
-    let text = WindowsPreview.system_text(b"caf\xe9 x").unwrap();
+    let text = source().system_text(b"caf\xe9 x").unwrap();
     assert!(text.starts_with("caf"), "{text}");
 }

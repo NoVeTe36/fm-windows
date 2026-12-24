@@ -1,7 +1,7 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use fm_engine::ops::{Kind, OpError};
-use fm_engine::{PreviewError, PreviewSource, Stop, ui_thread};
+use fm_engine::{Picture, PreviewError, PreviewSource, Stop, ui_thread};
 use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
@@ -12,6 +12,7 @@ use windows::Win32::Storage::FileSystem::{
 use crate::disk::SHARE_ALL;
 use crate::file::{File, op_error};
 use crate::list::no_dialogs;
+use crate::picture::decode_apart;
 
 const BLOCK: usize = 64 * 1024;
 
@@ -21,8 +22,18 @@ const ONLINE: u32 = FILE_ATTRIBUTE_OFFLINE.0
     | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
 
 /// Reads real files. Others can write, rename and erase them meanwhile.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WindowsPreview;
+#[derive(Clone, Debug)]
+pub struct WindowsPreview {
+    helper: PathBuf,
+}
+
+impl WindowsPreview {
+    /// `helper` is the program that is started for each picture, with [`crate::DECODE_PICTURE`] as
+    /// its first argument. It has to call [`crate::decode_picture`] then.
+    pub fn new(helper: PathBuf) -> Self {
+        Self { helper }
+    }
+}
 
 impl PreviewSource for WindowsPreview {
     fn read(&self, path: &Path, limit: u64, stop: &Stop) -> Result<Vec<u8>, PreviewError> {
@@ -43,6 +54,16 @@ impl PreviewSource for WindowsPreview {
         let len = unsafe { MultiByteToWideChar(CP_ACP, flags, bytes, Some(&mut units)) };
         let units = units.get(..usize::try_from(len).ok()?)?;
         (!units.is_empty()).then(|| String::from_utf16_lossy(units))
+    }
+
+    fn picture(
+        &self,
+        bytes: Vec<u8>,
+        within: (u32, u32),
+        stop: &Stop,
+    ) -> Result<Picture, PreviewError> {
+        ui_thread::assert_not_here();
+        decode_apart(&self.helper, &bytes, within, stop)
     }
 }
 

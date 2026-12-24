@@ -15,11 +15,18 @@ use fm_engine::ops::Jobs;
 use fm_engine::{Finder, Lister, Watcher, ui_thread};
 use fm_ui::Services;
 use fm_win::{
-    LocalDates, ShellIcons, ShellOpener, ShellRecycleBin, WindowsClipboard, WindowsCollation,
-    WindowsDisk, WindowsSource, WindowsWatch, show_error,
+    DECODE_PICTURE, LocalDates, ShellIcons, ShellOpener, ShellRecycleBin, WindowsClipboard,
+    WindowsCollation, WindowsDisk, WindowsSource, WindowsWatch, decode_picture, show_error,
 };
 
 fn main() -> ExitCode {
+    // This program starts itself once more for each picture. Then it does only that.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == DECODE_PICTURE)
+    {
+        return decode_picture();
+    }
     ui_thread::mark();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
