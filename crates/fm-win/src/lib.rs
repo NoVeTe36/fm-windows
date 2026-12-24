@@ -2,8 +2,11 @@
 
 mod collation;
 mod com;
+mod copy;
 mod dates;
+mod disk;
 mod drives;
+mod file;
 mod icons;
 mod list;
 mod message;
@@ -13,6 +16,7 @@ mod watch;
 
 pub use collation::WindowsCollation;
 pub use dates::LocalDates;
+pub use disk::WindowsDisk;
 pub use icons::ShellIcons;
 pub use list::WindowsSource;
 pub use message::show_error;

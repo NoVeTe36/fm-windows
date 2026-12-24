@@ -418,7 +418,7 @@ impl Work<'_> {
 
     /// Moves something on its drive. Gives it back if that needs a copy after all.
     fn rename_step(&self, step: Step, place: &Place) -> Option<Step> {
-        let outcome = self.patiently_named(&step);
+        let outcome = self.patiently_named(&step, false);
         match outcome {
             Ok(Named::At(path)) => {
                 self.finish(&step, path);
@@ -440,15 +440,20 @@ impl Work<'_> {
         }
     }
 
-    /// Renames the thing itself into its new place.
-    fn patiently_named(&self, step: &Step) -> Result<Named, Halt> {
+    /// Renames the thing itself into its new place. `is_listed` says that its facts come
+    /// from the listing of a folder.
+    fn patiently_named(&self, step: &Step, is_listed: bool) -> Result<Named, Halt> {
         let mut way = step.way;
+        let mut facts = step.facts;
+        if is_listed {
+            facts = self.patiently(&step.from, || self.look_again(step))?;
+        }
         loop {
             let seen = self.retries.load(Ordering::Acquire);
             if self.control.go_on().is_break() {
                 return Err(OpError::Stopped.into());
             }
-            match self.settle(&step.from, &step.facts, step, &mut way) {
+            match self.settle(&step.from, &facts, step, &mut way) {
                 Err(Halt::Failed(error)) if error.stops_everything() => {
                     if !self.is_worth_another_try(&step.from, error, seen) {
                         return Err(OpError::Stopped.into());
@@ -582,7 +587,7 @@ impl Work<'_> {
     fn enter(&self, mode: Mode, step: &Step) -> Result<Option<Folder>, Halt> {
         let (to, is_new) = match mode {
             Mode::Erase => (PathBuf::new(), false),
-            Mode::Rename => match self.patiently_named(step)? {
+            Mode::Rename => match self.patiently_named(step, true)? {
                 Named::At(path) => {
                     self.finish(step, path);
                     return Ok(None);
@@ -669,15 +674,37 @@ impl Work<'_> {
         }
     }
 
+    /// What a file is by now. The listing of a folder can lag behind, for example for a
+    /// file with a second name, so only the number of the file has to be the same.
+    fn look_again(&self, step: &Step) -> Result<Facts, OpError> {
+        let now = self.disk.facts(&step.from)?;
+        let is_same = match (step.facts.id, now.id) {
+            (Some(id), Some(now_id)) => id == now_id && step.facts.kind == now.kind,
+            _ => step.facts.is_still(&now),
+        };
+        if is_same {
+            Ok(now)
+        } else {
+            Err(OpError::Changed)
+        }
+    }
+
+    fn erase_file(&self, step: &Step) -> Result<(), OpError> {
+        match self.disk.remove(&step.from, &step.facts) {
+            Err(OpError::Changed) => self.disk.remove(&step.from, &self.look_again(step)?),
+            other => other,
+        }
+    }
+
     // One file or link.
 
     fn file(&self, mode: Mode, step: Step, volume: &Volume) {
         let outcome = match mode {
             Mode::Erase => self
-                .patiently(&step.from, || self.disk.remove(&step.from, &step.facts))
+                .patiently(&step.from, || self.erase_file(&step))
                 .map(|()| PathBuf::new())
                 .map_err(Halt::from),
-            Mode::Rename => match self.patiently_named(&step) {
+            Mode::Rename => match self.patiently_named(&step, true) {
                 Ok(Named::At(path)) => Ok(path),
                 // Only folders merge.
                 Ok(Named::Merge(_)) => Err(OpError::Changed.into()),

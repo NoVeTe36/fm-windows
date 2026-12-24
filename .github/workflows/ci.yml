@@ -21,6 +21,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --features fm-app/bench -- -D warnings
+      - run: ./scripts/test-volumes.ps1
       - run: cargo test --locked
 
   window:

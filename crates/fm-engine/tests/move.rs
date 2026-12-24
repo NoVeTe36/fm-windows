@@ -252,6 +252,17 @@ fn a_move_on_the_same_drive_copies_nothing() {
 }
 
 #[test]
+fn a_listing_that_lags_behind_does_not_matter() {
+    for to in PLACES {
+        let disk = tree(to);
+        disk.list_late();
+        let (_, asked) = move_safely(&disk, &TOP, to);
+        assert_eq!(disk.tree(), arrived(to));
+        assert_eq!(asked.len(), 3, "{asked:?}");
+    }
+}
+
+#[test]
 fn a_drive_without_numbers_moves_too() {
     for to in PLACES {
         let disk = tree(to);

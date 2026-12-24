@@ -155,7 +155,7 @@ fn list_folder(
     }
 }
 
-fn bytes(buffer: &[u64]) -> &[u8] {
+pub(crate) fn bytes(buffer: &[u64]) -> &[u8] {
     // SAFETY: Any `u64` is eight valid bytes, and the slice covers exactly the same memory
     // for the same lifetime.
     unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), size_of_val(buffer)) }
@@ -218,7 +218,7 @@ fn parse(buffer: &[u8]) -> Result<EntryTable, TableFull> {
     Ok(table)
 }
 
-fn read<const N: usize>(entry: &[u8], offset: usize) -> Option<[u8; N]> {
+pub(crate) fn read<const N: usize>(entry: &[u8], offset: usize) -> Option<[u8; N]> {
     entry.get(offset..)?.first_chunk().copied()
 }
 

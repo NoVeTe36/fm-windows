@@ -162,7 +162,7 @@ fn bus(letter: char) -> Option<STORAGE_BUS_TYPE> {
     answer
 }
 
-fn query_bus(device: HANDLE) -> Option<STORAGE_BUS_TYPE> {
+pub(crate) fn query_bus(device: HANDLE) -> Option<STORAGE_BUS_TYPE> {
     // The default asks for the description of the device.
     let query = STORAGE_PROPERTY_QUERY::default();
     let mut answer = STORAGE_DEVICE_DESCRIPTOR::default();

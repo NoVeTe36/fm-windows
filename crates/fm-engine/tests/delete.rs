@@ -202,3 +202,15 @@ fn a_stop_leaves_the_rest() {
     assert!(summary.is_cancelled);
     assert_eq!(disk.tree(), [r"C:\b = content"]);
 }
+
+#[test]
+fn a_listing_that_lags_behind_does_not_matter() {
+    let disk = FakeDisk::new();
+    disk.file(r"C:\folder\a", "content");
+    disk.list_late();
+    let person = FakePerson::new(|_| Reply::Erase);
+    let request = erase(&[r"C:\folder"]);
+    let summary = run(&request, &disk, &disk, &person, &Control::default());
+    assert_eq!(summary.failed, []);
+    assert_eq!(disk.tree(), <[&str; 0]>::default());
+}

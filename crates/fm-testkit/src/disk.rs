@@ -41,6 +41,7 @@ struct State {
     is_gone: bool,
     cuts_copies: bool,
     is_unplugged: bool,
+    lists_late: bool,
     shaken: Option<u64>,
     locked: Vec<u128>,
     recycled: Vec<PathBuf>,
@@ -111,6 +112,12 @@ impl FakeDisk {
     /// Every call fails with [`OpError::Disconnected`] while the drives are unplugged.
     pub fn unplug(&self, is_unplugged: bool) {
         self.with(|state| state.is_unplugged = is_unplugged);
+    }
+
+    /// From now on listings tell another time than the files themselves, as Windows does for
+    /// a file with two names.
+    pub fn list_late(&self) {
+        self.with(|state| state.lists_late = true);
     }
 
     /// Lets threads come in another order for each `seed`.
@@ -473,7 +480,11 @@ impl Disk for FakeDisk {
             let folder = state.follow(folder)?;
             let children = state.nodes.iter().filter(|(_, node)| node.parent == folder);
             Ok(children
-                .map(|(id, node)| (OsString::from(&node.name), state.facts(*id)))
+                .map(|(id, node)| {
+                    let mut facts = state.facts(*id);
+                    facts.modified -= i64::from(state.lists_late);
+                    (OsString::from(&node.name), facts)
+                })
                 .collect())
         })?;
         for (name, facts) in children {
