@@ -235,7 +235,10 @@ impl Browser {
 
     /// The paths of the chosen rows, which are all on screen or a scroll away. Empty in the
     /// list of drives, where there is nothing to copy or delete.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for copying, moving and deleting"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "for copying, moving and deleting")
+    )]
     pub fn chosen(&self) -> Vec<PathBuf> {
         let at = self.location();
         if *at == Location::Drives {

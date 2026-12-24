@@ -14,6 +14,10 @@ use fm_engine::{
     Change, DirSource, FolderWatch, IconKey, IconPixels, IconSource, ListError, Stop, WatchError,
 };
 
+mod disk;
+
+pub use disk::{FakeDisk, FakePerson, Fault};
+
 const FOLDER: u32 = 0x10;
 
 /// What a made-up folder answers.

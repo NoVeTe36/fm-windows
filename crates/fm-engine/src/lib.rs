@@ -7,6 +7,7 @@
 
 mod icons;
 mod lister;
+pub mod ops;
 mod source;
 mod stop;
 pub mod ui_thread;
