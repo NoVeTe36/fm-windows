@@ -27,7 +27,10 @@ i5-11300H, SSD NVMe, Defender đang bật, 10.000 file 4 KB, trung vị:
 | `robocopy /MT:16` | 2,2 đến 2,3 s |
 | Bản 898a7ee: Windows chép vào tên tạm, rồi đổi tên | 6,9 s |
 | App tự đọc và ghi vào tên tạm, rồi đổi tên | 6,3 s |
-| App ghi thẳng vào tên thật, 12 luồng | @@NEW@@ |
+| App ghi thẳng vào tên thật, 12 luồng | 3,1 s |
+
+Cách mới nhanh gấp 2,2 lần bản đầu, nhưng vẫn mất 1,40 và 1,47 lần thời gian của robocopy trong hai lần đo, nên
+**chưa đạt ngưỡng 1,20**. Lượt chậm cũng chưa đều: p95 là 4,4 và 5,4 s, của robocopy là 2,9 và 2,6 s. Chưa rõ vì sao.
 
 Phần chậm là bước đổi tên: nó khiến Windows và Defender xem lại từng file. Người dùng đã chọn ghi thẳng vào tên
 thật, nhưng chỉ với file nhỏ ở ổ trong máy. Cách này dùng khi đủ các điều sau, còn lại vẫn dùng tên tạm:
