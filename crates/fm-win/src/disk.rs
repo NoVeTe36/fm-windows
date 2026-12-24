@@ -29,7 +29,7 @@ use windows::core::HSTRING;
 
 use crate::copy::copy;
 use crate::drives::query_bus;
-use crate::file::{File, Info, facts, file_id, is_unknown, op_error, wide};
+use crate::file::{File, Info, facts, file_id, is_unknown, op_error, path_error, wide};
 use crate::list::{bytes, no_dialogs, read};
 
 const SHARE_ALL: FILE_SHARE_MODE =
@@ -76,16 +76,18 @@ impl Disk for WindowsDisk {
     fn children(
         &self,
         folder: &Path,
+        expected: &Facts,
         each: &mut dyn FnMut(OsString, Facts) -> ControlFlow<()>,
     ) -> Result<(), OpError> {
         begin();
-        // The folder itself, so nothing is entered that became a link meanwhile.
+        // The folder itself, so nothing is entered that became a link or another folder.
         let open = File::open(
             folder,
             FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0,
             SHARE_ALL,
         )?;
-        if open.facts()?.kind != Kind::Folder {
+        let facts = open.facts()?;
+        if facts.kind != Kind::Folder || !expected.is_still(&facts) {
             return Err(OpError::Changed);
         }
         let mut buffer = vec![0_u64; BUFFER_LEN];
@@ -130,10 +132,12 @@ impl Disk for WindowsDisk {
         let name = HSTRING::from_wide(name.split(|unit| *unit == 0).next().unwrap_or_default());
         let mut path = wide(folder)?.to_os_string();
         let mut free = 0;
-        path.push("\\");
+        if !path.as_encoded_bytes().ends_with(b"\\") {
+            path.push("\\");
+        }
         // SAFETY: The path is null-terminated, and `free` is valid during the call.
         unsafe { GetDiskFreeSpaceExW(&HSTRING::from(path), Some(&raw mut free), None, None) }
-            .map_err(op_error)?;
+            .map_err(|error| path_error(error, folder))?;
         Ok(Volume {
             id: open.id().map_or(u64::from(serial), |id| id.volume),
             free,
@@ -148,12 +152,12 @@ impl Disk for WindowsDisk {
 
     fn has_extra_streams(&self, path: &Path) -> Result<bool, OpError> {
         begin();
-        let path = wide(path)?;
+        let name = wide(path)?;
         let mut stream = WIN32_FIND_STREAM_DATA::default();
         // SAFETY: The path is null-terminated, and `stream` has the type for this level.
         let found = unsafe {
             FindFirstStreamW(
-                &path,
+                &name,
                 FindStreamInfoStandard,
                 (&raw mut stream).cast(),
                 None,
@@ -164,7 +168,7 @@ impl Disk for WindowsDisk {
             Err(error) if error == ERROR_HANDLE_EOF.into() || is_unknown(&error) => {
                 return Ok(false);
             }
-            Err(error) => return Err(op_error(error)),
+            Err(error) => return Err(path_error(error, path)),
         };
         let result = loop {
             if is_extra(&stream.cStreamName) {
@@ -195,7 +199,7 @@ impl Disk for WindowsDisk {
     fn make_folder(&self, path: &Path) -> Result<(), OpError> {
         begin();
         // SAFETY: The path is null-terminated and outlives the call.
-        unsafe { CreateDirectoryW(&wide(path)?, None) }.map_err(op_error)
+        unsafe { CreateDirectoryW(&wide(path)?, None) }.map_err(|error| path_error(error, path))
     }
 
     fn finish_folder(&self, from: &Path, to: &Path) -> Result<(), OpError> {
@@ -228,7 +232,7 @@ impl Disk for WindowsDisk {
         }
         let new = wide(to)?;
         let IfThere::Replace(theirs) = there else {
-            return rename(&file, &new, false, 0).map_err(op_error);
+            return rename(&file, &new, false, 0).map_err(|error| path_error(error, to));
         };
         // Nobody can write to the old file while it is compared and replaced.
         let old = File::open(to, FILE_GENERIC_READ.0, FILE_SHARE_READ | FILE_SHARE_DELETE);
@@ -245,9 +249,9 @@ impl Disk for WindowsDisk {
             Err(error) if is_unknown(&error) => {
                 // This kind of drive replaces only what nobody has open.
                 drop(old);
-                rename(&file, &new, false, REPLACE).map_err(op_error)
+                rename(&file, &new, false, REPLACE).map_err(|error| path_error(error, to))
             }
-            renamed => renamed.map_err(op_error),
+            renamed => renamed.map_err(|error| path_error(error, to)),
         }
     }
 

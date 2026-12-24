@@ -116,7 +116,11 @@ fn the_shell_gets_exactly_the_named_file() {
     let folder = TempFolder::new("exact");
     let plain = folder.file("a", "without");
     let dot = folder.file("a.", "with a dot");
-    assert_eq!(recycle(&[dot]), [Recycled::WouldErase]);
+    let verbatim = PathBuf::from(format!(r"\\?\{}", dot.display()));
+    assert_eq!(
+        recycle(&[dot, verbatim]),
+        [Recycled::WouldErase, Recycled::WouldErase]
+    );
     assert_eq!(folder.names(), ["a", "a."]);
     assert_eq!(recycle(std::slice::from_ref(&plain)), [Recycled::Done]);
     assert_eq!(folder.names(), ["a."]);
@@ -263,13 +267,16 @@ fn what_does_not_fit_is_not_erased() {
     fs::write(&large, vec![7; 5 * MB]).unwrap();
     let inside = folder.0.join("folder");
     fs::create_dir(&inside).unwrap();
-    fs::write(inside.join("large"), vec![7; 5 * MB]).unwrap();
+    // Each of them would fit alone.
+    for name in ["a", "b", "c", "d"] {
+        fs::write(inside.join(name), vec![7; MB / 2]).unwrap();
+    }
     let small = folder.file("small", "content");
 
     let became = recycle(&[large.clone(), small.clone(), inside.clone()]);
     assert_eq!(folder.names(), ["folder", "large"], "{became:?}");
     assert_eq!(fs::metadata(&large).unwrap().len(), 5 * MB as u64);
-    assert!(inside.join("large").exists());
+    assert_eq!(fs::read_dir(&inside).unwrap().count(), 4);
     assert_eq!(
         became,
         [Recycled::WouldErase, Recycled::Done, Recycled::WouldErase]

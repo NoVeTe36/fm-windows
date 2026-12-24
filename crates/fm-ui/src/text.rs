@@ -421,8 +421,8 @@ pub fn question(question: &Question, date: impl Fn(i64) -> String) -> Prompt {
         Question::LosesStreams { item } => (
             format!("Chuyển {} sẽ làm mất dữ liệu đi kèm", name(item)),
             vec![
-                "Ổ đích không giữ được thông tin mà chương trình lưu kèm file. Nội dung chính \
-                 của file vẫn đủ"
+                "Bản ở nơi đến không giữ được thông tin mà chương trình lưu kèm. Nội dung chính \
+                 vẫn đủ"
                     .to_owned(),
                 item.display().to_string(),
             ],

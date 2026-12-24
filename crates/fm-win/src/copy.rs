@@ -17,7 +17,7 @@ use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{FSCTL_GET_REPARSE_POINT, FSCTL_SET_REPARSE_POINT};
 
 use crate::disk::WindowsDisk;
-use crate::file::{File, op_error, wide};
+use crate::file::{File, op_error, path_error, wide};
 
 type OnBytes<'a> = dyn FnMut(u64) -> ControlFlow<()> + 'a;
 
@@ -155,7 +155,7 @@ impl Watch<'_> {
 }
 
 fn copy_file(from: &Path, temp: &Path, size: u64, on: &mut OnBytes<'_>) -> Result<(), OpError> {
-    let (from, temp) = (wide(from)?, wide(temp)?);
+    let (source, target) = (wide(from)?, wide(temp)?);
     // Shortens the life of the closure's own borrows to that of `watch`.
     let mut on = |bytes| on(bytes);
     let mut watch = Watch {
@@ -173,11 +173,12 @@ fn copy_file(from: &Path, temp: &Path, size: u64, on: &mut OnBytes<'_>) -> Resul
     };
     // SAFETY: The paths are null-terminated. They, `parameters` and `watch` outlive the
     // call, and nothing else uses `watch` during it.
-    let copied = unsafe { CopyFile2(&from, &temp, Some(&raw const parameters)) };
+    let copied = unsafe { CopyFile2(&source, &target, Some(&raw const parameters)) };
     if watch.is_stopped {
         return Err(OpError::Stopped);
     }
-    copied.map_err(op_error)?;
+    // The source was open just now, so it is the other drive that can be gone.
+    copied.map_err(|error| path_error(error, temp))?;
     if watch.counted < size && watch.reached(size).is_break() {
         return Err(OpError::Stopped);
     }

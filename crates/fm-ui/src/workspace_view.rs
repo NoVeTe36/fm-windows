@@ -1960,10 +1960,15 @@ mod tests {
         let mut test = Test::new(cx);
         let gate = Gate::default();
         let wait = gate.clone();
-        test.disk.before("recycle", move || wait.pass());
+        test.disk.before("copy", move || wait.pass());
         assert!(!test.is_ticking());
         test.go(r"C:\a");
-        test.keys("home delete");
+        test.keys("home ctrl-c");
+        test.idle();
+        test.keys("ctrl-v");
+        test.until("the job", |workspace, cx| {
+            workspace.jobs.read(cx).running() == 1
+        });
         assert!(test.is_ticking());
         test.press("tab");
         test.press("enter");
@@ -1986,6 +1991,28 @@ mod tests {
         test.cx.executor().advance_clock(Duration::from_secs(1));
         test.cx.run_until_parked();
         assert!(!test.is_ticking());
+    }
+
+    /// Windows would go on, whatever the button says.
+    #[gpui::test]
+    fn a_recycle_job_can_only_be_stopped(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let gate = Gate::default();
+        let wait = gate.clone();
+        test.disk.before("recycle", move || wait.pass());
+        test.go(r"C:\a");
+        test.keys("home delete");
+        // The first button that the keyboard comes to.
+        test.press("tab");
+        test.press("enter");
+        let is_stopped = |workspace: &WorkspaceView, cx: &App| {
+            let jobs = workspace.jobs.read(cx);
+            jobs.iter()
+                .all(|job| job.control.is_stopped() && !job.control.is_paused())
+        };
+        assert!(test.workspace.read_with(test.cx, is_stopped));
+        gate.allow(1);
+        test.idle();
     }
 
     #[gpui::test]

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::hash::{BuildHasher, RandomState};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -116,6 +116,8 @@ pub fn run(
         summary: Mutex::default(),
         answers: Mutex::default(),
         retries: AtomicU64::new(0),
+        arrived: Mutex::default(),
+        hasher: RandomState::new(),
     };
     match request {
         Request::Copy { items, to } => work.transfer(items, to, false),
@@ -215,6 +217,10 @@ struct Work<'a> {
     answers: Mutex<HashMap<Sort, Reply>>,
     /// How often the person said to try again after everything had come to a halt.
     retries: AtomicU64,
+    /// Stands for every file that this job put in its new place. A hash is enough: to take
+    /// another file for one of them only keeps both.
+    arrived: Mutex<HashSet<u64>>,
+    hasher: RandomState,
 }
 
 /// Hands files to other threads, or handles them right here.
@@ -229,9 +235,22 @@ impl Work<'_> {
         self.answers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn arrived(&self) -> MutexGuard<'_, HashSet<u64>> {
+        self.arrived.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The same for the same file, by its number or else by its path.
+    fn mark(&self, facts: &Facts, path: &Path) -> u64 {
+        match facts.id {
+            Some(id) => self.hasher.hash_one(id),
+            None => self.hasher.hash_one(plain(path)),
+        }
+    }
+
     fn fail(&self, item: &Path, to: Option<&Path>, error: OpError) {
         let mut summary = self.summary();
-        if error == OpError::Stopped {
+        // Only the person stops a job. Whatever else ended early is a failure.
+        if error == OpError::Stopped && self.control.is_stopped() {
             summary.is_cancelled = true;
         } else {
             summary.failed.push(Failure {
@@ -469,9 +488,9 @@ impl Work<'_> {
         self.control.set_counting(true);
         let mut needed = 0u64;
         let mut folders = Vec::new();
-        let mut take = |path: PathBuf, facts: &Facts, folders: &mut Vec<PathBuf>| {
+        let mut take = |path: PathBuf, facts: &Facts, folders: &mut Vec<(PathBuf, Facts)>| {
             if facts.kind == Kind::Folder {
-                folders.push(path);
+                folders.push((path, *facts));
             } else {
                 self.control.expect(facts.size);
                 needed = needed.saturating_add(facts.size);
@@ -480,9 +499,9 @@ impl Work<'_> {
         for step in steps {
             take(step.from.clone(), &step.facts, &mut folders);
         }
-        while let Some(folder) = folders.pop() {
+        while let Some((folder, facts)) = folders.pop() {
             // What cannot be read is reported when its turn comes.
-            let _ = self.disk.children(&folder, &mut |name, facts| {
+            let _ = self.disk.children(&folder, &facts, &mut |name, facts| {
                 take(child_path(&folder, &name), &facts, &mut folders);
                 self.control.go_on()
             });
@@ -552,10 +571,11 @@ impl Work<'_> {
             let mut inside = Vec::new();
             let listed = self.patiently(&step.from, || {
                 inside.clear();
-                self.disk.children(&step.from, &mut |name, facts| {
-                    inside.push((name, facts));
-                    self.control.go_on()
-                })
+                self.disk
+                    .children(&step.from, &step.facts, &mut |name, facts| {
+                        inside.push((name, facts));
+                        self.control.go_on()
+                    })
             });
             if let Err(error) = listed {
                 folder.is_whole.store(false, Ordering::Relaxed);
@@ -595,6 +615,10 @@ impl Work<'_> {
                 Named::Merge(path) => (path, false),
             },
             Mode::Copy | Mode::CopyAndRemove => {
+                // Only the streams of files are copied with them.
+                if self.will_lose_streams(step, mode == Mode::CopyAndRemove)? {
+                    self.summary().lost_streams += 1;
+                }
                 let mut way = step.way;
                 loop {
                     let target = step.target(way);
@@ -721,17 +745,11 @@ impl Work<'_> {
         self.leave(mode, step.parent);
     }
 
-    fn copy_file(&self, step: &Step, is_move: bool, volume: &Volume) -> Result<PathBuf, Halt> {
-        if step.facts.size > volume.largest_file {
-            return Err(OpError::TooLarge.into());
-        }
-        let is_file = step.facts.kind == Kind::File;
-        let mut loses_streams = false;
-        if is_file && !volume.keeps_streams {
-            loses_streams =
-                self.patiently(&step.from, || self.disk.has_extra_streams(&step.from))?;
-        }
-        if loses_streams && is_move {
+    /// Whether the copy will lack what is stored beside the content. A move asks about that,
+    /// since the original goes.
+    fn will_lose_streams(&self, step: &Step, is_move: bool) -> Result<bool, Halt> {
+        let has_streams = self.patiently(&step.from, || self.disk.has_extra_streams(&step.from))?;
+        if has_streams && is_move {
             let item = step.from.clone();
             match self.ask(Question::LosesStreams { item }) {
                 Reply::GoOn => {}
@@ -739,6 +757,16 @@ impl Work<'_> {
                 _ => return Err(Halt::Skip),
             }
         }
+        Ok(has_streams)
+    }
+
+    fn copy_file(&self, step: &Step, is_move: bool, volume: &Volume) -> Result<PathBuf, Halt> {
+        if step.facts.size > volume.largest_file {
+            return Err(OpError::TooLarge.into());
+        }
+        let is_file = step.facts.kind == Kind::File;
+        let loses_streams =
+            is_file && !volume.keeps_streams && self.will_lose_streams(step, is_move)?;
         let mut way = step.way;
         if !step.is_alone && matches!(way, Way::Fresh) {
             // Asks before a long copy and not after it.
@@ -832,7 +860,9 @@ impl Work<'_> {
         let removed = copied.remove_source().or_else(|error| {
             if error.stops_everything() {
                 // The drive may come back, with the file as it was.
-                self.patiently(&step.from, || self.disk.remove(&step.from, &source))
+                let removed = self.patiently(&step.from, || self.disk.remove(&step.from, &source));
+                // The person gave up on the drive, and still has to know what stayed there.
+                removed.map_err(|now| if now == OpError::Stopped { error } else { now })
             } else {
                 Err(error)
             }
@@ -872,7 +902,12 @@ impl Work<'_> {
                 Way::Into => return Ok(Named::Merge(target)),
             };
             match self.disk.rename(at, facts, &target, there) {
-                Ok(()) => return Ok(Named::At(target)),
+                Ok(()) => {
+                    if facts.kind != Kind::Folder {
+                        self.arrived().insert(self.mark(facts, &target));
+                    }
+                    return Ok(Named::At(target));
+                }
                 Err(OpError::Exists) => {}
                 Err(OpError::Changed) if matches!(way, Way::Over(_)) && tries < TRIES => tries += 1,
                 Err(error) => return Err(error.into()),
@@ -897,6 +932,14 @@ impl Work<'_> {
             Err(OpError::NotFound) => return Ok(Next::Way(Way::Fresh)),
             Err(error) => return Err(error.into()),
         };
+        if theirs.kind != Kind::Folder && self.arrived().contains(&self.mark(&theirs, &to)) {
+            // What the person says about files that were there before is not about this one,
+            // whose original may be gone already.
+            return match self.answers().get(&Sort::Files) {
+                Some(Reply::Skip) => Err(Halt::Skip),
+                _ => Ok(Next::Way(Way::Beside(2))),
+            };
+        }
         let reply = self.ask(Question::SameName {
             from: step.from.clone(),
             ours: step.facts,
@@ -1107,8 +1150,12 @@ impl Place {
 }
 
 fn is_same_path(a: &Path, b: &Path) -> bool {
-    let plain = |path: &Path| path.as_os_str().to_string_lossy().to_lowercase();
     plain(a) == plain(b)
+}
+
+/// The path without upper case, which most drives do not tell apart.
+fn plain(path: &Path) -> String {
+    path.as_os_str().to_string_lossy().to_lowercase()
 }
 
 /// How many files a drive handles well at the same time.

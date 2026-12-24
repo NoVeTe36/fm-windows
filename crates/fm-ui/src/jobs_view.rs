@@ -101,7 +101,7 @@ impl JobList {
         ];
         if !is_stopping {
             // The same button, so that it keeps the keyboard.
-            parts.push(if is_paused {
+            let pause = if is_paused {
                 self.act("pause", job, text::RESUME, cx, |this, id, cx| {
                     this.set_paused(id, false, cx);
                 })
@@ -109,7 +109,10 @@ impl JobList {
                 self.act("pause", job, text::PAUSE, cx, |this, id, cx| {
                     this.set_paused(id, true, cx);
                 })
-            });
+            };
+            if job.can_pause() {
+                parts.push(pause);
+            }
             parts.push(self.act("stop", job, text::STOP, cx, Self::stop));
         }
         parts

@@ -1384,6 +1384,7 @@ dependencies = [
  "async-channel",
  "fm-core",
  "fm-testkit",
+ "futures-lite",
  "thiserror 2.0.21",
 ]
 

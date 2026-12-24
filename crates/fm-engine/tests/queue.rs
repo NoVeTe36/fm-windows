@@ -371,6 +371,13 @@ fn a_dropped_window_cancels() {
     wait_until("the job is over", || control.is_stopped());
     assert_eq!(disk.tree(), before);
 
+    // Gone with a question that it never took.
+    let (control, heard) = jobs.start(copy(&[r"C:\a"], r"D:\"));
+    wait_until("the question", || !heard.is_empty());
+    drop(heard);
+    wait_until("the job is over", || control.is_stopped());
+    assert_eq!(disk.tree(), before);
+
     // Gone while the question is open.
     let (control, heard) = jobs.start(copy(&[r"C:\a"], r"D:\"));
     drop(question(&heard));

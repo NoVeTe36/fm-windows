@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use fm_engine::ops::{Control, OpError, Question, Reply, Request, Summary, run};
+use fm_engine::ops::{Answer, Ask, Control, OpError, Question, Reply, Request, Summary, run};
 use fm_testkit::{FakeDisk, FakePerson, Fault};
 
 fn paths(paths: &[&str]) -> Vec<PathBuf> {
@@ -399,4 +399,81 @@ fn renaming_and_new_folders_never_replace() {
         disk.tree(),
         [r"C:\A = content of a", r"C:\b = content of b", r"C:\c\"]
     );
+}
+
+/// Says once for all to replace.
+struct ReplaceAll;
+
+impl Ask for ReplaceAll {
+    fn ask(&self, _: Question) -> Answer {
+        Answer {
+            reply: Reply::Replace,
+            for_all: true,
+        }
+    }
+}
+
+#[test]
+fn what_just_arrived_is_not_replaced() {
+    // By number, and by path where there are no numbers.
+    for has_ids in [true, false] {
+        for to in PLACES {
+            let disk = FakeDisk::new();
+            if !has_ids {
+                disk.give_no_ids("C:");
+                disk.give_no_ids("D:");
+            }
+            disk.file(r"C:\q", "new q");
+            disk.file(r"C:\x\a.txt", "from x");
+            disk.file(r"C:\y\A.txt", "from y");
+            disk.file(&format!(r"{to}\q"), "old q");
+            let items = [r"C:\q", r"C:\x\a.txt", r"C:\y\A.txt"];
+            let control = Control::default();
+            let summary = run(&request(&items, to), &disk, &disk, &ReplaceAll, &control);
+            assert_eq!(summary.failed, []);
+            let tree = disk.tree();
+            for content in ["new q", "from x", "from y"] {
+                let is_there = |line: &String| line.starts_with(to) && line.ends_with(content);
+                assert!(tree.iter().any(is_there), "{content}: {tree:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_folder_with_streams_is_asked_about() {
+    for reply in [Reply::Skip, Reply::GoOn] {
+        let disk = FakeDisk::new();
+        disk.file(r"C:\from\inner\a", "content");
+        disk.add_stream(r"C:\from\inner");
+        disk.folder(r"D:\to");
+        let person = FakePerson::new(move |_| reply);
+        let request = request(&[r"C:\from"], r"D:\to");
+        let summary = run(&request, &disk, &disk, &person, &Control::default());
+        let item = r"C:\from\inner".into();
+        assert_eq!(person.asked(), [Question::LosesStreams { item }]);
+        if reply == Reply::Skip {
+            assert_eq!(summary.skipped, 1);
+            assert_eq!(disk.tree(), [r"C:\from\inner\a = content", r"D:\to\from\"]);
+        } else {
+            assert_eq!(summary.lost_streams, 1);
+            assert_eq!(disk.tree(), [r"D:\to\from\inner\a = content"]);
+        }
+    }
+}
+
+#[test]
+fn a_source_on_a_drive_that_stays_away_is_told() {
+    let disk = FakeDisk::new();
+    disk.file(r"C:\a", "content");
+    disk.folder(r"D:\to");
+    let lost = disk.clone();
+    disk.before("remove_source", move || lost.unplug(true));
+    let person = FakePerson::new(|_| Reply::Cancel);
+    let request = request(&[r"C:\a"], r"D:\to");
+    let summary = run(&request, &disk, &disk, &person, &Control::default());
+    disk.unplug(false);
+    assert_eq!(disk.tree(), [r"C:\a = content", r"D:\to\a = content"]);
+    assert_eq!(summary.failed.len(), 1, "{summary:?}");
+    assert_eq!(summary.failed[0].error, OpError::Disconnected);
 }

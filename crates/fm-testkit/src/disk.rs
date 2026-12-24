@@ -473,11 +473,15 @@ impl Disk for FakeDisk {
     fn children(
         &self,
         folder: &Path,
+        expected: &Facts,
         each: &mut dyn FnMut(OsString, Facts) -> ControlFlow<()>,
     ) -> Outcome<()> {
         self.call("children", folder)?;
         let children: Vec<_> = self.with(|state| {
-            let folder = state.follow(folder)?;
+            let folder = state.find(folder)?;
+            if !expected.is_still(&state.facts(folder)) {
+                return Err(OpError::Changed);
+            }
             let children = state.nodes.iter().filter(|(_, node)| node.parent == folder);
             Ok(children
                 .map(|(id, node)| {

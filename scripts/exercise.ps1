@@ -2,6 +2,9 @@
 # CI has no GPU: the times show that measuring works, not how fast the program is.
 param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$BenchExe, [Parameter(Mandatory)][string]$FmBench)
 $ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true') {
+    throw 'This presses keys such as Delete in whatever window has them, and is only for the build machine on GitHub.'
+}
 Add-Type -AssemblyName System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 $all = [System.Windows.Automation.Condition]::TrueCondition
 $root = [System.Windows.Automation.AutomationElement]::RootElement

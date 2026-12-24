@@ -214,3 +214,21 @@ fn a_listing_that_lags_behind_does_not_matter() {
     assert_eq!(summary.failed, []);
     assert_eq!(disk.tree(), <[&str; 0]>::default());
 }
+
+#[test]
+fn a_folder_replaced_during_the_question_stays() {
+    let disk = FakeDisk::new();
+    disk.file(r"C:\folder\a", "content");
+    let other = disk.clone();
+    let person = FakePerson::new(move |_| {
+        other.take(r"C:\folder\a");
+        other.take(r"C:\folder");
+        other.file(r"C:\folder\b", "another file");
+        Reply::Erase
+    });
+    let request = erase(&[r"C:\folder"]);
+    let summary = run(&request, &disk, &disk, &person, &Control::default());
+    assert_eq!(summary.failed.len(), 1);
+    assert_eq!(summary.failed[0].error, OpError::Changed);
+    assert_eq!(disk.tree(), [r"C:\folder\b = another file"]);
+}

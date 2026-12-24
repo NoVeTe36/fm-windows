@@ -216,7 +216,8 @@ fn names_that_differ_only_in_case_clash() {
     disk.file(r"C:\from\a.txt", "small");
     disk.folder(r"D:\to");
     let (_, asked) = copy_safely(&disk, &[r"C:\from"], r"D:\to");
-    assert_eq!(asked.len(), 1);
+    // Both are new, so there is nothing to decide.
+    assert_eq!(asked, []);
     assert_eq!(
         on(&disk, "D:"),
         [r"D:\to\from\A.txt = large", r"D:\to\from\a (2).txt = small"]
@@ -375,4 +376,28 @@ fn the_failed_things_can_be_tried_again() {
     let undisturbed = tree();
     copy_safely(&undisturbed, &TOP, r"D:\to");
     assert_eq!(disk.tree(), undisturbed.tree());
+}
+
+#[test]
+fn only_the_person_stops_a_job() {
+    let disk = FakeDisk::new();
+    disk.file(r"C:\a", "content");
+    disk.file(r"C:\b", "content");
+    disk.folder(r"D:\to");
+    let person = FakePerson::new(|question| panic!("{question:?}"));
+    let request = copy(&[r"C:\a", r"C:\b"], r"D:\to");
+    let undisturbed = FakeDisk::new();
+    undisturbed.file(r"C:\a", "content");
+    undisturbed.file(r"C:\b", "content");
+    undisturbed.folder(r"D:\to");
+    let control = Control::default();
+    run(&request, &undisturbed, &undisturbed, &person, &control);
+    let calls = undisturbed.calls();
+    let n = calls.iter().position(|call| call == "copy half a").unwrap();
+    // Some driver gives up and calls that a stop.
+    disk.fail_at(n + 1, Fault::Error(OpError::Stopped));
+    let summary = run(&request, &disk, &disk, &person, &Control::default());
+    assert_eq!((summary.done, summary.is_cancelled), (1, false));
+    assert_eq!(summary.failed.len(), 1);
+    assert_eq!(summary.failed[0].item, PathBuf::from(r"C:\a"));
 }

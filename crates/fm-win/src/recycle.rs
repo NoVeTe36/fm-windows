@@ -155,7 +155,12 @@ fn can_ask_shell(item: &Path, remote: &mut HashMap<PathBuf, bool>) -> Result<boo
     let Some(parent) = item.parent() else {
         return Ok(false);
     };
-    if is_server || is_too_long || !survives_clean_up(item) {
+    // Written without the prefix, the shell would perhaps mean another file.
+    let units: Vec<u16> = item.as_os_str().encode_wide().collect();
+    let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
+    let plain = units.strip_prefix(prefix.as_slice()).unwrap_or(&units);
+    let plain = PathBuf::from(OsString::from_wide(plain));
+    if is_server || is_too_long || !survives_clean_up(&plain) {
         return Ok(false);
     }
     if let Some(is_remote) = remote.get(parent) {

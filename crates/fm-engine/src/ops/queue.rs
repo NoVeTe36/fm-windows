@@ -5,6 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use async_channel::{Receiver, Sender};
+use futures_lite::future;
 
 use super::ask::{Answer, Ask, Question, Reply};
 use super::control::Control;
@@ -111,7 +112,14 @@ impl Ask for Messenger {
             closed.close();
         }));
         let sent = self.events.try_send(JobEvent::Asks { question, reply });
-        let answer = sent.ok().and_then(|()| answer.recv_blocking().ok());
+        // A window that is gone leaves the question lying in the channel for ever.
+        let gone = async {
+            self.events.closed().await;
+            None
+        };
+        let answer = sent
+            .ok()
+            .and_then(|()| future::block_on(future::or(async { answer.recv().await.ok() }, gone)));
         answer.unwrap_or(Answer {
             reply: Reply::Cancel,
             for_all: false,

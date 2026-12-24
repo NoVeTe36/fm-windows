@@ -1,18 +1,18 @@
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Component, Path, Prefix};
 
 use fm_engine::ops::{Facts, FileId, Kind, OpError};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH,
-    ERROR_BAD_PATHNAME, ERROR_CANCELLED, ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED,
-    ERROR_DEVICE_REMOVED, ERROR_DIR_NOT_EMPTY, ERROR_DISK_FULL, ERROR_DISK_QUOTA_EXCEEDED,
-    ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_FILE_TOO_LARGE, ERROR_FILENAME_EXCED_RANGE,
+    ERROR_BAD_PATHNAME, ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED, ERROR_DEVICE_REMOVED,
+    ERROR_DIR_NOT_EMPTY, ERROR_DISK_FULL, ERROR_DISK_QUOTA_EXCEEDED, ERROR_FILE_EXISTS,
+    ERROR_FILE_INVALID, ERROR_FILE_NOT_FOUND, ERROR_FILE_TOO_LARGE, ERROR_FILENAME_EXCED_RANGE,
     ERROR_HANDLE_DISK_FULL, ERROR_HOST_UNREACHABLE, ERROR_INVALID_FUNCTION, ERROR_INVALID_NAME,
     ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_LOGON_FAILURE, ERROR_NETNAME_DELETED,
-    ERROR_NETWORK_UNREACHABLE, ERROR_NO_NET_OR_BAD_PATH, ERROR_NO_SUCH_DEVICE, ERROR_NOT_READY,
-    ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED, ERROR_PATH_NOT_FOUND,
-    ERROR_PRIVILEGE_NOT_HELD, ERROR_REQUEST_ABORTED, ERROR_SEM_TIMEOUT, ERROR_SHARING_VIOLATION,
+    ERROR_NETWORK_UNREACHABLE, ERROR_NO_MEDIA_IN_DRIVE, ERROR_NO_NET_OR_BAD_PATH,
+    ERROR_NO_SUCH_DEVICE, ERROR_NOT_READY, ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED,
+    ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_SEM_TIMEOUT, ERROR_SHARING_VIOLATION,
     ERROR_UNEXP_NET_ERR, ERROR_USER_MAPPED_FILE, HANDLE, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
@@ -24,8 +24,10 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
     FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_SHARE_MODE, FILE_STANDARD_INFO,
     FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo,
-    FileStandardInfo, GetFileInformationByHandleEx, OPEN_EXISTING, SetFileInformationByHandle,
+    FileStandardInfo, GetDriveTypeW, GetFileInformationByHandleEx, OPEN_EXISTING,
+    SetFileInformationByHandle,
 };
+use windows::Win32::System::WindowsProgramming::DRIVE_NO_ROOT_DIR;
 use windows::core::HSTRING;
 
 use crate::path::verbatim;
@@ -51,10 +53,12 @@ impl File {
         disposition: FILE_CREATION_DISPOSITION,
         flags: FILE_FLAGS_AND_ATTRIBUTES,
     ) -> Result<Self, OpError> {
-        let path = wide(path)?;
+        let name = wide(path)?;
         // SAFETY: The path is null-terminated and outlives the call.
-        let handle = unsafe { CreateFileW(&path, access, share, None, disposition, flags, None) };
-        handle.map(Self::from_handle).map_err(op_error)
+        let handle = unsafe { CreateFileW(&name, access, share, None, disposition, flags, None) };
+        handle
+            .map(Self::from_handle)
+            .map_err(|error| path_error(error, path))
     }
 
     /// Takes over a handle that nothing else closes.
@@ -234,6 +238,30 @@ pub(crate) fn is_unknown(error: &windows::core::Error) -> bool {
     )
 }
 
+/// What went wrong with `path`. Once a drive was pulled out, Windows says only that nothing
+/// is there.
+pub(crate) fn path_error(error: windows::core::Error, path: &Path) -> OpError {
+    match op_error(error) {
+        OpError::NotFound if is_drive_gone(path) => OpError::Disconnected,
+        error => error,
+    }
+}
+
+fn is_drive_gone(path: &Path) -> bool {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            let root = HSTRING::from(format!(r"{}:\", char::from(letter)));
+            // SAFETY: The path is null-terminated and outlives the call.
+            unsafe { GetDriveTypeW(&root) == DRIVE_NO_ROOT_DIR }
+        }
+        // Servers have errors of their own for that.
+        _ => false,
+    }
+}
+
 pub(crate) fn op_error(error: windows::core::Error) -> OpError {
     let Some(code) = WIN32_ERROR::from_error(&error) else {
         return OpError::Other {
@@ -260,6 +288,8 @@ pub(crate) fn op_error(error: windows::core::Error) -> OpError {
         | ERROR_NO_SUCH_DEVICE
         | ERROR_UNEXP_NET_ERR
         | ERROR_SEM_TIMEOUT
+        | ERROR_FILE_INVALID
+        | ERROR_NO_MEDIA_IN_DRIVE
         | ERROR_NOT_READY => OpError::Disconnected,
         ERROR_NOT_SAME_DEVICE => OpError::OtherVolume,
         ERROR_FILE_TOO_LARGE => OpError::TooLarge,
@@ -268,7 +298,6 @@ pub(crate) fn op_error(error: windows::core::Error) -> OpError {
         }
         ERROR_DIR_NOT_EMPTY => OpError::NotEmpty,
         ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION => OpError::NotSupported,
-        ERROR_REQUEST_ABORTED | ERROR_CANCELLED | ERROR_OPERATION_ABORTED => OpError::Stopped,
         WIN32_ERROR(code) => OpError::Other { code },
     }
 }

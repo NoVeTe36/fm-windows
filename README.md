@@ -39,7 +39,8 @@ A list follows its folder by itself. On drives that can be unplugged it looks ag
 instead, since an open folder would keep Windows from letting go of the drive.
 
 Nothing is replaced or erased without a question, and a file gets its name only once it is
-complete. A program that is killed while it copies can leave a file `~fm-….tmp` where it copied to.
+complete. A program that is killed while it copies can leave a file `~fm-….tmp` where it copied to. After a power cut during a move, look into it before
+you delete it: it may be the only whole copy.
 
 ## Crates
 

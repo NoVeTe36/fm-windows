@@ -60,6 +60,12 @@ impl Job {
         )
     }
 
+    /// Whether the job can rest. Windows does not stop between two files on their way to the
+    /// Recycle Bin.
+    pub fn can_pause(&self) -> bool {
+        !matches!(self.request, Request::Recycle { .. })
+    }
+
     /// Whether there is something to read before it goes away.
     fn went_wrong(&self) -> bool {
         match &self.state {

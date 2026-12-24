@@ -10,7 +10,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{FileTimesExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Barrier;
+use std::sync::{Barrier, Mutex};
 
 use fm_engine::ops::{
     Answer, Ask, Control, Disk, Facts, IfThere, Kind, OpError, Question, RecycleBin, Recycled,
@@ -80,7 +80,8 @@ fn cmd(arguments: &[&str]) {
 
 fn children(folder: &Path) -> Vec<(String, Facts)> {
     let mut found = Vec::new();
-    DISK.children(folder, &mut |name, facts| {
+    let expected = DISK.facts(folder).unwrap();
+    DISK.children(folder, &expected, &mut |name, facts| {
         found.push((name.to_string_lossy().into_owned(), facts));
         ControlFlow::Continue(())
     })
@@ -224,8 +225,48 @@ fn a_listing_knows_what_a_file_knows() {
     }
     assert_eq!(children(&folder.0).len(), 2);
     assert_eq!(children(&folder.join("b")), []);
-    let missing = DISK.children(&folder.join("c"), &mut |_, _| ControlFlow::Continue(()));
+    let missing = DISK.children(
+        &folder.join("c"),
+        &DISK.facts(&folder.0).unwrap(),
+        &mut |_, _| ControlFlow::Continue(()),
+    );
     assert_eq!(missing, Err(OpError::NotFound));
+}
+
+#[test]
+fn another_folder_of_the_same_name_is_not_listed() {
+    let folder = TempFolder::new("swapped");
+    folder.folder("a");
+    let expected = DISK.facts(&folder.join("a")).unwrap();
+    fs::rename(folder.join("a"), folder.join("b")).unwrap();
+    folder.folder("a");
+    folder.file(r"a\new", "content");
+    let listed = DISK.children(&folder.join("a"), &expected, &mut |name, _| {
+        panic!("{name:?}")
+    });
+    assert_eq!(listed, Err(OpError::Changed));
+}
+
+#[test]
+fn a_drive_that_is_gone_is_not_an_empty_place() {
+    let is_free = |letter: &char| fs::metadata(format!(r"{letter}:\")).is_err();
+    let letter = ('G'..='Z').rev().find(is_free).unwrap();
+    let path = PathBuf::from(format!(r"{letter}:\folder\file"));
+    assert_eq!(DISK.facts(&path), Err(OpError::Disconnected));
+    assert_eq!(DISK.make_folder(&path), Err(OpError::Disconnected));
+    let folder = TempFolder::new("gone");
+    let from = folder.file("a", "content");
+    let copied = DISK.copy(&from, &path, &mut go_on).err();
+    assert_eq!(copied, Some(OpError::Disconnected));
+}
+
+#[test]
+fn the_root_of_a_drive_is_a_place() {
+    let folder = TempFolder::new("root");
+    let root = folder.0.ancestors().last().unwrap();
+    let there = DISK.volume(root).unwrap();
+    assert_eq!(there.id, DISK.volume(&folder.0).unwrap().id);
+    assert!(there.free > 0);
 }
 
 #[test]
@@ -396,7 +437,7 @@ fn a_junction_is_copied_and_removed_as_itself() {
     assert_eq!(facts.kind, Kind::Link);
     assert_eq!(children(&folder.0)[0].1.kind, Kind::Link);
     // It is never entered, only followed when a person chose it as the place to go.
-    let entered = DISK.children(&junction, &mut |_, _| ControlFlow::Continue(()));
+    let entered = DISK.children(&junction, &facts, &mut |_, _| ControlFlow::Continue(()));
     assert_eq!(entered, Err(OpError::Changed));
     let resolved = DISK.resolve(&junction).unwrap();
     assert_eq!(resolved, DISK.resolve(&target).unwrap());
@@ -438,6 +479,10 @@ fn only_streams_of_programs_count_as_extra() {
     assert_eq!(DISK.has_extra_streams(&path), Ok(false));
     fs::write(folder.join("file:other"), "x").unwrap();
     assert_eq!(DISK.has_extra_streams(&path), Ok(true));
+    let inner = folder.folder("inner");
+    assert_eq!(DISK.has_extra_streams(&inner), Ok(false));
+    fs::write(folder.join("inner:other"), "x").unwrap();
+    assert_eq!(DISK.has_extra_streams(&inner), Ok(true));
     let missing = DISK.has_extra_streams(&folder.join("missing"));
     assert_eq!(missing, Err(OpError::NotFound));
 }
@@ -579,4 +624,65 @@ fn another_kind_of_drive() {
     assert!(summary.is_cancelled, "{summary:?}");
     assert_eq!(here.names(), ["large"]);
     assert!(there.names().iter().all(|name| name == "large"));
+}
+
+/// Takes the drive away at the first question, and gives up on it at the second.
+struct Unplug {
+    image: OsString,
+    asked: Mutex<Vec<Question>>,
+}
+
+impl Ask for Unplug {
+    fn ask(&self, question: Question) -> Answer {
+        let mut asked = self.asked.lock().unwrap();
+        let reply = if asked.is_empty() {
+            let detached = Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg("Dismount-DiskImage -ImagePath $env:FM_TEST_PULLED_IMAGE")
+                .env("FM_TEST_PULLED_IMAGE", &self.image)
+                .output()
+                .unwrap();
+            assert!(detached.status.success(), "{detached:?}");
+            Reply::KeepBoth
+        } else {
+            Reply::Cancel
+        };
+        asked.push(question);
+        Answer {
+            reply,
+            // Other threads may have the same question by now.
+            for_all: true,
+        }
+    }
+}
+
+/// Runs on a small drive that the build machine makes to be taken away.
+#[test]
+fn a_drive_that_is_pulled_out_asks_once() {
+    let Some(image) = std::env::var_os("FM_TEST_PULLED_IMAGE") else {
+        println!("skipped: FM_TEST_PULLED_IMAGE names no drive to take away");
+        return;
+    };
+    let drive = PathBuf::from(std::env::var_os("FM_TEST_PULLED_VOLUME").unwrap());
+    let here = TempFolder::new("pulled");
+    let items: Vec<_> = (0..200)
+        .map(|n| here.file(&format!("{n}"), "content"))
+        .collect();
+    for n in 0..200 {
+        fs::write(drive.join(n.to_string()), "old").unwrap();
+    }
+    let person = Unplug {
+        image,
+        asked: Mutex::default(),
+    };
+    let request = Request::Move { items, to: drive };
+    let bin = Always(Reply::Cancel);
+    let summary = run(&request, &DISK, &bin, &person, &Control::default());
+    let asked = person.asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    let error = OpError::Disconnected;
+    assert!(matches!(&asked[1], Question::Stuck { error: now, .. } if *now == error));
+    assert!(summary.is_cancelled);
+    assert_eq!(summary.failed, []);
+    assert_eq!(here.names().len(), 200);
 }

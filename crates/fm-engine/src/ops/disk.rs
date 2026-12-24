@@ -93,14 +93,17 @@ pub trait Disk: Send + Sync {
     /// Fails when the folder cannot be opened.
     fn resolve(&self, folder: &Path) -> Result<PathBuf, OpError>;
 
-    /// Hands over what is in `folder` until the end or until `each` breaks off.
+    /// Hands over what is in `folder` until the end or until `each` breaks off, if it is
+    /// still the folder that is `expected`.
     ///
     /// # Errors
     ///
-    /// Fails when the folder cannot be read to the end.
+    /// Fails with [`OpError::Changed`] when something else has the name by now, and when the
+    /// folder cannot be read to the end.
     fn children(
         &self,
         folder: &Path,
+        expected: &Facts,
         each: &mut dyn FnMut(OsString, Facts) -> ControlFlow<()>,
     ) -> Result<(), OpError>;
 
@@ -109,11 +112,11 @@ pub trait Disk: Send + Sync {
     /// Fails when the drive does not answer.
     fn volume(&self, folder: &Path) -> Result<Volume, OpError>;
 
-    /// Whether the file has more than its content, apart from the mark of a download.
+    /// Whether a file or folder has more than its content, apart from the mark of a download.
     ///
     /// # Errors
     ///
-    /// Fails when the file cannot be read.
+    /// Fails when it cannot be read.
     fn has_extra_streams(&self, path: &Path) -> Result<bool, OpError>;
 
     /// Copies a file or a link to a name where nothing is yet. `on` hears how many more
