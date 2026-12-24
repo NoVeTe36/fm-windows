@@ -136,8 +136,8 @@ pub trait Disk: Send + Sync {
     ) -> Result<Box<dyn Copied>, OpError>;
 
     /// Copies a small file right to its real name, where nothing is yet. Until the copy is
-    /// complete, nobody else can open it, and it goes away by itself when it fails or when the
-    /// program ends. Only a power cut can leave a part of it.
+    /// complete, it goes away by itself when it fails or when the program ends. Only a power
+    /// cut can leave a part of it.
     ///
     /// Gives nothing, and does nothing, for a file that has to be copied in the other way.
     ///
