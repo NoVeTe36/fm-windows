@@ -45,6 +45,7 @@ pub fn column(by: SortBy) -> &'static str {
         SortBy::Modified => "Ngày sửa",
         SortBy::Kind => "Loại",
         SortBy::Size => "Kích thước",
+        SortBy::Folder => "Thư mục",
     }
 }
 
