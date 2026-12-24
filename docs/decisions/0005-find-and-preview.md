@@ -8,10 +8,13 @@
 | Tiêu chí | Ngưỡng | Kết quả trên máy GitHub |
 |---|---|---|
 | Ảnh JPEG 12 triệu điểm ảnh, thu nhỏ cho vừa khung, tính cả lúc mở tiến trình phụ | 300 ms | 40 đến 47 ms |
-| Kết nối mạng lúc đang xem ảnh | 0 | @@SOCKETS@@ |
-| Tiến trình phụ còn lại sau khi đóng | 0 | @@HELPERS@@ |
-| Tìm trong 20.000 file ở 40 thư mục: kết quả đầu tiên / xong, app | 100 ms / 1 s | @@FIND@@ |
-| Cùng phép tìm, `dir /s /b` | | @@DIR@@ |
+| Kết nối mạng lúc đang xem ảnh | 0 | 0 |
+| Tiến trình phụ còn lại sau khi đóng | 0 | 0 |
+| Tìm trong 20.000 file ở 40 thư mục: kết quả đầu tiên / xong, app | 100 ms / 1 s | 1,1 ms / 11,6 ms (p95 10,8 / 32,3 ms) |
+| Cùng phép tìm, `dir /s /b` | | 184 ms (p95 202 ms) |
+
+Phép tìm trên tìm chữ `a`. App tìm thấy 9.902 file, `dir` tìm thấy 5.511, vì app coi `á`, `ả`, `ạ` cũng là `a` còn
+`dir` thì không. `dir` còn phải mở thêm `cmd` và in kết quả, nên thời gian của hai bên chỉ để tham khảo.
 
 ## Ảnh được giải mã ở đâu
 
