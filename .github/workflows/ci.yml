@@ -1,9 +1,8 @@
 name: CI
 
-# Not on every push: Windows minutes are few and have to stay free.
-on:
-  pull_request:
-  workflow_dispatch:
+# By hand only: Windows minutes are few and have to stay free. The same checks run on a
+# Windows computer before a change is pushed.
+on: workflow_dispatch
 
 permissions:
   contents: read
