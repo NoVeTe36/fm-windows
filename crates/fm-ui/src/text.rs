@@ -176,7 +176,7 @@ pub fn no_preview(error: PreviewError) -> String {
         PreviewError::TooLarge => "Tệp quá lớn để xem trước. Nhấn Enter để mở",
         PreviewError::Damaged => "Nội dung tệp bị hỏng",
         PreviewError::TooSlow => "Tệp này đọc quá lâu. Nhấn Enter để mở",
-        PreviewError::Locked => "Tệp có mật khẩu. Nhấn Enter để mở",
+        PreviewError::Locked => "Tệp được khóa bằng mật khẩu. Nhấn Enter để mở",
         PreviewError::NotSupported => "Loại này không xem trước được. Nhấn Enter để mở",
         PreviewError::Stopped => "",
         PreviewError::Other { code } => {

@@ -312,8 +312,14 @@ fn the_first_page_comes_out_right() {
     assert_corners(&page, [BLUE, RED, WHITE, GREEN], "a turned page");
 
     // Made with the password "secret".
-    let locked = include_bytes!("data/locked.pdf");
-    assert_eq!(show(locked, (600, 600)), Err(PreviewError::Locked));
+    for (name, locked) in [
+        ("RC4", &include_bytes!("data/locked-rc4.pdf")[..]),
+        ("AES-128", include_bytes!("data/locked-aes128.pdf")),
+        ("AES-256", include_bytes!("data/locked-aes256.pdf")),
+    ] {
+        let shown = show(locked, (600, 600));
+        assert_eq!(shown, Err(PreviewError::Locked), "{name}");
+    }
     let nothing = show(b"%PDF-1.7\n and more", (600, 600));
     assert_eq!(nothing, Err(PreviewError::Damaged));
 }

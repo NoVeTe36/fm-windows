@@ -3,7 +3,7 @@
 use fm_engine::PreviewError;
 use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
 use windows::Storage::Streams::IRandomAccessStream;
-use windows::Win32::Foundation::{E_OUTOFMEMORY, ERROR_WRONG_PASSWORD, REGDB_E_CLASSNOTREG, S_OK};
+use windows::Win32::Foundation::{E_OUTOFMEMORY, REGDB_E_CLASSNOTREG, S_OK};
 use windows::Win32::Graphics::Imaging::CLSID_WICBmpEncoder;
 use windows::Win32::System::Com::{IStream, STREAM_SEEK_END, STREAM_SEEK_SET};
 use windows::Win32::System::WinRT::{BSOS_DEFAULT, CreateRandomAccessStreamOverStream};
@@ -19,7 +19,8 @@ pub(crate) fn first_page(
     within: (u32, u32),
 ) -> std::result::Result<(Vec<u8>, u32), PreviewError> {
     let document = load(bytes).map_err(|error| match error.code() {
-        code if code == ERROR_WRONG_PASSWORD.to_hresult() => PreviewError::Locked,
+        // Windows has more than one number for these, and none that says it for all of them.
+        _ if is_locked(bytes) => PreviewError::Locked,
         REGDB_E_CLASSNOTREG => PreviewError::NotSupported,
         E_OUTOFMEMORY => PreviewError::TooLarge,
         _ => PreviewError::Damaged,
@@ -30,6 +31,12 @@ pub(crate) fn first_page(
         _ => PreviewError::Damaged,
     })?;
     Ok((page, pages))
+}
+
+/// Whether a PDF says that it is encrypted. Its list of keys is never compressed.
+fn is_locked(bytes: &[u8]) -> bool {
+    let key = b"/Encrypt";
+    bytes.windows(key.len()).any(|part| part == key)
 }
 
 fn load(bytes: &[u8]) -> Result<PdfDocument> {
