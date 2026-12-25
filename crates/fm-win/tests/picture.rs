@@ -99,8 +99,10 @@ impl Drop for TempFolder {
     }
 }
 
+/// This program is the helper, or the one in `FM_PROGRAM`, such as an installed fm.exe.
 fn source() -> WindowsPreview {
-    WindowsPreview::new(std::env::current_exe().unwrap())
+    let program = std::env::var_os("FM_PROGRAM").map(PathBuf::from);
+    WindowsPreview::new(program.unwrap_or_else(|| std::env::current_exe().unwrap()))
 }
 
 fn show(bytes: &[u8], within: (u32, u32)) -> Result<Picture, PreviewError> {

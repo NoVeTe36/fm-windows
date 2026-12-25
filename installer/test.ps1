@@ -1,7 +1,10 @@
-﻿# Installs, updates and removes the program for real, so it is only for the build machine on GitHub.
-param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Setup, [Parameter(Mandatory)][string]$Notices)
+﻿# Installs, updates and removes the program for real, so it is meant for the build machine on GitHub.
+# With -OnThisPc, somebody has agreed to it on their own PC. It leaves out signing, which would make
+# the PC trust one more certificate. -PictureTest is the built test `picture`: it then previews
+# pictures with the installed program.
+param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Setup, [Parameter(Mandatory)][string]$Notices, [switch]$OnThisPc, [string]$PictureTest)
 $ErrorActionPreference = 'Stop'
-if ($env:GITHUB_ACTIONS -ne 'true') { throw 'This changes what is installed, and is only for GitHub.' }
+if ($env:GITHUB_ACTIONS -ne 'true' -and -not $OnThisPc) { throw 'This changes what is installed. See -OnThisPc.' }
 
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{6E0B7C52-3B1F-4F0E-9C53-5D8A2E41B7F6}_is1'
 $usual = "$env:LOCALAPPDATA/Programs/fm"
@@ -56,6 +59,9 @@ function Assert-Gone($folder) {
 
 function Get-Hash($file) { (Get-FileHash $file).Hash }
 
+foreach ($there in @($key, $usual) + $links) {
+    if (Test-Path $there) { throw "$there is there already, and this would remove it" }
+}
 $newer = & "$PSScriptRoot/build.ps1" -Exe $Exe -Notices $Notices -Out $work -Version '99.0.0' | Select-Object -Last 1
 
 '--- install'
@@ -65,6 +71,12 @@ Assert 'the licences are there' (Test-Path "$usual/THIRD-PARTY-NOTICES.html")
 Assert 'Settings knows the version' ((Get-ItemProperty $key).DisplayVersion -eq $version)
 Assert 'it is in the Start menu' (Test-Path $links[0])
 Assert 'nothing is on the desktop' (-not (Test-Path $links[1]))
+
+if ($PictureTest) {
+    $env:FM_PROGRAM = (Resolve-Path "$usual/fm.exe").Path
+    try { & $PictureTest known_pictures_come_out_right } finally { Remove-Item Env:FM_PROGRAM }
+    Assert 'the installed program previews pictures' ($LASTEXITCODE -eq 0)
+}
 
 '--- while the program is open'
 $app = Open-App $usual
@@ -93,6 +105,8 @@ Assert 'it installs' ((Install $Setup "/DIR=`"$folder`"") -eq 0)
 Close-App (Open-App $folder)
 Assert 'it removes' ((Uninstall $folder) -eq 0)
 Assert-Gone $folder
+
+if ($OnThisPc) { Remove-Item -Recurse -Force $work; return }
 
 '--- signing, with a certificate only this machine trusts'
 $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Test only' -CertStoreLocation Cert:\CurrentUser\My
