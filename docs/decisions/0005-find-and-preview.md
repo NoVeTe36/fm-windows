@@ -51,6 +51,8 @@ làm app hay tiến trình phụ treo.
 - Trang đầu của PDF được vẽ bằng `Windows.Data.Pdf` có sẵn trong Windows, trong đúng tiến trình cô lập nói trên. Không có
   crate nào thêm vào, và không gọi phần mềm đọc PDF đã cài trong máy.
 - App chỉ nhận về điểm ảnh và số trang. PDF có mật khẩu, hỏng, hơn 64 MB hoặc mất hơn 5 giây thì app chỉ hiện thông tin của file.
+- Trên NOVETE-36, một trang A4 mất 321 đến 366 ms trong bản kiểm tra (1b8340f), tính cả lúc mở tiến trình phụ. PDF khóa
+  bằng RC4, AES-128 và AES-256 đều được nhận ra.
 - Trang được vẽ đúng cỡ khung, nên chữ vẫn nét. Muốn xem các trang sau thì mở file bằng Enter.
 
 ## Quyết định
