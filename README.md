@@ -66,6 +66,23 @@ never downloaded for a preview or a search.
 | `fm-bench` | Measures speed, memory, CPU and sockets |
 | `fm-testkit` | Made-up folders for tests |
 
+## Setup program
+
+`installer/` makes `fm-<version>-setup.exe` with Inno Setup 6. It installs for one person and asks for no administrator. An open
+program is never closed by it, and an older version never replaces a newer one. It goes online for nothing.
+
+To release, set the version in `Cargo.toml`, then push the tag `v<version>`. GitHub builds, installs,
+updates and removes it, and puts the setup program and its SHA-256 in a draft release to publish by hand.
+
+The setup program is not signed yet, so Windows warns about an unknown publisher. With a certificate for
+signing code in the certificate store of the person:
+
+```
+cargo build --locked --release -p fm-app
+cargo about generate --locked --fail -m crates/fm-app/Cargo.toml -c installer/about.toml -o THIRD-PARTY-NOTICES.html installer/about.hbs
+installer/build.ps1 -Exe target/release/fm.exe -Notices THIRD-PARTY-NOTICES.html -Out out -Thumbprint <thumbprint>
+```
+
 ## Checks
 
 ```
