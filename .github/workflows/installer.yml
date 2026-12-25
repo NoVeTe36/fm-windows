@@ -3,16 +3,8 @@ name: Installer
 on:
   push:
     tags: ['v*']
+  # Otherwise by hand only: Windows minutes are few and have to stay free.
   workflow_dispatch:
-  # Not on every push: Windows minutes are few and have to stay free.
-  pull_request:
-    paths:
-      - .cargo/**
-      - Cargo.lock
-      - .github/workflows/installer.yml
-      - installer/**
-      - crates/fm-app/build.rs
-      - crates/fm-app/res/**
 
 permissions:
   contents: read
