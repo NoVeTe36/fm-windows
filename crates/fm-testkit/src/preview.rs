@@ -13,6 +13,7 @@ type Content = (Vec<u8>, Option<Gate>);
 pub struct FakePreview {
     files: Mutex<HashMap<PathBuf, Content>>,
     reads: Mutex<Vec<PathBuf>>,
+    drawn: Mutex<Vec<(u32, u32)>>,
 }
 
 impl FakePreview {
@@ -37,6 +38,11 @@ impl FakePreview {
     pub fn reads(&self) -> Vec<PathBuf> {
         self.reads.lock().unwrap().clone()
     }
+
+    /// The room that each picture so far was to fit, in order.
+    pub fn drawn(&self) -> Vec<(u32, u32)> {
+        self.drawn.lock().unwrap().clone()
+    }
 }
 
 impl PreviewSource for FakePreview {
@@ -59,7 +65,13 @@ impl PreviewSource for FakePreview {
     }
 
     /// Every picture is one gray pixel.
-    fn picture(&self, _: Vec<u8>, _: (u32, u32), stop: &Stop) -> Result<Picture, PreviewError> {
+    fn picture(
+        &self,
+        _: Vec<u8>,
+        within: (u32, u32),
+        stop: &Stop,
+    ) -> Result<Picture, PreviewError> {
+        self.drawn.lock().unwrap().push(within);
         if stop.is_stopped() {
             return Err(PreviewError::Stopped);
         }

@@ -15,7 +15,6 @@ use crate::browser::{Browser, Services};
 use crate::browser_view::{BrowserView, symbol};
 use crate::icon_cache::render_image;
 use crate::text;
-use crate::workspace::WIDEST_PREVIEW;
 
 /// Most files are there sooner, and words that come and go only disturb.
 const SLOW: Duration = Duration::from_millis(200);
@@ -214,13 +213,12 @@ impl PreviewView {
     pub fn beside(
         list: &Entity<BrowserView>,
         services: &Services,
+        within: (u32, u32),
         window: &Window,
         cx: &mut gpui::App,
     ) -> Entity<Self> {
         let scale = window.scale_factor();
-        // The person can make it wider without having the picture read again.
-        let most = (WIDEST_PREVIEW * scale) as u32;
-        Self::new(Kind::Beside, (most, most), list, services, scale, cx)
+        Self::new(Kind::Beside, within, list, services, scale, cx)
     }
 
     fn new(
@@ -300,6 +298,21 @@ impl PreviewView {
             self.list = list.clone();
             self._following = cx.observe(list, |this, _, cx| this.follow(cx));
             self.follow(cx);
+        }
+    }
+
+    /// Has a picture made again to fit other room, in pixels, once that stays the same for a
+    /// moment. Drawn smaller than it is, a picture would lose its fine lines.
+    pub fn set_within(&mut self, within: (u32, u32), cx: &mut Context<Self>) {
+        if within == self.within {
+            return;
+        }
+        self.within = within;
+        if matches!(
+            self.content,
+            Content::Picture { .. } | Content::Reading { .. }
+        ) {
+            self.read_soon(PASSING, cx);
         }
     }
 
@@ -423,14 +436,19 @@ impl PreviewView {
         if is_passing && is_readable {
             self.previews.stop();
             self.wanted = 0;
-            self.resting = cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(REST).await;
-                // Fails only when the preview is gone.
-                let _ = this.update(cx, Self::read);
-            });
+            self.read_soon(REST, cx);
         } else {
             self.read(cx);
         }
+    }
+
+    /// Reads after this time, unless something else is to be read until then.
+    fn read_soon(&mut self, after: Duration, cx: &mut Context<Self>) {
+        self.resting = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            // Fails only when the preview is gone.
+            let _ = this.update(cx, Self::read);
+        });
     }
 
     fn read(&mut self, cx: &mut Context<Self>) {

@@ -397,19 +397,26 @@ impl WorkspaceView {
     }
 
     /// Brings the preview beside the lists in line with what is on screen.
-    fn update_beside(&mut self, is_shown: bool, window: &Window, cx: &mut Context<Self>) {
-        if !is_shown {
+    fn update_beside(&mut self, width: f32, window: &Window, cx: &mut Context<Self>) {
+        if width == 0.0 {
             if let Some(beside) = self.beside.take() {
                 beside.update(cx, PreviewView::close);
             }
             return;
         }
         let list = self.active_view().clone();
+        let scale = window.scale_factor();
+        let pixels = |length: f32| (length * scale).round() as u32;
+        let height = window.viewport_size().height.as_f32();
+        let within = (pixels(width - DIVIDER_WIDTH), pixels(height));
         if let Some(beside) = &self.beside {
-            beside.update(cx, |beside, cx| beside.set_list(&list, cx));
+            beside.update(cx, |beside, cx| {
+                beside.set_within(within, cx);
+                beside.set_list(&list, cx);
+            });
             return;
         }
-        let beside = PreviewView::beside(&list, &self.services, window, cx);
+        let beside = PreviewView::beside(&list, &self.services, within, window, cx);
         cx.subscribe(&beside, |this, _, _: &Over, cx| {
             this.wants_preview = false;
             cx.notify();
@@ -1219,7 +1226,7 @@ impl Render for WorkspaceView {
         let is_split = self.panes.len() == 2;
         let places = self.places_width(window);
         let preview = self.preview_width(window);
-        self.update_beside(preview > 0.0, window, cx);
+        self.update_beside(preview, window, cx);
         // For the places and the lists.
         let width = window.viewport_size().width.as_f32() - preview;
         let sidebar = (places > 0.0).then(|| self.sidebar.clone());
@@ -3869,6 +3876,35 @@ mod tests {
         test.cx.run_until_parked();
         let shown = test.beside();
         assert!(shown.is_none_or(|(name, _)| name != "3"));
+    }
+
+    #[gpui::test]
+    fn a_picture_beside_is_made_again_for_more_room(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.resize(1400.0, 700.0);
+        test.previews.set(r"C:\note", PNG);
+        test.keys("end");
+        test.wait_beside("note", "400 × 300");
+        let first = test.previews.drawn();
+        assert_eq!(first.len(), 1);
+        for _ in 0..3 {
+            let from = test.bounds("preview divider").center();
+            test.drag(from, point(from.x - px(30.0), from.y));
+        }
+        // What was there stays until then.
+        assert_eq!(test.beside().unwrap().1, "400 × 300");
+        let start = Instant::now();
+        while test.previews.drawn().len() < 2 {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            test.cx.executor().advance_clock(Duration::from_millis(10));
+            test.cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        test.wait_beside("note", "400 × 300");
+        let drawn = test.previews.drawn();
+        assert_eq!(drawn.len(), 2, "{drawn:?}");
+        assert!(drawn[1].0 > drawn[0].0);
+        assert_eq!(drawn[1].1, drawn[0].1);
     }
 
     #[gpui::test]

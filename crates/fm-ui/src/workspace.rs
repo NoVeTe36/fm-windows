@@ -94,7 +94,7 @@ pub fn has_room_for_places(width: f32, places: f32) -> bool {
 
 /// Narrower than this, a preview shows nothing that is of use.
 const NARROWEST_PREVIEW: f32 = 220.0;
-pub const WIDEST_PREVIEW: f32 = 600.0;
+const WIDEST_PREVIEW: f32 = 600.0;
 
 /// How wide the preview beside `panes` lists is, which have `width` together with it. Nothing
 /// when the lists need the room.
