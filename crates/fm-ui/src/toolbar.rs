@@ -633,6 +633,7 @@ impl BrowserView {
             .flex()
             .items_center()
             .pl_2()
+            .gap_1()
             .overflow_hidden()
             .rounded(px(4.0))
             .bg(theme.field)

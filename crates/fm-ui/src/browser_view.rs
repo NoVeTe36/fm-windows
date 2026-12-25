@@ -9,10 +9,10 @@ use fm_engine::icon_key;
 use fm_engine::ops::{OpError, Request, Summary};
 use gpui::{
     Action, AnyElement, App, Bounds, ClickEvent, Context, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, ImageSource,
-    KeyBinding, KeyDownEvent, MouseButton, NavigationDirection, Pixels, Point, Render, RenderImage,
-    Role, ScrollStrategy, Task, UTF16Selection, UniformListScrollHandle, Window, actions, canvas,
-    div, img, prelude::*, px, uniform_list,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Hsla, ImageSource, KeyBinding,
+    KeyDownEvent, MouseButton, NavigationDirection, Pixels, Point, Render, RenderImage, Role,
+    ScrollStrategy, Task, UTF16Selection, UniformListScrollHandle, Window, actions, canvas, div,
+    img, prelude::*, px, uniform_list,
 };
 
 use crate::browser::{Browser, BrowserEvent, Notice, Row, Services, Status};
@@ -30,6 +30,8 @@ use crate::type_ahead::{BackspaceMeans, TypeAhead, Wanted};
 use crate::workspace::{self, Columns};
 
 pub(crate) const ROW_HEIGHT: f32 = 28.0;
+/// Between a row and the edges of the list. The names of the columns count with it.
+const ROW_MARGIN: f32 = 4.0;
 pub(crate) const ICON_SIZE: f32 = 16.0;
 const DATE_WIDTH: f32 = 150.0;
 const KIND_WIDTH: f32 = 110.0;
@@ -38,6 +40,8 @@ const SIZE_WIDTH: f32 = 100.0;
 /// Part of Windows 11, so the application brings no images of its own.
 pub(crate) const ICONS: &str = "Segoe Fluent Icons";
 const ICON_FOLDER: &str = "\u{E8B7}";
+const ICON_ASCENDING: &str = "\u{E70E}";
+const ICON_DESCENDING: &str = "\u{E70D}";
 const ICON_FILE: &str = "\u{E8A5}";
 const ICON_DRIVE: &str = "\u{EDA2}";
 const ICON_LINK: &str = "\u{E71B}";
@@ -912,13 +916,14 @@ impl BrowserView {
         let name = text::column(by);
         let (arrow, order) = match (sort.by == by, sort.descending) {
             (false, _) => ("", ""),
-            (true, false) => (" ▲", ", đang xếp tăng dần"),
-            (true, true) => (" ▼", ", đang xếp giảm dần"),
+            (true, false) => (ICON_ASCENDING, ", đang xếp tăng dần"),
+            (true, true) => (ICON_DESCENDING, ", đang xếp giảm dần"),
         };
         div()
             .id(name)
             .role(Role::Button)
             .aria_label(format!("Sắp xếp theo {name}{order}"))
+            .relative()
             .h_full()
             .flex()
             .items_center()
@@ -927,7 +932,32 @@ impl BrowserView {
                 this.browser
                     .update(cx, |browser, cx| browser.sort_by(by, cx));
             }))
-            .child(format!("{name}{arrow}"))
+            .child(name)
+            // Above the name, so that no name moves when the order changes.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .font_family(ICONS)
+                    .text_size(px(8.0))
+                    .line_height(px(8.0))
+                    .child(arrow),
+            )
+            .when(by != SortBy::Name, |column| {
+                column.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(-7.0))
+                        .w(px(1.0))
+                        .h_full()
+                        .bg(theme.border),
+                )
+            })
     }
 
     fn columns(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -937,11 +967,7 @@ impl BrowserView {
             .flex_none()
             .h(px(ROW_HEIGHT))
             .px_3()
-            .bg(theme.bar)
-            .border_b_1()
-            .border_color(theme.border)
             .text_color(theme.muted)
-            .font_weight(FontWeight::MEDIUM)
             .child(self.column(SortBy::Name, cx).flex_1())
             .when(self.shows_results(), |bar| {
                 bar.child(self.column(SortBy::Folder, cx).flex_1())
@@ -1026,11 +1052,13 @@ impl BrowserView {
             .aria_size_of_set(count)
             .aria_selected(is_chosen)
             .when(is_here, |row| row.aria_active_descendant())
-            .h(px(ROW_HEIGHT))
-            .w_full()
+            .h_full()
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
-            .px_3()
+            .px(px(12.0 - ROW_MARGIN))
+            .rounded(px(4.0))
             .when(is_chosen, |row| {
                 row.bg(if is_focused {
                     theme.selected
@@ -1104,6 +1132,12 @@ impl BrowserView {
             })
             .when(self.columns.kind, |row| row.child(cell(KIND_WIDTH, kind)))
             .child(cell(SIZE_WIDTH, size).text_right());
+        let row = div()
+            .h(px(ROW_HEIGHT))
+            .w_full()
+            .flex()
+            .px(px(ROW_MARGIN))
+            .child(row);
         Some(row)
     }
 
@@ -1261,9 +1295,6 @@ impl BrowserView {
             .flex()
             .items_center()
             .truncate()
-            .bg(theme.bar)
-            .border_t_1()
-            .border_color(theme.border)
             .text_color(color)
             .child(line)
     }
@@ -1596,6 +1627,18 @@ mod tests {
         assert_eq!(test.address(), r"C:\");
         test.keys("backspace");
         assert_eq!(test.names(), ["1.jpg"]);
+    }
+
+    #[gpui::test]
+    fn a_row_keeps_away_from_the_edges(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let list = test.read(|view, _| view.scroll.0.borrow().base_handle.bounds());
+        let row = test.cx.debug_bounds("row 1").expect("the row is shown");
+        assert_eq!(row.left(), list.left() + px(ROW_MARGIN));
+        assert_eq!(row.right(), list.right() - px(ROW_MARGIN));
+        // Rows touch: between two of them there is nothing to click.
+        assert_eq!(row.top(), list.top() + px(ROW_HEIGHT));
+        assert_eq!(row.size.height, px(ROW_HEIGHT));
     }
 
     #[gpui::test]

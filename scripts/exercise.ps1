@@ -121,6 +121,19 @@ try {
     Send-Keys '%{UP}'
     Assert-Name 'parent folder' 'folder, Thư mục, \d+ trong \d+'
 
+    # What Explorer has too: places at the side, the parts of the address, commands, a menu.
+    Send-Keys '%{LEFT}'
+    Assert-Name 'the drives at the side' 'TreeItem \| .*\(C:\)'
+    Assert-Name 'a part of the address' 'Hyperlink \| .*\(C:\)|Hyperlink \| folder'
+    Assert-Name 'a command' 'Button \| Xóa vào Thùng rác'
+    Send-Keys '{HOME}+{F10}'
+    Assert-Name 'the menu of a row' 'MenuItem \| Mở trong tab mới'
+    Send-Keys '{ESC}'
+    Assert-Count 'no menu any more' 'MenuItem' 0
+    Assert-Name 'the menu changed nothing' 'zebra\.md, MD, 3 trong 3'
+    Send-Keys '%{UP}'
+    Assert-Name 'parent folder again' 'folder, Thư mục, \d+ trong \d+'
+
     # A second tab stays in the parent folder, the first one goes back to where it was.
     Send-Keys '%{LEFT}'
     Assert-Name 'back in the folder' 'zebra\.md, MD, 3 trong 3'
