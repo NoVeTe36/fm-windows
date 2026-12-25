@@ -203,7 +203,7 @@ fn resource(text: &str) -> Option<IconKey> {
 }
 
 /// Puts the values of variables like `%SystemRoot%` into a text.
-fn expand(text: &str) -> Option<OsString> {
+pub(crate) fn expand(text: &str) -> Option<OsString> {
     let text = HSTRING::from(text);
     let mut buffer = vec![0; 1024];
     // SAFETY: The text is null-terminated, and Windows writes no further than the buffer.
@@ -235,10 +235,17 @@ impl Drop for Text {
 
 fn all_drives(early: &mut dyn FnMut(&[Place])) -> Vec<Place> {
     let mut places = Vec::new();
+    let com = Apartment::enter().ok();
     // Fails only for more drives than there are letters.
     let _ = drives(&mut |table| {
         places.extend(table.iter().map(|drive| Place {
-            name: drive_name(&drive.display_name()),
+            name: match drive.drive() {
+                // Not a network drive: the name of its server could take a minute.
+                Some(DriveKind::Fixed | DriveKind::Removable) if com.is_some() => {
+                    named_by_windows(&drive.display_name())
+                }
+                _ => drive_name(&drive.display_name()),
+            },
             at: Location::Drives.child(drive.name()),
             icon: IconKey::Drive(drive.drive().unwrap_or(DriveKind::Other)),
         }));
@@ -247,6 +254,24 @@ fn all_drives(early: &mut dyn FnMut(&[Place])) -> Vec<Place> {
         ControlFlow::Continue(())
     });
     places
+}
+
+/// The name of a drive on this computer. One without a label has one in the words of Windows,
+/// such as `Local Disk (C:)`.
+fn named_by_windows(name: &str) -> String {
+    if name.contains(' ') {
+        return drive_name(name);
+    }
+    let root = HSTRING::from(format!(r"{name}\"));
+    // SAFETY: The path is null-terminated, and the caller has COM.
+    let item: WinResult<IShellItem> = unsafe { SHCreateItemFromParsingName(&root, None) };
+    let given = item
+        .ok()
+        .and_then(|item| shell_name(&item, SIGDN_NORMALDISPLAY));
+    given.map_or_else(
+        || name.to_owned(),
+        |given| given.to_string_lossy().into_owned(),
+    )
 }
 
 /// Turns `D: Data` around into `Data (D:)`, the way Explorer writes it.
@@ -449,6 +474,7 @@ mod tests {
     fn names_are_written_as_explorer_does() {
         assert_eq!(drive_name("D: Dữ liệu cũ"), "Dữ liệu cũ (D:)");
         assert_eq!(drive_name("Z:"), "Z:");
+        assert_eq!(named_by_windows("D: Dữ liệu"), "Dữ liệu (D:)");
         let share = |path: &str| share_name(&Location::parse(path.as_ref()).unwrap());
         assert_eq!(share(r"\\nas\Tài liệu"), r"Tài liệu (\\nas)");
         assert_eq!(share(r"\\nas\docs\2026"), r"2026 (\\nas)");

@@ -2,9 +2,10 @@ name: Installer
 
 on:
   push:
-    branches: ['**']
     tags: ['v*']
-    # A tag always runs, whatever changed.
+  workflow_dispatch:
+  # Not on every push: Windows minutes are few and have to stay free.
+  pull_request:
     paths:
       - .cargo/**
       - Cargo.lock

@@ -1294,7 +1294,7 @@ mod tests {
     use fm_core::{Collation, EntryTable, RawEntry};
     use fm_engine::ops::{Jobs, OpError};
     use fm_engine::{
-        Change, ClipError, DateText, Finder, Lister, OpenError, Opener, PlaceGroup, Watcher,
+        Behind, Change, ClipError, DateText, Finder, Lister, OpenError, Opener, PlaceGroup, Watcher,
     };
     use fm_testkit::{
         Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSource, FakeWatch,
@@ -1320,6 +1320,10 @@ mod tests {
     impl Opener for Plain {
         fn open(&self, _: &Path) -> Result<(), OpenError> {
             Err(OpenError::NoApplication)
+        }
+
+        fn follow(&self, _: &Path) -> Result<Behind, OpenError> {
+            Err(OpenError::DeadLink)
         }
     }
     impl DateText for Plain {
@@ -3604,6 +3608,19 @@ mod tests {
         assert!(!chosen.is_empty());
         test.press("space");
         assert_eq!(test.chosen(), chosen);
+    }
+
+    #[gpui::test]
+    fn the_list_of_drives_names_them_like_the_side(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set_drives(Answer::names(&["C:", "X:"]));
+        test.click("head PC này");
+        test.ready();
+        let names = test.workspace.read_with(test.cx, |workspace, cx| {
+            let view = workspace.active_view().read(cx);
+            [0, 1].map(|position| view.row_name(position, cx).unwrap())
+        });
+        assert_eq!(names, ["Windows (C:)", "X:"]);
     }
 
     #[gpui::test]

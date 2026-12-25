@@ -286,6 +286,7 @@ pub fn notice(notice: &Notice) -> String {
             let reason = match error {
                 OpenError::NotFound => "file không còn ở đó".to_owned(),
                 OpenError::AccessDenied => "bạn không có quyền".to_owned(),
+                OpenError::DeadLink => "không tới được chỗ mà link này trỏ tới".to_owned(),
                 OpenError::NoApplication => "chưa có ứng dụng nào cho loại file này".to_owned(),
                 OpenError::PathTooLong => {
                     "đường dẫn quá dài, ứng dụng khác không đọc được".to_owned()

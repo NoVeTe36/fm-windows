@@ -3,7 +3,7 @@ use std::path::Path;
 use std::ptr;
 use std::thread;
 
-use fm_engine::{OpenError, Opener, ui_thread};
+use fm_engine::{Behind, OpenError, Opener, ui_thread};
 use windows::Win32::Foundation::MAX_PATH;
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE,
@@ -40,6 +40,11 @@ impl Opener for ShellOpener {
                 .join()
                 .unwrap_or(Err(OpenError::Other { code: 0 }))
         })
+    }
+
+    fn follow(&self, link: &Path) -> Result<Behind, OpenError> {
+        ui_thread::assert_not_here();
+        crate::linux::follow(link)
     }
 }
 
