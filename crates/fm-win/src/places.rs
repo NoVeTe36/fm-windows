@@ -37,12 +37,12 @@ use crate::list::no_dialogs;
 pub struct WindowsPlaces;
 
 impl PlaceSource for WindowsPlaces {
-    fn places(&self, group: PlaceGroup) -> Vec<Place> {
+    fn places(&self, group: PlaceGroup, early: &mut dyn FnMut(&[Place])) -> Vec<Place> {
         ui_thread::assert_not_here();
         no_dialogs();
         match group {
-            PlaceGroup::Pinned => pinned_or_usual(),
-            PlaceGroup::Drives => all_drives(),
+            PlaceGroup::Pinned => pinned_or_usual(early),
+            PlaceGroup::Drives => all_drives(early),
             PlaceGroup::Network => shares(),
             PlaceGroup::Linux => linux(),
         }
@@ -55,14 +55,14 @@ const QUICK_ACCESS: PCWSTR = w!("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}"
 /// More pinned folders than anybody has, in case the list never ends.
 const MOST_PINNED: usize = 100;
 
-fn pinned_or_usual() -> Vec<Place> {
+fn pinned_or_usual(early: &mut dyn FnMut(&[Place])) -> Vec<Place> {
     let Ok(_apartment) = Apartment::enter() else {
         return Vec::new();
     };
     // SAFETY: Creates an object of Windows itself, on a thread that has COM.
     let known: Option<IKnownFolderManager> =
         unsafe { CoCreateInstance(&KnownFolderManager, None, CLSCTX_INPROC_SERVER) }.ok();
-    let mut places = pinned(known.as_ref()).unwrap_or_default();
+    let mut places = pinned(known.as_ref(), early).unwrap_or_default();
     if places.is_empty() {
         places = usual(known.as_ref());
     }
@@ -70,7 +70,10 @@ fn pinned_or_usual() -> Vec<Place> {
 }
 
 /// What the person pinned, in their order.
-fn pinned(known: Option<&IKnownFolderManager>) -> WinResult<Vec<Place>> {
+fn pinned(
+    known: Option<&IKnownFolderManager>,
+    early: &mut dyn FnMut(&[Place]),
+) -> WinResult<Vec<Place>> {
     let mut is_pinned = PROPERTYKEY::default();
     // SAFETY: The name is null-terminated and the pointer valid.
     unsafe { PSGetPropertyKeyFromName(w!("System.Home.IsPinned"), &mut is_pinned) }?;
@@ -86,24 +89,30 @@ fn pinned(known: Option<&IKnownFolderManager>) -> WinResult<Vec<Place>> {
         let (true, [Some(item)]) = (answer.is_ok(), next) else {
             break;
         };
-        // What was only used lately is listed too.
+        // Files used lately are listed too. Asking one about itself could wake up a server, or
+        // code that is not from Windows.
+        if !is_plain_folder(&item) {
+            continue;
+        }
         let item: IShellItem2 = item.cast()?;
         // SAFETY: The key is valid during the call.
         let is_pinned = unsafe { item.GetBool(&is_pinned) }.is_ok_and(|pinned| pinned.as_bool());
         if is_pinned && let Some(place) = place_of(&item, known) {
             places.push(place);
+            early(&places);
         }
     }
     Ok(places)
 }
 
-fn place_of(item: &IShellItem, known: Option<&IKnownFolderManager>) -> Option<Place> {
+fn is_plain_folder(item: &IShellItem) -> bool {
     // SAFETY: Takes no pointers.
-    let about = unsafe { item.GetAttributes(SFGAO_FOLDER | SFGAO_STREAM) }.ok()?;
+    let about = unsafe { item.GetAttributes(SFGAO_FOLDER | SFGAO_STREAM) };
     // An archive is both: Explorer opens it like a folder, but a list cannot.
-    if about != SFGAO_FOLDER {
-        return None;
-    }
+    about.is_ok_and(|about| about == SFGAO_FOLDER)
+}
+
+fn place_of(item: &IShellItem, known: Option<&IKnownFolderManager>) -> Option<Place> {
     let path = shell_name(item, SIGDN_FILESYSPATH)?;
     let name = shell_name(item, SIGDN_NORMALDISPLAY)?;
     folder(name.to_string_lossy().into_owned(), path, known)
@@ -224,7 +233,7 @@ impl Drop for Text {
     }
 }
 
-fn all_drives() -> Vec<Place> {
+fn all_drives(early: &mut dyn FnMut(&[Place])) -> Vec<Place> {
     let mut places = Vec::new();
     // Fails only for more drives than there are letters.
     let _ = drives(&mut |table| {
@@ -233,9 +242,10 @@ fn all_drives() -> Vec<Place> {
             at: Location::Drives.child(drive.name()),
             icon: IconKey::Drive(drive.drive().unwrap_or(DriveKind::Other)),
         }));
+        places.sort_by(|a, b| a.at.path().cmp(&b.at.path()));
+        early(&places);
         ControlFlow::Continue(())
     });
-    places.sort_by(|a, b| a.at.path().cmp(&b.at.path()));
     places
 }
 

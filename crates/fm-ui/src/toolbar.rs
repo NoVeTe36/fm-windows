@@ -25,7 +25,7 @@ const PADDING: f32 = 8.0;
 /// A part of the address longer than this is cut off.
 const LONGEST_CRUMB: f32 = 220.0;
 /// The arrow before a part, and the space around its name.
-const AROUND_CRUMB: f32 = 28.0;
+const AROUND_CRUMB: f32 = 28.0 + GAP;
 /// The icon before the first part, and the empty space after the last one for a click that
 /// is about none of them.
 const AROUND_CRUMBS: f32 = 64.0;
@@ -34,6 +34,8 @@ const AROUND_CRUMBS: f32 = 64.0;
 const WIDE: f32 = 700.0;
 /// Below this width all menus are in one.
 const NARROW: f32 = 460.0;
+/// Below this width the address needs the room of all that has a key as well.
+const TIGHT: f32 = 400.0;
 
 const ICON_BACK: &str = "\u{E72B}";
 const ICON_FORWARD: &str = "\u{E72A}";
@@ -137,7 +139,7 @@ fn button(
         .rounded(px(4.0))
         .text_color(if is_enabled { theme.text } else { theme.border })
         .when(is_enabled, |button| {
-            button.hover(|button| button.bg(theme.hovered))
+            button.hover(|button| button.bg(theme.lit))
         })
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .child(div().font_family(ICONS).text_size(px(16.0)).child(icon))
@@ -519,8 +521,8 @@ impl BrowserView {
 
     fn filter_width(&self) -> f32 {
         match self.width() {
-            ..400.0 => 96.0,
-            400.0..620.0 => 140.0,
+            ..TIGHT => 80.0,
+            TIGHT..620.0 => 140.0,
             _ => 240.0,
         }
     }
@@ -547,14 +549,14 @@ impl BrowserView {
                 line.width.as_f32().min(LONGEST_CRUMB) + AROUND_CRUMB
             })
             .collect();
-        let buttons = if self.has_refresh_button() { 4.0 } else { 3.0 };
+        let buttons = if self.is_tight() { 2.0 } else { 4.0 };
         let room = self.width()
             - 2.0 * PADDING
             - buttons * (BUTTON + GAP)
             - self.filter_width()
             - GAP
             - AROUND_CRUMBS;
-        let first = first_shown(&widths, room, BUTTON);
+        let first = first_shown(&widths, room, BUTTON + GAP);
         (crumbs, first)
     }
 
@@ -612,7 +614,7 @@ impl BrowserView {
                         .flex()
                         .items_center()
                         .rounded(px(4.0))
-                        .hover(|part| part.bg(theme.hovered))
+                        .hover(|part| part.bg(theme.lit))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.go_to(at.clone(), window, cx);
@@ -638,7 +640,9 @@ impl BrowserView {
             .rounded(px(4.0))
             .bg(theme.field)
             .on_click(cx.listener(|this, _, window, cx| this.type_address(window, cx)))
-            .child(picture(icon, ICON_FOLDER, theme.folder, ICON_SIZE))
+            .when(!self.is_tight(), |bar| {
+                bar.child(picture(icon, ICON_FOLDER, theme.folder, ICON_SIZE))
+            })
             .when(first > 0, |bar| {
                 bar.child(
                     // The click is not one on the empty space beside the parts.
@@ -667,8 +671,8 @@ impl BrowserView {
         cx.notify();
     }
 
-    fn has_refresh_button(&self) -> bool {
-        self.width() >= 400.0
+    fn is_tight(&self) -> bool {
+        self.width() < TIGHT
     }
 
     fn way(
@@ -707,16 +711,18 @@ impl BrowserView {
                 cx,
                 Browser::back,
             ))
-            .child(self.way(
-                ICON_FORWARD,
-                text::FORWARD,
-                "Alt+→",
-                can_go_forward,
-                cx,
-                Browser::forward,
-            ))
+            .when(!self.is_tight(), |bar| {
+                bar.child(self.way(
+                    ICON_FORWARD,
+                    text::FORWARD,
+                    "Alt+→",
+                    can_go_forward,
+                    cx,
+                    Browser::forward,
+                ))
+            })
             .child(self.way(ICON_UP, text::UP, "Alt+↑", can_go_up, cx, Browser::up))
-            .when(self.has_refresh_button(), |bar| {
+            .when(!self.is_tight(), |bar| {
                 bar.child(self.command_button(Command::Refresh, None, cx))
             })
             .child(

@@ -3578,6 +3578,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn two_narrow_panes_show_where_they_are_and_every_button(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source
+            .set(r"C:\a\folder of mine", Answer::names(&["x"]));
+        test.go(r"C:\a\folder of mine");
+        test.keys("ctrl-\\");
+        for width in [640.0, 830.0] {
+            test.resize(width, 500.0);
+            // The second pane, drawn last, is the one found, and ends with the window.
+            let more = test.bounds("button Lệnh khác");
+            assert!(more.right() <= px(width), "{width}: {more:?}");
+            let last = test.bounds("part folder of mine");
+            assert!(last.size.width >= px(60.0), "{width}: {last:?}");
+            assert!(last.right() <= test.bounds("parts").right(), "{width}");
+        }
+    }
+
+    /// The list has the keyboard, so letting go of the space bar counts as a click on it.
+    #[gpui::test]
+    fn a_preview_keeps_what_is_chosen(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.keys("ctrl-a");
+        let chosen = test.chosen();
+        assert!(!chosen.is_empty());
+        test.press("space");
+        assert_eq!(test.chosen(), chosen);
+    }
+
+    #[gpui::test]
     fn a_long_address_shows_its_end(cx: &mut TestAppContext) {
         let mut test = Test::new(cx);
         let parts: Vec<_> = (0..20).map(|ix| format!("folder number {ix}")).collect();

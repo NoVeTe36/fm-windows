@@ -16,6 +16,8 @@ pub struct Theme {
     pub accent: Hsla,
     pub folder: Hsla,
     pub hovered: Hsla,
+    /// Like `hovered`, for what lies on the color of a bar or a field.
+    pub lit: Hsla,
     pub selected: Hsla,
     /// The selected row while the keyboard is elsewhere.
     pub selected_inactive: Hsla,
@@ -56,6 +58,7 @@ impl Theme {
             accent: rgb(0x005fb8).into(),
             folder: rgb(0xa86a00).into(),
             hovered: rgb(0xf0f0f0).into(),
+            lit: rgb(0xe5e5e5).into(),
             selected: rgb(0xcce4f7).into(),
             selected_inactive: rgb(0xe3e3e3).into(),
             text_selection: rgba(0x005fb84d).into(),
@@ -75,6 +78,7 @@ impl Theme {
             accent: rgb(0x60cdff).into(),
             folder: rgb(0xffc83d).into(),
             hovered: rgb(0x2d2d2d).into(),
+            lit: rgb(0x454545).into(),
             selected: rgb(0x0f4a70).into(),
             selected_inactive: rgb(0x3a3a3a).into(),
             text_selection: rgba(0x60cdff4d).into(),
@@ -99,6 +103,22 @@ mod tests {
         0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
     }
 
+    /// In a menu this is all that tells which command Enter runs.
+    #[test]
+    fn what_is_lit_can_be_seen() {
+        for theme in [Theme::light(), Theme::dark()] {
+            for (lit, behind) in [
+                (theme.lit, theme.bar),
+                (theme.lit, theme.field),
+                (theme.hovered, theme.background),
+            ] {
+                let (a, b) = (luminance(lit), luminance(behind));
+                let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(contrast >= 1.12, "{contrast}: {lit:?} on {behind:?}");
+            }
+        }
+    }
+
     /// 4.5 to 1 is what WCAG AA asks for text of this size.
     #[test]
     fn text_is_readable_on_every_background() {
@@ -110,6 +130,7 @@ mod tests {
                     theme.bar,
                     theme.field,
                     theme.hovered,
+                    theme.lit,
                 ] {
                     let (a, b) = (luminance(text), luminance(behind));
                     let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
@@ -35,8 +36,9 @@ pub trait PlaceSource: Send + Sync {
     /// The places of a group; none when there are none or nobody can tell.
     ///
     /// May wait for a device, so not on the thread that draws the window. Sends nothing over
-    /// the network to look for more.
-    fn places(&self, group: PlaceGroup) -> Vec<Place>;
+    /// the network to look for more. Hands to `early` what it has so far, each time all of it,
+    /// when the rest may take long.
+    fn places(&self, group: PlaceGroup, early: &mut dyn FnMut(&[Place])) -> Vec<Place>;
 }
 
 /// Reads each group on a thread of its own, so that one that hangs holds up no other.
@@ -49,6 +51,8 @@ struct Desk {
     source: Arc<dyn PlaceSource>,
     send: Sender<(PlaceGroup, Vec<Place>)>,
     work: Mutex<[Work; PlaceGroup::ALL.len()]>,
+    /// Whether all places of a group were known once.
+    was_read: [AtomicBool; PlaceGroup::ALL.len()],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,6 +74,7 @@ impl PlaceReader {
                 source,
                 send,
                 work: Mutex::default(),
+                was_read: Default::default(),
             }),
         }
     }
@@ -104,7 +109,15 @@ impl Desk {
 
     fn read(&self, ix: usize, group: PlaceGroup) {
         loop {
-            let places = self.source.places(group);
+            // Later the old places stay until all new ones are known.
+            let mut early = |places: &[Place]| {
+                if !self.was_read[ix].load(Ordering::Relaxed) {
+                    // Fails when the window is gone.
+                    let _ = self.send.send_blocking((group, places.to_vec()));
+                }
+            };
+            let places = self.source.places(group, &mut early);
+            self.was_read[ix].store(true, Ordering::Relaxed);
             // Fails when the window is gone.
             let is_over = self.send.send_blocking((group, places)).is_err();
             let mut work = self.lock();

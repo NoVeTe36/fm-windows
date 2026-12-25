@@ -66,3 +66,30 @@ fn a_group_is_read_once_at_a_time_and_once_more_after_that() {
     assert_eq!(network, ["old", "new"]);
     assert_eq!(reads(), 2);
 }
+
+/// A disk that never answers must not hide the others, nor make them flicker later.
+#[test]
+fn the_first_time_shows_what_is_known_so_far() {
+    let gate = Gate::default();
+    let source = Arc::new(FakePlaces::default());
+    let all = [("C:", r"C:\"), ("D:", r"D:\")];
+    source.set_early(PlaceGroup::Drives, &all[..1], &all, &gate);
+    let reader = PlaceReader::new(source);
+    let next = || {
+        loop {
+            let (group, places) = reader.read.recv_blocking().unwrap();
+            if group == PlaceGroup::Drives {
+                return places.len();
+            }
+        }
+    };
+    reader.refresh();
+    assert_eq!(next(), 1);
+    gate.allow(1);
+    assert_eq!(next(), 2);
+
+    std::thread::sleep(Duration::from_millis(50));
+    reader.refresh();
+    gate.allow(1);
+    assert_eq!(next(), 2);
+}

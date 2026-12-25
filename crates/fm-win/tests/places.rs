@@ -5,7 +5,7 @@ use fm_win::WindowsPlaces;
 
 #[test]
 fn there_are_folders_and_the_drive_of_windows() {
-    let pinned = WindowsPlaces.places(PlaceGroup::Pinned);
+    let pinned = WindowsPlaces.places(PlaceGroup::Pinned, &mut |_| {});
     assert!(!pinned.is_empty());
     for place in &pinned {
         assert!(
@@ -13,7 +13,7 @@ fn there_are_folders_and_the_drive_of_windows() {
             "{place:?}"
         );
     }
-    let drives = WindowsPlaces.places(PlaceGroup::Drives);
+    let drives = WindowsPlaces.places(PlaceGroup::Drives, &mut |_| {});
     let system = std::env::var("SystemDrive").unwrap();
     let system = drives.iter().find(|drive| drive.name.contains(&system));
     let path = system.and_then(|drive| drive.at.path()).unwrap();
@@ -24,7 +24,7 @@ fn there_are_folders_and_the_drive_of_windows() {
 #[test]
 fn shares_and_linux_may_be_missing() {
     for group in [PlaceGroup::Network, PlaceGroup::Linux] {
-        for place in WindowsPlaces.places(group) {
+        for place in WindowsPlaces.places(group, &mut |_| {}) {
             let path = place.at.path().unwrap().to_str().unwrap();
             assert!(path.starts_with(r"\\"), "{place:?}");
         }

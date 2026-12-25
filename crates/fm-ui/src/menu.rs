@@ -204,7 +204,7 @@ impl MenuView {
             .aria_label(label.clone())
             .aria_keyshortcuts(keys)
             .when(self.lit == Some(ix), |row| {
-                row.aria_active_descendant().bg(theme.hovered)
+                row.aria_active_descendant().bg(theme.lit)
             })
             .flex_none()
             .h(px(ROW_HEIGHT))

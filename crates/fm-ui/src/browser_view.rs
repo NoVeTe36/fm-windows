@@ -1239,6 +1239,10 @@ impl BrowserView {
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::right_click))
             .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                // Letting go of the space bar counts as a click too, and has no place.
+                if !matches!(event, ClickEvent::Mouse(_)) {
+                    return;
+                }
                 // Beside the rows it is about none of them.
                 if this.row_at(event.position(), cx).is_none() {
                     this.focus_list(window, cx);
