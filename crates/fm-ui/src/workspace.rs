@@ -87,6 +87,11 @@ pub fn columns(width: f32) -> Columns {
 /// No pane gets narrower than this: the buttons, a path and a filter still fit.
 const NARROWEST_PANE: f32 = 280.0;
 
+/// Whether the list of places leaves room enough for two panes beside it.
+pub fn has_room_for_places(width: f32, places: f32) -> bool {
+    width >= places + 2.0 * NARROWEST_PANE
+}
+
 /// The part of the window for the first pane, brought back to what is allowed.
 pub fn split(wanted: f32, width: f32) -> f32 {
     let least = (NARROWEST_PANE / width).clamp(0.25, 0.5);
@@ -162,6 +167,13 @@ mod tests {
         assert_eq!(columns(519.0), (true, false));
         assert_eq!(columns(400.0), (true, false));
         assert_eq!(columns(399.0), (false, false));
+    }
+
+    #[test]
+    fn a_narrow_window_has_no_places() {
+        assert!(has_room_for_places(1000.0, 210.0));
+        assert!(has_room_for_places(770.0, 210.0));
+        assert!(!has_room_for_places(769.0, 210.0));
     }
 
     #[test]

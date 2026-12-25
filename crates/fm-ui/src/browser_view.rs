@@ -1,22 +1,24 @@
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use fm_core::{Entry, Location, Pick, SortBy, check_new_name, numbered};
 use fm_engine::icon_key;
 use fm_engine::ops::{OpError, Request, Summary};
 use gpui::{
-    Action, App, Bounds, ClickEvent, Context, ElementInputHandler, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, FontWeight, ImageSource, KeyBinding, KeyDownEvent,
-    MouseButton, NavigationDirection, Pixels, Point, Render, Role, ScrollStrategy, Task,
-    UTF16Selection, UniformListScrollHandle, Window, actions, canvas, div, img, prelude::*, px,
-    uniform_list,
+    Action, AnyElement, App, Bounds, ClickEvent, Context, ElementInputHandler, Entity,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, ImageSource,
+    KeyBinding, KeyDownEvent, MouseButton, NavigationDirection, Pixels, Point, Render, RenderImage,
+    Role, ScrollStrategy, Task, UTF16Selection, UniformListScrollHandle, Window, actions, canvas,
+    div, img, prelude::*, px, uniform_list,
 };
 
 use crate::browser::{Browser, BrowserEvent, Notice, Row, Services, Status};
 use crate::icon_cache::IconCache;
 use crate::search::Searching;
+use crate::sidebar::{self, Sidebar};
 use crate::text;
 use crate::text_input::{self, Changed, TextInput};
 use crate::theme::Theme;
@@ -24,7 +26,7 @@ use crate::type_ahead::{BackspaceMeans, TypeAhead, Wanted};
 use crate::workspace::{self, Columns};
 
 const ROW_HEIGHT: f32 = 28.0;
-const ICON_SIZE: f32 = 16.0;
+pub(crate) const ICON_SIZE: f32 = 16.0;
 const DATE_WIDTH: f32 = 150.0;
 const KIND_WIDTH: f32 = 110.0;
 const SIZE_WIDTH: f32 = 100.0;
@@ -176,6 +178,28 @@ fn icon_button(
         .child(icon)
 }
 
+/// An icon, or what stands in for it.
+pub(crate) fn picture(
+    image: Option<Arc<RenderImage>>,
+    symbol: &'static str,
+    color: Hsla,
+    size: f32,
+) -> AnyElement {
+    match image {
+        Some(image) => img(ImageSource::Render(image))
+            .flex_none()
+            .size(px(size))
+            .into_any_element(),
+        None => div()
+            .flex_none()
+            .w(px(size))
+            .font_family(ICONS)
+            .text_color(color)
+            .child(symbol)
+            .into_any_element(),
+    }
+}
+
 /// What stands in for an icon.
 pub(crate) fn symbol(entry: &Entry<'_>) -> &'static str {
     if entry.drive().is_some() {
@@ -235,6 +259,8 @@ pub struct BrowserView {
     pub(crate) left_in: Part,
     columns: Columns,
     is_split: bool,
+    /// The list of places, when it is drawn beside this list.
+    sidebar: Option<Entity<Sidebar>>,
     /// Its rows were given back to save memory, and with them the place in the list.
     has_forgotten: bool,
     /// Something from this list is on screen in a preview.
@@ -284,6 +310,7 @@ impl BrowserView {
             left_in: Part::default(),
             columns: workspace::columns(f32::MAX),
             is_split: false,
+            sidebar: None,
             has_forgotten: false,
             is_previewing: false,
         };
@@ -393,9 +420,26 @@ impl BrowserView {
 
     /// Leaves out columns that have no room. Called for each frame before this is drawn.
     /// `is_split` says that there is another pane beside it.
-    pub fn set_width(&mut self, width: f32, is_split: bool) {
-        self.columns = workspace::columns(width);
+    pub fn set_layout(&mut self, width: f32, is_split: bool, sidebar: Option<Entity<Sidebar>>) {
+        let places = sidebar.as_ref().map_or(0.0, |_| sidebar::WIDTH);
+        self.columns = workspace::columns(width - places);
         self.is_split = is_split;
+        self.sidebar = sidebar;
+    }
+
+    /// Goes to a place from outside of the list, and gives the list the keyboard.
+    pub fn go_to(&mut self, at: Location, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_list(window, cx);
+        self.browser.update(cx, |browser, cx| browser.go(at, cx));
+    }
+
+    /// Lets the person type the name of another computer.
+    pub fn type_network(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.address.update(cx, |address, cx| {
+            address.set_text(r"\\", cx);
+            address.focus_part(2..2, window, cx);
+        });
+        cx.notify();
     }
 
     pub fn set_previewing(&mut self, is_previewing: bool, cx: &mut Context<Self>) {
@@ -1122,19 +1166,7 @@ impl BrowserView {
                     .gap_2()
                     .pr_3()
                     .when(is_dimmed, |cell| cell.opacity(0.6))
-                    .child(match icon {
-                        Some(icon) => img(ImageSource::Render(icon))
-                            .flex_none()
-                            .size(px(ICON_SIZE))
-                            .into_any_element(),
-                        None => div()
-                            .flex_none()
-                            .w(px(ICON_SIZE))
-                            .font_family(ICONS)
-                            .text_color(icon_color)
-                            .child(symbol)
-                            .into_any_element(),
-                    })
+                    .child(picture(icon, symbol, icon_color, ICON_SIZE))
                     .child(div().min_w_0().truncate().child(name))
                     .children(mark_icon.map(|icon| {
                         div()
@@ -1365,9 +1397,23 @@ impl Render for BrowserView {
             )
             .child(self.bar(cx))
             .children(self.search_field(cx))
-            .child(self.columns(cx))
-            .children(self.name_field(cx))
-            .child(self.list(window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .children(self.sidebar.clone())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.columns(cx))
+                            .children(self.name_field(cx))
+                            .child(self.list(window, cx)),
+                    ),
+            )
             .child(self.status_line(cx))
     }
 }
@@ -1467,14 +1513,14 @@ impl EntityInputHandler for BrowserView {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::Arc;
     use std::time::Instant;
 
     use fm_core::Collation;
     use fm_engine::ops::Jobs;
     use fm_engine::{Change, DateText, Finder, Lister, OpenError, Opener, Watcher};
     use fm_testkit::{
-        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePreview, FakeSource, FakeWatch, folder,
+        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSource, FakeWatch,
+        folder,
     };
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
 
@@ -1529,6 +1575,7 @@ mod tests {
                 jobs: Jobs::new(Arc::new(FakeDisk::new()), Arc::new(FakeDisk::new())),
                 clipboard: Arc::new(FakeClipboard::default()),
                 previews: Arc::new(FakePreview::default()),
+                places: Arc::new(FakePlaces::default()),
             };
             let (view, cx) = cx.add_window_view(|window, cx| {
                 let icons = cx.new(|cx| IconCache::new(Arc::clone(&services.icons), cx));
