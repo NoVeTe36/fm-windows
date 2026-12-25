@@ -1,7 +1,7 @@
 # 0005: Tìm theo tên và xem trước
 
-- Trạng thái: đã kiểm tra trên máy Windows của GitHub, **chưa đo trên máy thật**.
-- Số đo ở đây là của máy GitHub. Máy đó không có card đồ họa và chỉ có vài lõi CPU.
+- Trạng thái: đã kiểm tra trên máy Windows của GitHub. Trên máy thật mới đo phần tìm file.
+- Trừ mục "Trên máy thật", số đo ở đây là của máy GitHub. Máy đó không có card đồ họa và chỉ có vài lõi CPU.
 
 ## Đã biết
 
@@ -15,6 +15,16 @@
 
 Phép tìm trên tìm chữ `a`. App tìm thấy 9.902 file, `dir` tìm thấy 5.511, vì app coi `á`, `ả`, `ạ` cũng là `a` còn
 `dir` thì không. `dir` còn phải mở thêm `cmd` và in kết quả, nên thời gian của hai bên chỉ để tham khảo.
+
+## Trên máy thật
+
+Bản 48984ac, 2026-12-24: 100.000 file trong 5.000 thư mục con, tìm chữ `a`, mười lượt.
+
+| Tiêu chí | Ngưỡng | Trung vị / p95 |
+|---|---|---|
+| Kết quả đầu tiên | 100 ms | 0,9 / 2,9 ms |
+| Tìm xong | 1 s, không chậm hơn `dir /s /b` | 136 / 302 ms |
+| Cùng phép tìm, `dir /s /b` | | 1.089 / 1.261 ms |
 
 ## Ảnh được giải mã ở đâu
 
@@ -54,7 +64,6 @@ làm app hay tiến trình phụ treo.
 
 | Tiêu chí | Ngưỡng |
 |---|---|
-| Cây 100.000 file trên SSD: kết quả đầu tiên / xong | 100 ms / 1 s, không chậm hơn `dir /s` |
 | Khung hình khi cuộn 100.000 kết quả | p99 1,5 chu kỳ quét, không khung nào quá 50 ms |
 | RAM riêng với 100.000 kết quả | 80 MB |
 | Văn bản 1 MB hiện ra | 100 ms |
