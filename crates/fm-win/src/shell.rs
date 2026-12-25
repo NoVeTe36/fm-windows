@@ -147,6 +147,10 @@ mod tests {
     /// `setup` must never start the `setup.cmd` next to it.
     #[test]
     fn a_file_without_extension_does_not_run_the_program_beside_it() {
+        if std::env::var_os("FM_TEST_DIALOGS").is_none() {
+            println!("skipped: FM_TEST_DIALOGS does not allow Windows to ask for an application");
+            return;
+        }
         let folder = std::env::temp_dir().join(format!("fm-win-beside-{}", std::process::id()));
         std::fs::create_dir(&folder).unwrap();
         let file = folder.join("setup");

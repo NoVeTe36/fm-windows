@@ -28,6 +28,8 @@ jobs:
         env:
           # There, nobody misses what was on the clipboard.
           FM_TEST_CLIPBOARD: 1
+          # On a computer that somebody uses, the question of Windows waits for an answer.
+          FM_TEST_DIALOGS: 1
 
   window:
     runs-on: windows-latest
