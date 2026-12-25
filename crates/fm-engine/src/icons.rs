@@ -11,6 +11,16 @@ use fm_core::{DriveKind, Entry, Location};
 pub enum IconKey {
     Folder,
     Drive(DriveKind),
+    /// This computer, above all drives.
+    Computer,
+    /// All other computers.
+    Network,
+    /// A picture that belongs to Windows, such as the one of the folder for downloads: a file
+    /// and which icon in it.
+    Resource {
+        file: PathBuf,
+        index: i32,
+    },
     /// Files with this extension, in lower case. Asking for it touches no file.
     Kind(Vec<u16>),
     /// The icon inside this file, which has to be read. Once the file changes, its old icon,
