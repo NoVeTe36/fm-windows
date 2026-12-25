@@ -33,6 +33,7 @@ fn a_file_is_what_its_content_says() {
     let source = Arc::new(FakePreview::default());
     source.set("text.png", "one\ntwo");
     source.set("picture.txt", PNG);
+    source.set("document", b"%PDF-1.7\n\xe2\xe3\xcf\xd3\n and more");
     source.set("other", b"\0\x01\x02\0");
     let previews = Previews::new(source.clone());
     let show = |name: &str| {
@@ -43,9 +44,13 @@ fn a_file_is_what_its_content_says() {
     };
     assert_eq!(lines(show("text.png")).0, ["one", "two"]);
     assert!(matches!(show("picture.txt"), Ok(Preview::Picture(_))));
+    let Ok(Preview::Picture(page)) = show("document") else {
+        panic!("no page");
+    };
+    assert_eq!(page.pages, Some(3));
     assert_eq!(show("other"), Err(PreviewError::NotSupported));
     assert_eq!(show("nothing"), Err(PreviewError::NotFound));
-    assert_eq!(source.reads().len(), 4);
+    assert_eq!(source.reads().len(), 5);
 }
 
 #[test]

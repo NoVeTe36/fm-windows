@@ -13,6 +13,7 @@ mod linux;
 mod list;
 mod message;
 mod path;
+mod pdf;
 mod picture;
 mod places;
 mod preview;

@@ -58,6 +58,7 @@ pub const PREVIEW_READING: &str = "Đang đọc…";
 pub const PREVIEW_EMPTY: &str = "Tệp rỗng";
 pub const PREVIEW_CUT: &str = "Chỉ hiện phần đầu của tệp";
 pub const PREVIEW_TEXT: &str = "Nội dung văn bản";
+pub const PREVIEW_PAGE: &str = "Trang đầu";
 pub const PREVIEW_PICTURE: &str = "Hình ảnh";
 pub const FOR_ALL: &str = "Làm vậy với mọi trường hợp giống thế này trong tác vụ";
 
@@ -157,6 +158,14 @@ pub fn pixels((width, height): (u32, u32)) -> String {
     format!("{} × {}", count(width.into()), count(height.into()))
 }
 
+/// Which part of a document a preview shows.
+pub fn first_page(pages: u32) -> String {
+    match pages {
+        1 => "1 trang".to_owned(),
+        _ => format!("Trang 1 trong {}", count(pages.into())),
+    }
+}
+
 /// Why a file shows nothing but the facts about it.
 pub fn no_preview(error: PreviewError) -> String {
     match error {
@@ -164,9 +173,10 @@ pub fn no_preview(error: PreviewError) -> String {
         PreviewError::AccessDenied => "Bạn không có quyền đọc tệp này",
         PreviewError::InUse => "Một chương trình khác đang giữ tệp này",
         PreviewError::OnlineOnly => "Tệp chỉ có trên đám mây. Nhấn Enter để tải về và mở",
-        PreviewError::TooLarge => "Ảnh quá lớn để xem trước. Nhấn Enter để mở",
-        PreviewError::Damaged => "Nội dung ảnh bị hỏng",
-        PreviewError::TooSlow => "Ảnh này đọc quá lâu. Nhấn Enter để mở",
+        PreviewError::TooLarge => "Tệp quá lớn để xem trước. Nhấn Enter để mở",
+        PreviewError::Damaged => "Nội dung tệp bị hỏng",
+        PreviewError::TooSlow => "Tệp này đọc quá lâu. Nhấn Enter để mở",
+        PreviewError::Locked => "Tệp có mật khẩu. Nhấn Enter để mở",
         PreviewError::NotSupported => "Loại này không xem trước được. Nhấn Enter để mở",
         PreviewError::Stopped => "",
         PreviewError::Other { code } => {

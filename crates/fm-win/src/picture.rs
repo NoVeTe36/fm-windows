@@ -1,11 +1,11 @@
-//! Decodes pictures with what comes with Windows, in a program that can do no harm.
+//! Decodes pictures and pages with what comes with Windows, in a program that can do no harm.
 
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use fm_core::{PictureKind, picture_kind};
+use fm_core::{PictureKind, is_pdf, picture_kind};
 use fm_engine::{Picture, PreviewError, Stop};
 use windows::Win32::Foundation::{E_OUTOFMEMORY, REGDB_E_CLASSNOTREG};
 use windows::Win32::Graphics::Imaging::{
@@ -24,7 +24,7 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{GUID, Interface, PCWSTR, w};
 
-use crate::sandbox;
+use crate::{pdf, sandbox};
 
 /// The first argument that turns this program into the helper.
 pub const DECODE_PICTURE: &str = "--decode-picture";
@@ -37,13 +37,16 @@ const LONGEST: Duration = Duration::from_secs(5);
 /// Nobody has a larger screen.
 const MOST_WIDTH: u32 = 16_384;
 
-/// Four numbers come before the pixels: width, height, and both before it was made to fit.
-const HEADER: usize = 16;
+/// These numbers come before the pixels: width, height, both before it was made to fit, and
+/// how many pages there are, which is 0 for a picture.
+const NUMBERS: usize = 5;
+const HEADER: usize = NUMBERS * 4;
 
 /// In place of a width, these say why there is no picture.
 const DAMAGED: u32 = u32::MAX;
 const TOO_LARGE: u32 = u32::MAX - 1;
 const NOT_SUPPORTED: u32 = u32::MAX - 2;
+const LOCKED: u32 = u32::MAX - 3;
 
 /// Lets `helper` decode a picture, and believes nothing it says without a look.
 pub(crate) fn decode_apart(
@@ -52,8 +55,9 @@ pub(crate) fn decode_apart(
     within: (u32, u32),
     stop: &Stop,
 ) -> Result<Picture, PreviewError> {
+    let has_pages = is_pdf(bytes);
     // Not worth a process.
-    if picture_kind(bytes).is_none() {
+    if picture_kind(bytes).is_none() && !has_pages {
         return Err(PreviewError::NotSupported);
     }
     let within = (within.0.clamp(1, MOST_WIDTH), within.1.clamp(1, MOST_WIDTH));
@@ -61,10 +65,14 @@ pub(crate) fn decode_apart(
     // One more than there can be, to notice too much.
     let most = HEADER + within.0 as usize * within.1 as usize * 4 + 1;
     let output = sandbox::run(helper, &arguments, bytes, most, LONGEST, stop)?;
-    parse(output, within)
+    parse(output, within, has_pages)
 }
 
-fn parse(mut output: Vec<u8>, within: (u32, u32)) -> Result<Picture, PreviewError> {
+fn parse(
+    mut output: Vec<u8>,
+    within: (u32, u32),
+    has_pages: bool,
+) -> Result<Picture, PreviewError> {
     let Some(header) = output.first_chunk::<HEADER>() else {
         return Err(PreviewError::Damaged);
     };
@@ -79,12 +87,15 @@ fn parse(mut output: Vec<u8>, within: (u32, u32)) -> Result<Picture, PreviewErro
         DAMAGED => return Err(PreviewError::Damaged),
         TOO_LARGE => return Err(PreviewError::TooLarge),
         NOT_SUPPORTED => return Err(PreviewError::NotSupported),
+        LOCKED => return Err(PreviewError::Locked),
         _ => {}
     }
+    let pages = number(4);
     let is_possible = (1..=within.0).contains(&width)
         && (1..=within.1).contains(&height)
         && original.0 >= width
         && original.1 >= height
+        && (pages > 0) == has_pages
         && output.len() - HEADER == width as usize * height as usize * 4;
     if !is_possible {
         return Err(PreviewError::Damaged);
@@ -94,6 +105,7 @@ fn parse(mut output: Vec<u8>, within: (u32, u32)) -> Result<Picture, PreviewErro
         width,
         height,
         original,
+        pages: has_pages.then_some(pages),
         bgra: output,
     })
 }
@@ -128,12 +140,14 @@ pub fn decode_picture() -> ExitCode {
     let (numbers, bgra) = match decode(&bytes, (width, height)) {
         Ok(picture) => {
             let (width, height) = picture.original;
-            let numbers = [picture.width, picture.height, width, height];
+            let pages = picture.pages.unwrap_or(0);
+            let numbers = [picture.width, picture.height, width, height, pages];
             (numbers, picture.bgra)
         }
-        Err(PreviewError::TooLarge) => ([TOO_LARGE; 4], Vec::new()),
-        Err(PreviewError::NotSupported) => ([NOT_SUPPORTED; 4], Vec::new()),
-        Err(_) => ([DAMAGED; 4], Vec::new()),
+        Err(PreviewError::TooLarge) => ([TOO_LARGE; NUMBERS], Vec::new()),
+        Err(PreviewError::NotSupported) => ([NOT_SUPPORTED; NUMBERS], Vec::new()),
+        Err(PreviewError::Locked) => ([LOCKED; NUMBERS], Vec::new()),
+        Err(_) => ([DAMAGED; NUMBERS], Vec::new()),
     };
     let header: Vec<u8> = numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
     let mut output = std::io::stdout().lock();
@@ -149,11 +163,25 @@ pub fn decode_picture() -> ExitCode {
 }
 
 fn decode(bytes: &[u8], within: (u32, u32)) -> Result<Picture, PreviewError> {
-    let kind = picture_kind(bytes).ok_or(PreviewError::NotSupported)?;
     // SAFETY: The first call on this thread. The process ends with it, so nothing undoes it.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
         .ok()
         .map_err(decode_error)?;
+    if is_pdf(bytes) {
+        let (page, pages) = pdf::first_page(bytes, within)?;
+        let mut picture = decode_kind(&page, PictureKind::Bmp, within)?;
+        picture.pages = Some(pages);
+        return Ok(picture);
+    }
+    let kind = picture_kind(bytes).ok_or(PreviewError::NotSupported)?;
+    decode_kind(bytes, kind, within)
+}
+
+fn decode_kind(
+    bytes: &[u8],
+    kind: PictureKind,
+    within: (u32, u32),
+) -> Result<Picture, PreviewError> {
     let (frame, size, turn) = open(bytes, kind)?;
     let is_sideways = turn.0 & WICBitmapTransformRotate90.0 != 0;
     let turned = |(width, height)| {
@@ -171,6 +199,7 @@ fn decode(bytes: &[u8], within: (u32, u32)) -> Result<Picture, PreviewError> {
         width,
         height,
         original: turned(size),
+        pages: None,
         bgra,
     })
 }
@@ -188,8 +217,8 @@ fn open(bytes: &[u8], kind: PictureKind) -> Result<Opened, PreviewError> {
         return Err(PreviewError::TooLarge);
     }
     let decoder = || -> windows::core::Result<IWICBitmapDecoder> {
-        // SAFETY: `bytes` outlives the stream, since the process ends with this work, and
-        // `decode` entered COM on this thread.
+        // SAFETY: `bytes` outlives the stream, since `decode_kind` lets go of all that holds it
+        // before it returns, and `decode` entered COM on this thread.
         unsafe {
             let stream = factory()?.CreateStream()?;
             stream.InitializeFromMemory(bytes)?;
@@ -373,11 +402,21 @@ mod tests {
 
     #[test]
     fn the_helper_is_not_believed() {
-        let answer = |numbers: [u32; 4], len: usize| {
+        let answer_for = |has_pages: bool, numbers: [u32; NUMBERS], len: usize| {
             let mut output: Vec<u8> = numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
             output.resize(HEADER + len, 7);
-            parse(output, (100, 100))
+            parse(output, (100, 100), has_pages)
         };
+        let page = answer_for(true, [2, 3, 2, 3, 7], 24).unwrap();
+        assert_eq!(page.pages, Some(7));
+        for (has_pages, pages) in [(true, 0), (false, 7)] {
+            let answer = answer_for(has_pages, [2, 3, 2, 3, pages], 24);
+            assert_eq!(answer, Err(PreviewError::Damaged));
+        }
+        let locked = answer_for(true, [LOCKED; NUMBERS], 0);
+        assert_eq!(locked, Err(PreviewError::Locked));
+
+        let answer = |[a, b, c, d]: [u32; 4], len| answer_for(false, [a, b, c, d, 0], len);
         let good = answer([2, 3, 20, 30], 24).unwrap();
         assert_eq!((good.width, good.height, good.original), (2, 3, (20, 30)));
         assert_eq!(good.bgra, [7; 24]);
@@ -393,7 +432,10 @@ mod tests {
         ] {
             assert_eq!(answer(numbers, len), Err(PreviewError::Damaged));
         }
-        assert_eq!(parse(vec![0; 15], (9, 9)), Err(PreviewError::Damaged));
+        assert_eq!(
+            parse(vec![0; HEADER - 1], (9, 9), false),
+            Err(PreviewError::Damaged)
+        );
         assert_eq!(answer([TOO_LARGE; 4], 0), Err(PreviewError::TooLarge));
     }
 }

@@ -46,6 +46,13 @@ Windows không bao giờ được dùng.
 200 ảnh hỏng sinh ra từ một seed cố định: 95 ảnh bị từ chối, số còn lại vẫn hiện được một phần. Không ảnh nào
 làm app hay tiến trình phụ treo.
 
+## PDF
+
+- Trang đầu của PDF được vẽ bằng `Windows.Data.Pdf` có sẵn trong Windows, trong đúng tiến trình cô lập nói trên. Không có
+  crate nào thêm vào, và không gọi phần mềm đọc PDF đã cài trong máy.
+- App chỉ nhận về điểm ảnh và số trang. PDF có mật khẩu, hỏng, hơn 64 MB hoặc mất hơn 5 giây thì app chỉ hiện thông tin của file.
+- Trang được vẽ đúng cỡ khung, nên chữ vẫn nét. Muốn xem các trang sau thì mở file bằng Enter.
+
 ## Quyết định
 
 - WebP và HEIF cần gói của Microsoft Store, và gói đó không chạy được trong vùng cô lập trên máy đã thử. App chỉ hiện thông tin

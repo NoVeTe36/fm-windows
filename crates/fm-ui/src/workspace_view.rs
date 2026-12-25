@@ -1639,6 +1639,9 @@ mod tests {
                 let content = match &preview.content {
                     Content::Reading { .. } => "...".to_owned(),
                     Content::Text(text) => text.file.lines.join("|"),
+                    Content::Picture {
+                        pages: Some(pages), ..
+                    } => text::first_page(*pages),
                     Content::Picture { original, .. } => text::pixels(*original),
                     Content::Nothing(reason) => format!("{reason:?}"),
                 };
@@ -3050,6 +3053,16 @@ mod tests {
         // In another folder it is over.
         test.keys("up enter");
         assert_eq!(test.preview(), None);
+    }
+
+    #[gpui::test]
+    fn a_document_shows_its_first_page(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.previews.set(r"C:\note", b"%PDF-1.7\n and more");
+        test.keys("end");
+        test.wait_beside("note", "Trang 1 trong 3");
+        test.keys("space");
+        test.wait_for_preview("note", "Trang 1 trong 3");
     }
 
     #[gpui::test]

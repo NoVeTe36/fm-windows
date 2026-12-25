@@ -37,10 +37,14 @@ fn main() -> ExitCode {
             _ => decode_picture(),
         };
     }
-    let tests: [(&str, fn()); 6] = [
+    let tests: [(&str, fn()); 7] = [
         (
             "known_pictures_come_out_right",
             known_pictures_come_out_right,
+        ),
+        (
+            "the_first_page_comes_out_right",
+            the_first_page_comes_out_right,
         ),
         ("pictures_are_made_to_fit", pictures_are_made_to_fit),
         (
@@ -260,6 +264,58 @@ fn known_pictures_come_out_right() {
     }
 }
 
+/// A PDF with red, green, blue and white in the corners of its first page. The size is for a
+/// page that is not turned.
+fn pdf(width: u32, height: u32, turn: u32, pages: usize) -> Vec<u8> {
+    let (w, h) = (width / 2, height / 2);
+    // Here the origin is at the bottom left.
+    let content = format!(
+        "1 0 0 rg 0 {h} {w} {h} re f 0 1 0 rg {w} {h} {w} {h} re f 0 0 1 rg 0 0 {w} {h} re f"
+    );
+    let page = format!(
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 {width} {height}]/Rotate {turn}/Contents 3 0 R>>"
+    );
+    let kids: Vec<_> = (0..pages).map(|ix| format!("{} 0 R", ix + 4)).collect();
+    let mut objects = vec![
+        "<</Type/Catalog/Pages 2 0 R>>".to_owned(),
+        format!("<</Type/Pages/Count {pages}/Kids[{}]>>", kids.join(" ")),
+        format!("<</Length {}>>stream\n{content}\nendstream", content.len()),
+    ];
+    objects.extend(std::iter::repeat_n(page, pages));
+    let mut file = "%PDF-1.4\n".to_owned();
+    let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+    for (ix, object) in objects.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", file.len());
+        file += &format!("{} 0 obj\n{object}\nendobj\n", ix + 1);
+    }
+    let end = format!(
+        "trailer\n<</Size {}/Root 1 0 R>>\nstartxref\n{}\n%%EOF\n",
+        objects.len() + 1,
+        file.len()
+    );
+    (file + &table + &end).into_bytes()
+}
+
+fn the_first_page_comes_out_right() {
+    for _ in 0..3 {
+        let start = Instant::now();
+        show(&pdf(595, 842, 0, 1), (1536, 864)).unwrap();
+        println!("one page, PDF: {:?}", start.elapsed());
+    }
+    let page = show(&pdf(200, 100, 0, 3), (600, 600)).unwrap();
+    assert_eq!((page.width, page.height, page.pages), (600, 300, Some(3)));
+    assert_corners(&page, [RED, GREEN, BLUE, WHITE], "a page");
+    let page = show(&pdf(200, 100, 90, 1), (600, 600)).unwrap();
+    assert_eq!((page.width, page.height, page.pages), (300, 600, Some(1)));
+    assert_corners(&page, [BLUE, RED, WHITE, GREEN], "a turned page");
+
+    // Made with the password "secret".
+    let locked = include_bytes!("data/locked.pdf");
+    assert_eq!(show(locked, (600, 600)), Err(PreviewError::Locked));
+    let nothing = show(b"%PDF-1.7\n and more", (600, 600));
+    assert_eq!(nothing, Err(PreviewError::Damaged));
+}
+
 fn pictures_are_made_to_fit() {
     let jpeg = encode(&GUID_ContainerFormatJpeg, 480, 320);
     for bytes in [&jpeg, &encode(&GUID_ContainerFormatPng, 480, 320)] {
@@ -301,6 +357,7 @@ fn damaged_pictures_are_only_an_error() {
         encode(&GUID_ContainerFormatGif, 48, 32),
         encode(&GUID_ContainerFormatTiff, 48, 32),
         icon(),
+        pdf(48, 32, 0, 2),
     ];
     let mut numbers = Numbers(20_261_224);
     let damaged: Vec<Vec<u8>> = (0..200)
@@ -399,7 +456,7 @@ fn try_to_escape() -> ExitCode {
         std::env::vars().any(|(name, _)| name == "USERNAME" || name == "USERPROFILE"),
     ];
     let mut output = Vec::new();
-    for number in [WAYS as u32, 1, WAYS as u32, 1] {
+    for number in [WAYS as u32, 1, WAYS as u32, 1, 0] {
         output.extend(number.to_le_bytes());
     }
     for is_open in ways {
@@ -430,7 +487,7 @@ fn the_helper_is_locked_in() {
         .unwrap();
     free.stdin.take().unwrap().write_all(&input).unwrap();
     let free = free.wait_with_output().unwrap();
-    let free: Vec<u8> = free.stdout[16..].chunks(4).map(|way| way[0]).collect();
+    let free: Vec<u8> = free.stdout[20..].chunks(4).map(|way| way[0]).collect();
     // Whether the first one works depends on the network.
     assert_eq!(free[1..], [1; WAYS - 1], "without a sandbox: {free:?}");
     fs::remove_file(folder.0.join("secret.new")).unwrap();

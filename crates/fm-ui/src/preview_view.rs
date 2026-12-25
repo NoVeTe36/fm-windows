@@ -194,13 +194,21 @@ impl Render for PreviewView {
                 }
                 self.lines(content)
             }
-            Content::Picture { image, original } => {
-                facts = format!("{facts} · {}", text::pixels(*original));
+            Content::Picture {
+                image,
+                original,
+                pages,
+            } => {
+                let (label, fact) = match pages {
+                    Some(pages) => (text::PREVIEW_PAGE, text::first_page(*pages)),
+                    None => (text::PREVIEW_PICTURE, text::pixels(*original)),
+                };
+                facts = format!("{facts} · {fact}");
                 // An image by itself says nothing to a screen reader.
                 div()
                     .id("preview picture")
                     .role(Role::Image)
-                    .aria_label(text::PREVIEW_PICTURE)
+                    .aria_label(label)
                     .size_full()
                     .child(
                         img(ImageSource::Render(Arc::clone(image)))

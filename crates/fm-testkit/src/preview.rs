@@ -64,10 +64,10 @@ impl PreviewSource for FakePreview {
         Some(bytes.iter().map(|&byte| char::from(byte)).collect())
     }
 
-    /// Every picture is one gray pixel.
+    /// Every picture is one gray pixel, and every PDF has three pages.
     fn picture(
         &self,
-        _: Vec<u8>,
+        bytes: Vec<u8>,
         within: (u32, u32),
         stop: &Stop,
     ) -> Result<Picture, PreviewError> {
@@ -79,6 +79,7 @@ impl PreviewSource for FakePreview {
             width: 1,
             height: 1,
             original: (400, 300),
+            pages: bytes.starts_with(b"%PDF-").then_some(3),
             bgra: vec![128; 4],
         })
     }
