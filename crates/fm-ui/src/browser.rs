@@ -45,6 +45,16 @@ pub struct Row {
     name: Vec<u16>,
 }
 
+/// See [`Browser::subject`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Subject {
+    location: Location,
+    picks: u64,
+    arrivals: u64,
+    chosen: usize,
+    focused: Option<Row>,
+}
+
 /// How long new files may take to show up in the list and still be chosen there.
 const ARRIVAL: Duration = Duration::from_secs(5);
 
@@ -142,6 +152,8 @@ pub struct Browser {
     awaited: Option<Awaited>,
     /// How often the person chose something here.
     picks: u64,
+    /// How often new files were chosen by themselves.
+    arrivals: u64,
     sort: Sort,
     filter: Filter,
     show_hidden: bool,
@@ -248,6 +260,7 @@ impl Browser {
             gone_from: None,
             awaited: None,
             picks: 0,
+            arrivals: 0,
             sort: Sort::default(),
             filter: Filter::default(),
             show_hidden,
@@ -659,6 +672,35 @@ impl Browser {
         cx.notify();
     }
 
+    pub fn choose_none(&mut self, cx: &mut Context<Self>) {
+        self.selection.choose_all(0);
+        self.picked();
+        cx.notify();
+    }
+
+    /// Whether files or folders are chosen, which drives are not.
+    pub fn has_files_chosen(&self) -> bool {
+        self.has_chosen() && *self.location() != Location::Drives
+    }
+
+    /// The row the keyboard is at, if that is chosen and no other.
+    pub fn only_chosen(&self) -> Option<usize> {
+        let is_only = self.selection.is_only_focus();
+        self.focused().filter(|_| is_only)
+    }
+
+    /// What a command would now be about. As long as this stays the same, it means the same
+    /// files.
+    pub fn subject(&self) -> Subject {
+        Subject {
+            location: self.location().clone(),
+            picks: self.picks,
+            arrivals: self.arrivals,
+            chosen: self.selection.len(),
+            focused: self.focused().and_then(|position| self.row(position)),
+        }
+    }
+
     /// The person chose, so nothing else is to be chosen for them.
     fn picked(&mut self) {
         self.chooses_found = false;
@@ -714,6 +756,7 @@ impl Browser {
                 self.gone_from = None;
             }
             self.selection.add(&found);
+            self.arrivals += 1;
             if std::mem::take(&mut awaited.is_first) {
                 let first = self.focused().and_then(|position| self.entry(position));
                 let first = first.map(|entry| entry.name().to_vec());
@@ -776,8 +819,14 @@ impl Browser {
             // The newest and the largest are what people look for.
             matches!(by, SortBy::Modified | SortBy::Size)
         };
-        self.sort = Sort { by, descending };
-        self.rearrange(cx);
+        self.set_sort(Sort { by, descending }, cx);
+    }
+
+    pub fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        if sort != self.sort {
+            self.sort = sort;
+            self.rearrange(cx);
+        }
     }
 
     pub fn set_filter(&mut self, text: &str, cx: &mut Context<Self>) {

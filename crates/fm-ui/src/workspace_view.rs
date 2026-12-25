@@ -15,9 +15,10 @@ use gpui::{
 
 use crate::browser::{Browser, Notice, Services};
 use crate::browser_view::{
-    self, BrowserView, BrowserViewEvent, ClosePreview, CopyAcross, ICON_SIZE, ICONS, MoveAcross,
-    PageDownInPreview, PageUpInPreview, picture,
+    self, BrowserView, BrowserViewEvent, ClosePreview, CopyAcross, ICON_SIZE, ICONS, Layout,
+    MoveAcross, PageDownInPreview, PageUpInPreview, picture,
 };
+use crate::command::Command;
 use crate::icon_cache::IconCache;
 use crate::jobs::{Ended, JobList, ShowErrors};
 use crate::places::Places;
@@ -236,7 +237,7 @@ impl WorkspaceView {
             this.go_from_sidebar(event, window, cx);
         })
         .detach();
-        let first = Self::tab(&services, &icons, start, window, cx);
+        let first = Self::tab(&services, &icons, &places, start, window, cx);
         let jobs = cx.new(|_| JobList::new(services.jobs.clone()));
         cx.observe_in(&jobs, window, |this, _, window, cx| {
             this.jobs_changed(window, cx);
@@ -305,11 +306,13 @@ impl WorkspaceView {
     fn tab(
         services: &Services,
         icons: &Entity<IconCache>,
+        places: &Entity<Places>,
         at: Location,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Tab {
-        let view = cx.new(|cx| BrowserView::new(services.clone(), icons.clone(), at, cx));
+        let view =
+            cx.new(|cx| BrowserView::new(services.clone(), icons.clone(), places.clone(), at, cx));
         cx.subscribe_in(&view, window, |this, view, event, window, cx| match event {
             BrowserViewEvent::Moved => {
                 if view == this.active_view() {
@@ -319,6 +322,7 @@ impl WorkspaceView {
             }
             BrowserViewEvent::OpenInTab(folder) => this.open(folder.clone(), window, cx),
             BrowserViewEvent::Preview => this.toggle_preview(window, cx),
+            BrowserViewEvent::Act(command) => this.act(view, *command, window, cx),
             BrowserViewEvent::Name(request) => {
                 let jobs = &this.jobs;
                 let id = jobs.update(cx, |jobs, cx| jobs.start(request.clone(), cx));
@@ -397,7 +401,7 @@ impl WorkspaceView {
     }
 
     /// Before another tab or pane becomes the active one.
-    fn leave(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_preview(cx);
         self.active_view()
             .update(cx, |view, cx| view.leave(window, cx));
@@ -473,7 +477,7 @@ impl WorkspaceView {
     }
 
     fn open(&mut self, at: Location, window: &mut Window, cx: &mut Context<Self>) {
-        let tab = Self::tab(&self.services, &self.icons, at, window, cx);
+        let tab = Self::tab(&self.services, &self.icons, &self.places, at, window, cx);
         self.change_tabs(window, cx, |tabs| tabs.open(tab));
     }
 
@@ -531,7 +535,7 @@ impl WorkspaceView {
         }
         self.leave(window, cx);
         let here = self.active_view().read(cx).location(cx).clone();
-        let tab = Self::tab(&self.services, &self.icons, here, window, cx);
+        let tab = Self::tab(&self.services, &self.icons, &self.places, here, window, cx);
         self.panes.push(Pane::new(tab));
         self.active = 1;
         self.arrive(window, cx);
@@ -1016,6 +1020,26 @@ impl WorkspaceView {
             )
     }
 
+    /// Does what a button or a menu of `view` says, exactly as if its key were pressed there.
+    fn act(
+        &mut self,
+        view: &Entity<BrowserView>,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.panes.iter().position(|pane| pane.view() == view);
+        // A question comes first, and a tab out of sight has no buttons.
+        let (Some(pane), None) = (pane, &self.asking) else {
+            return;
+        };
+        self.activate(pane, window, cx);
+        view.update(cx, |view, cx| view.focus_list(window, cx));
+        if let Some(action) = command.action() {
+            window.dispatch_action(action, cx);
+        }
+    }
+
     fn go_from_sidebar(
         &mut self,
         event: &SidebarEvent,
@@ -1044,8 +1068,14 @@ impl WorkspaceView {
         let theme = Theme::of(cx);
         let is_split = self.panes.len() == 2;
         let is_active = ix == self.active;
+        let layout = Layout {
+            width,
+            is_split,
+            wants_sidebar: self.wants_sidebar,
+            sidebar,
+        };
         let view = self.panes[ix].view().clone();
-        view.update(cx, |view, _| view.set_layout(width, is_split, sidebar));
+        view.update(cx, |view, _| view.set_layout(layout));
         div()
             .id(("pane", ix))
             .h_full()
@@ -1278,6 +1308,7 @@ mod tests {
     use super::*;
     use crate::browser::{Browser, Status};
     use crate::jobs::State;
+    use crate::menu::Entry;
     use crate::preview::Content;
 
     struct Plain;
@@ -3203,5 +3234,393 @@ mod tests {
             workspace.places.read(cx).group(PlaceGroup::Drives).count() == 1
         });
         assert!(!test.is_shown("place Data (D:)"));
+    }
+
+    impl Test<'_> {
+        fn right_click(&mut self, what: &'static str) {
+            let at = self.bounds(what).center();
+            self.right_click_at(at);
+        }
+
+        fn right_click_at(&mut self, at: gpui::Point<gpui::Pixels>) {
+            self.cx
+                .simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+            self.cx
+                .simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+            self.cx.run_until_parked();
+        }
+
+        fn recycled(&self) -> Vec<String> {
+            let paths = self.disk.recycled();
+            paths.iter().map(|path| text::name(path)).collect()
+        }
+
+        /// The names of the files that are really in a folder.
+        fn files(&self, folder: &str) -> Vec<String> {
+            let tree = self.disk.tree();
+            let below = format!(r"{folder}\");
+            let names = tree.iter().filter_map(|line| line.strip_prefix(&below));
+            let name = |line: &str| line.split([' ', '=']).next().unwrap_or(line).to_owned();
+            names.map(name).collect()
+        }
+
+        /// The entries of the open menu that can be chosen, and `-` before the others.
+        fn menu(&mut self) -> Vec<String> {
+            self.workspace.read_with(self.cx, |workspace, cx| {
+                let Some(menu) = workspace.active_view().read(cx).menu() else {
+                    return Vec::new();
+                };
+                let entries = menu.read(cx).entries().iter();
+                let label = |entry: &Entry| match entry {
+                    Entry::Line => None,
+                    Entry::Item {
+                        label,
+                        is_enabled: true,
+                        ..
+                    } => Some(label.to_string()),
+                    Entry::Item { label, .. } => Some(format!("-{label}")),
+                };
+                entries.filter_map(label).collect()
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn every_command_is_what_its_key_does(cx: &mut TestAppContext) {
+        use Command::*;
+        let test = Test::new(cx);
+        for command in [
+            NewFolder,
+            Cut,
+            Copy,
+            Paste,
+            Rename,
+            Recycle,
+            Erase,
+            Open,
+            OpenInTab,
+            OpenPlace,
+            CopyAcross,
+            MoveAcross,
+            ChooseAll,
+            Refresh,
+            FindBelow,
+            ToggleHidden,
+            ToggleSecondPane,
+        ] {
+            let action = command.action().unwrap();
+            let keys = command.keys().to_lowercase().replace('+', "-");
+            let keys: &str = keys.leak();
+            let wanted = Keystroke::parse(keys).unwrap();
+            let is_bound = test.cx.update(|_, cx| {
+                let keymap = cx.key_bindings();
+                let keymap = keymap.borrow();
+                let mut bindings = keymap.bindings_for_action(&*action);
+                bindings.any(|binding| *binding.keystrokes()[0].inner() == wanted)
+            });
+            assert!(is_bound, "{command:?} and {keys}");
+        }
+    }
+
+    #[gpui::test]
+    fn the_buttons_know_what_is_chosen(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        // Nothing is chosen, so nothing happens and nothing is asked.
+        for button in [
+            "button Xóa vào Thùng rác",
+            "button Đổi tên",
+            "button Cắt",
+            "button Chép",
+        ] {
+            test.click(button);
+        }
+        assert_eq!(test.jobs(), Vec::<String>::new());
+        assert_eq!(test.name_field(), None);
+
+        test.keys("home");
+        test.click("button Đổi tên");
+        assert_eq!(test.name_field().unwrap().1, "a1");
+        test.keys("escape");
+        test.click("button Thư mục mới");
+        assert_eq!(test.name_field().unwrap().1, text::NEW_FOLDER_NAME);
+        test.keys("escape");
+        test.click("button Xóa vào Thùng rác");
+        test.idle();
+        assert_eq!(test.recycled(), ["a1"]);
+    }
+
+    #[gpui::test]
+    fn cut_and_paste_with_the_mouse(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("home");
+        test.click("button Cắt");
+        test.idle();
+        test.go(r"C:\b");
+        test.click("button Dán");
+        test.idle();
+        assert_eq!(test.files(r"C:\b"), ["a1", "b1"]);
+        assert_eq!(test.files(r"C:\a"), ["a2"]);
+    }
+
+    /// The one mistake that must never happen.
+    #[gpui::test]
+    fn a_button_deletes_in_its_own_pane(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("ctrl-\\");
+        test.go(r"C:\b");
+        test.keys("home f6 home");
+        assert_eq!(test.active_pane(), 0);
+        // Both panes have such a button, and the last one drawn is the one on the right.
+        let right = test.bounds("button Xóa vào Thùng rác").center();
+        assert!(right.x > px(600.0));
+        test.cx.simulate_click(right, Modifiers::default());
+        test.idle();
+        assert_eq!(test.recycled(), ["b1"]);
+
+        // A screen reader can press it without a mouse coming near the pane.
+        test.keys("f6");
+        assert_eq!(test.active_pane(), 0);
+        let view = test
+            .workspace
+            .read_with(test.cx, |workspace, _| workspace.panes[1].view().clone());
+        test.cx.update(|window, cx| {
+            test.workspace.update(cx, |workspace, cx| {
+                workspace.act(&view, Command::NewFolder, window, cx);
+            });
+        });
+        test.cx.run_until_parked();
+        assert_eq!(test.active_pane(), 1);
+        assert!(test.name_field().is_some());
+    }
+
+    #[gpui::test]
+    fn a_right_click_is_about_the_row_it_hits(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("home");
+        test.right_click("row 1");
+        assert_eq!(test.shown(), ["a1", "[a2]"]);
+        assert_eq!(
+            test.menu(),
+            [
+                "Mở",
+                "-Mở trong tab mới",
+                "Xem trước",
+                "Cắt",
+                "Chép",
+                "Đổi tên",
+                "Xóa vào Thùng rác",
+                "Xóa hẳn…",
+            ]
+        );
+        test.click("item Xóa vào Thùng rác");
+        test.idle();
+        assert_eq!(test.recycled(), ["a2"]);
+        assert_eq!(test.menu(), Vec::<String>::new());
+    }
+
+    #[gpui::test]
+    fn a_right_click_on_one_of_several_is_about_all(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("ctrl-a");
+        test.right_click("row 0");
+        assert_eq!(test.chosen(), ["a1", "a2"]);
+        assert!(test.menu().contains(&"-Đổi tên".to_owned()));
+        // Erasing asks here just as it does with the key.
+        test.click("item Xóa hẳn…");
+        test.asked();
+        assert_eq!(test.files(r"C:\a"), ["a1", "a2"]);
+        test.press("escape");
+        test.idle();
+    }
+
+    #[gpui::test]
+    fn a_right_click_beside_the_rows_is_about_the_folder(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("home");
+        let below = test.bounds("row 1").center() + point(px(0.0), px(100.0));
+        test.right_click_at(below);
+        assert_eq!(test.chosen(), Vec::<String>::new());
+        assert_eq!(test.menu()[..2], ["Thư mục mới", "Dán"]);
+        test.press("escape");
+        assert_eq!(test.menu(), Vec::<String>::new());
+        // The keyboard is back in the list.
+        test.keys("home");
+        assert_eq!(test.shown(), ["[a1]", "a2"]);
+    }
+
+    #[gpui::test]
+    fn a_menu_goes_when_its_file_goes(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.right_click("row 0");
+        let delete = test.bounds("item Xóa vào Thùng rác").center();
+        test.source.set(r"C:\a", Answer::names(&["a2", "a3"]));
+        test.watch.report(r"C:\a", Change::Changed);
+        test.until("the other list", |workspace, cx| {
+            shown(browser(workspace, cx))[0].contains("a2")
+        });
+        assert_eq!(test.menu(), Vec::<String>::new());
+        test.cx.simulate_click(delete, Modifiers::default());
+        test.idle();
+        assert_eq!(test.jobs(), Vec::<String>::new());
+    }
+
+    #[gpui::test]
+    fn a_menu_stays_while_its_file_does(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.right_click("row 1");
+        test.source.set(r"C:\a", Answer::names(&["a0", "a1", "a2"]));
+        test.watch.report(r"C:\a", Change::Changed);
+        test.until("the other list", |workspace, cx| {
+            browser(workspace, cx).len() == 3
+        });
+        test.click("item Xóa vào Thùng rác");
+        test.idle();
+        assert_eq!(test.recycled(), ["a2"]);
+    }
+
+    #[gpui::test]
+    fn the_keyboard_works_a_menu(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("end shift-f10");
+        assert_eq!(test.menu()[0], "Mở");
+        // Up from the first one is the last one: erase. Before that, delete and rename.
+        for key in ["up", "up", "up", "enter"] {
+            test.press(key);
+        }
+        assert_eq!(test.name_field().unwrap().1, "a2");
+        test.keys("escape");
+        // A letter in a menu is no letter for the list below it.
+        test.keys("home menu");
+        test.cx.simulate_input("a2");
+        test.press("escape");
+        assert_eq!(test.shown(), ["[a1]", "a2"]);
+        // Another tab has no use for this menu.
+        test.keys("menu ctrl-t");
+        assert_eq!(test.tabs(), ["a [a]"]);
+        test.keys("ctrl-tab");
+        assert_eq!(test.menu(), Vec::<String>::new());
+    }
+
+    #[gpui::test]
+    fn the_sort_menu_sorts(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.click("button Sắp xếp");
+        test.click("item Giảm dần");
+        assert_eq!(test.shown(), ["a2", "a1"]);
+        test.click("button Sắp xếp");
+        test.click("item Giảm dần");
+        assert_eq!(test.shown(), ["a2", "a1"]);
+        // A second click on the button closes its menu.
+        test.click("button Sắp xếp");
+        assert!(test.is_shown("menu"));
+        test.click("button Sắp xếp");
+        assert!(!test.is_shown("menu"));
+        test.click("button Xem");
+        test.click("item Hai khung cạnh nhau");
+        assert_eq!(test.tabs(), ["[a]", "[a]"]);
+    }
+
+    #[gpui::test]
+    fn a_menu_fits_into_a_small_window(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.resize(640.0, 320.0);
+        test.keys("ctrl-\\");
+        test.click("button Lệnh khác");
+        let menu = test.bounds("menu");
+        assert!(menu.top() >= px(0.0) && menu.bottom() <= px(320.0));
+        assert!(menu.left() >= px(0.0) && menu.right() <= px(640.0));
+        // All other menus are in this one, and the keyboard reaches the end of it.
+        test.press("end");
+        assert!(test.bounds("item Cột bên trái").bottom() <= menu.bottom());
+        test.press("enter");
+        assert!(
+            !test
+                .workspace
+                .read_with(test.cx, |this, _| this.wants_sidebar)
+        );
+    }
+
+    #[gpui::test]
+    fn each_part_of_the_address_leads_there(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set(r"C:\a\Ảnh cưới", Answer::names(&["1.jpg"]));
+        test.go(r"C:\a\Ảnh cưới");
+        assert!(test.is_shown("part Ảnh cưới"));
+        test.click("part a");
+        assert_eq!(test.place(), folder(r"C:\a"));
+        test.keys("home");
+        assert_eq!(test.shown(), ["[a1]", "a2"]);
+        test.click("part Windows (C:)");
+        assert_eq!(test.place(), folder(r"C:\"));
+
+        test.source
+            .set(r"\\wsl.localhost\Ubuntu\home", Answer::names(&["me\\"]));
+        test.source
+            .set(r"\\wsl.localhost\Ubuntu\", Answer::names(&["home\\"]));
+        test.go(r"\\wsl.localhost\Ubuntu\home");
+        test.click("part Ubuntu");
+        assert_eq!(test.place(), folder(r"\\wsl.localhost\Ubuntu\"));
+        test.source.set(r"\\nas\docs\x", Answer::names(&[]));
+        test.source.set(r"\\nas\docs\", Answer::names(&["x\\"]));
+        test.go(r"\\nas\docs\x");
+        test.click(r"part docs (\\nas)");
+        assert_eq!(test.place(), folder(r"\\nas\docs\"));
+    }
+
+    #[gpui::test]
+    fn a_long_address_shows_its_end(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let parts: Vec<_> = (0..20).map(|ix| format!("folder number {ix}")).collect();
+        let deep = format!(r"C:\{}", parts.join("\\"));
+        test.source.set(&deep, Answer::names(&["x"]));
+        for width in [1400.0, 640.0] {
+            test.resize(width, 500.0);
+            test.go(&deep);
+            let last = test.bounds("part folder number 19");
+            assert!(last.right() <= test.bounds("parts").right());
+            assert!(!test.is_shown("part folder number 0"));
+        }
+        test.source
+            .set(r"C:\folder number 0", Answer::names(&["found"]));
+        test.click("button Các thư mục phía trên");
+        assert_eq!(test.menu().last().unwrap(), "PC này");
+        for key in ["end", "up", "up", "enter"] {
+            test.press(key);
+        }
+        test.ready();
+        assert_eq!(test.shown(), ["found"]);
+    }
+
+    #[gpui::test]
+    fn the_empty_part_of_the_address_takes_typing(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        let parts = test.bounds("parts");
+        let empty = point(parts.right() - px(10.0), parts.center().y);
+        test.cx.simulate_click(empty, Modifiers::default());
+        assert!(!test.is_shown("parts"));
+        test.cx.simulate_input(r"C:\b");
+        test.keys("enter");
+        assert_eq!(test.shown(), ["b1"]);
+        assert!(test.is_shown("parts"));
+
+        // Half typed and left, it starts from where one is.
+        test.keys("ctrl-l");
+        test.cx.simulate_input("half");
+        test.click("row 0");
+        test.keys("ctrl-l right");
+        test.cx.simulate_input(r"\.");
+        test.keys("enter");
+        assert_eq!(test.place(), folder(r"C:\b"));
     }
 }
