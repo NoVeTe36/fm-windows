@@ -228,6 +228,8 @@ pub struct Layout {
     pub is_split: bool,
     /// The person wants to see the list of places.
     pub wants_sidebar: bool,
+    /// The person wants to see a preview beside the lists.
+    pub wants_preview: bool,
     /// The list of places, when it is drawn beside this list.
     pub sidebar: Option<Entity<Sidebar>>,
 }
@@ -438,6 +440,10 @@ impl BrowserView {
 
     pub(crate) fn wants_sidebar(&self) -> bool {
         self.layout.wants_sidebar
+    }
+
+    pub(crate) fn wants_preview(&self) -> bool {
+        self.layout.wants_preview
     }
 
     /// Goes to a place from outside of the list, and gives the list the keyboard.

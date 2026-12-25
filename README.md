@@ -18,6 +18,7 @@ It browses folders, finds files by name, previews them, copies, moves, renames a
 | Letters | Jump to a name that starts with them |
 | Enter | Open the folder, or the file with its application |
 | Space | Preview the file; arrows go on to the next one, Space or Esc closes it |
+| Alt+P | Show or close the preview beside the lists, which stays and follows what is chosen |
 | Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut and paste files, also from and to Explorer |
 | Ctrl+Shift+C, Ctrl+Shift+X | Copy or move to the other pane |
 | Delete | To the Recycle Bin |

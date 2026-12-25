@@ -92,6 +92,20 @@ pub fn has_room_for_places(width: f32, places: f32) -> bool {
     width >= places + 2.0 * NARROWEST_PANE
 }
 
+/// Narrower than this, a preview shows nothing that is of use.
+const NARROWEST_PREVIEW: f32 = 220.0;
+pub const WIDEST_PREVIEW: f32 = 600.0;
+
+/// How wide the preview beside `panes` lists is, which have `width` together with it. Nothing
+/// when the lists need the room.
+pub fn preview_width(wanted: f32, width: f32, panes: usize) -> f32 {
+    let room = width - panes as f32 * NARROWEST_PANE;
+    if room < NARROWEST_PREVIEW {
+        return 0.0;
+    }
+    wanted.clamp(NARROWEST_PREVIEW, room.min(WIDEST_PREVIEW))
+}
+
 /// The part of the window for the first pane, brought back to what is allowed.
 pub fn split(wanted: f32, width: f32) -> f32 {
     let least = (NARROWEST_PANE / width).clamp(0.25, 0.5);
@@ -174,6 +188,18 @@ mod tests {
         assert!(has_room_for_places(1000.0, 210.0));
         assert!(has_room_for_places(830.0, 210.0));
         assert!(!has_room_for_places(829.0, 210.0));
+    }
+
+    #[test]
+    fn the_preview_leaves_room_for_the_lists() {
+        assert_eq!(preview_width(290.0, 790.0, 1), 290.0);
+        assert_eq!(preview_width(50.0, 790.0, 1), NARROWEST_PREVIEW);
+        assert_eq!(preview_width(5000.0, 790.0, 1), 480.0);
+        assert_eq!(preview_width(5000.0, 3000.0, 1), WIDEST_PREVIEW);
+        assert_eq!(preview_width(290.0, 529.0, 1), 0.0);
+        assert_eq!(preview_width(290.0, 530.0, 1), 220.0);
+        assert_eq!(preview_width(290.0, 790.0, 2), 0.0);
+        assert_eq!(preview_width(290.0, 1000.0, 2), 290.0);
     }
 
     #[test]

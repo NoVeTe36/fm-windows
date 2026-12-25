@@ -27,7 +27,7 @@ use crate::question_view::{self, Decided, QuestionView};
 use crate::sidebar::{self, Sidebar, SidebarEvent};
 use crate::text::{self, Prompt};
 use crate::theme::Theme;
-use crate::workspace::{Tabs, has_room_for_places, split};
+use crate::workspace::{Tabs, has_room_for_places, preview_width, split};
 
 const TITLE_HEIGHT: f32 = 40.0;
 const CONTROL_WIDTH: f32 = 46.0;
@@ -37,6 +37,9 @@ const GRIP_WIDTH: f32 = 40.0;
 const TAB_WIDTH: f32 = 200.0;
 const NARROWEST_TAB: f32 = 90.0;
 const DIVIDER_WIDTH: f32 = 6.0;
+/// Of the preview beside the lists, with its divider. A new window still has room for the
+/// words on the buttons.
+const PREVIEW_WIDTH: f32 = 296.0;
 const ICON_CLOSE: &str = "\u{E8BB}";
 const ICON_ADD: &str = "\u{E710}";
 const ICON_MINIMIZE: &str = "\u{E921}";
@@ -74,6 +77,7 @@ actions!(
         ToggleSecondPane,
         OtherPane,
         ToggleSidebar,
+        TogglePreviewPane,
         Recycle,
         Erase,
         CopyFiles,
@@ -105,6 +109,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-9", Tab9, window),
         KeyBinding::new("ctrl-\\", ToggleSecondPane, window),
         KeyBinding::new("f6", OtherPane, window),
+        KeyBinding::new("alt-p", TogglePreviewPane, window),
         // Only while the keyboard is in the list. In a text field these keys mean the text.
         KeyBinding::new("delete", Recycle, list),
         KeyBinding::new("shift-delete", Erase, list),
@@ -143,6 +148,13 @@ impl Pane {
     fn view(&self) -> &Entity<BrowserView> {
         &self.tabs.active().view
     }
+}
+
+/// A line that the person moves with the mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Divider {
+    Panes,
+    Preview,
 }
 
 /// What a question on the screen is about.
@@ -187,7 +199,7 @@ pub struct WorkspaceView {
     active: usize,
     /// The part of the width for the first of two panes.
     split: f32,
-    is_dragging: bool,
+    dragged: Option<Divider>,
     closed: Vec<Location>,
     /// How often a tab went out of sight.
     left: u64,
@@ -199,6 +211,11 @@ pub struct WorkspaceView {
     asking: Option<(About, Entity<QuestionView>)>,
     /// What the keyboard is at in the active list, on top of the panes.
     preview: Option<Entity<PreviewView>>,
+    /// The person wants to see a preview beside the lists. They may need the room.
+    wants_preview: bool,
+    preview_width: f32,
+    /// What is chosen in the active list, beside the panes. Only there while it is on screen.
+    beside: Option<Entity<PreviewView>>,
     /// Uses the clipboard, one thing after another in the order of the keys.
     clip_work: Task<()>,
     /// The cut that was pasted last. It must not be pasted again.
@@ -278,7 +295,7 @@ impl WorkspaceView {
             panes: vec![Pane::new(first)],
             active: 0,
             split: 0.5,
-            is_dragging: false,
+            dragged: None,
             closed: Vec::new(),
             left: 0,
             jobs,
@@ -286,6 +303,9 @@ impl WorkspaceView {
             namings: HashMap::new(),
             asking: None,
             preview: None,
+            wants_preview: true,
+            preview_width: PREVIEW_WIDTH,
+            beside: None,
             clip_work: Task::ready(()),
             used_cut: None,
             farewell: None,
@@ -374,6 +394,28 @@ impl WorkspaceView {
                 .update(cx, |list, cx| list.set_previewing(false, cx));
             cx.notify();
         }
+    }
+
+    /// Brings the preview beside the lists in line with what is on screen.
+    fn update_beside(&mut self, is_shown: bool, window: &Window, cx: &mut Context<Self>) {
+        if !is_shown {
+            if let Some(beside) = self.beside.take() {
+                beside.update(cx, PreviewView::close);
+            }
+            return;
+        }
+        let list = self.active_view().clone();
+        if let Some(beside) = &self.beside {
+            beside.update(cx, |beside, cx| beside.set_list(&list, cx));
+            return;
+        }
+        let beside = PreviewView::beside(&list, &self.services, window, cx);
+        cx.subscribe(&beside, |this, _, _: &Over, cx| {
+            this.wants_preview = false;
+            cx.notify();
+        })
+        .detach();
+        self.beside = Some(beside);
     }
 
     fn page_in_preview(&self, is_down: bool, cx: &mut Context<Self>) {
@@ -519,7 +561,7 @@ impl WorkspaceView {
             self.bury(tab, cx);
         }
         self.active = 0;
-        self.is_dragging = false;
+        self.dragged = None;
         self.arrive(window, cx);
     }
 
@@ -775,16 +817,26 @@ impl WorkspaceView {
     }
 
     fn drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_dragging {
+        let Some(divider) = self.dragged else {
             return;
-        }
+        };
         if event.pressed_button == Some(MouseButton::Left) {
+            let x = event.position.x.as_f32();
+            let width = window.viewport_size().width.as_f32();
             let places = self.places_width(window);
-            let width = window.viewport_size().width.as_f32() - places;
-            self.split = (event.position.x.as_f32() - places) / width;
+            match divider {
+                Divider::Panes => {
+                    let lists = width - places - self.preview_width(window);
+                    self.split = (x - places) / lists;
+                }
+                Divider::Preview => {
+                    let wanted = width - x + DIVIDER_WIDTH / 2.0;
+                    self.preview_width = preview_width(wanted, width - places, self.panes.len());
+                }
+            }
         } else {
             // The button came up outside of the window.
-            self.is_dragging = false;
+            self.dragged = None;
         }
         cx.notify();
     }
@@ -925,6 +977,15 @@ impl WorkspaceView {
         } else {
             0.0
         }
+    }
+
+    /// The preview beside the lists needs this much of the window, with its divider.
+    fn preview_width(&self, window: &Window) -> f32 {
+        if !self.wants_preview {
+            return 0.0;
+        }
+        let width = window.viewport_size().width.as_f32() - self.places_width(window);
+        preview_width(self.preview_width, width, self.panes.len())
     }
 
     /// The row with all tabs. `first` is how wide the part of the first pane is.
@@ -1072,6 +1133,7 @@ impl WorkspaceView {
             width,
             is_split,
             wants_sidebar: self.wants_sidebar,
+            wants_preview: self.wants_preview,
             sidebar,
         };
         let view = self.panes[ix].view().clone();
@@ -1117,11 +1179,34 @@ impl WorkspaceView {
             .bg(Theme::of(cx).bar)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.is_dragging = true),
+                cx.listener(|this, _, _, _| this.dragged = Some(Divider::Panes)),
             )
             .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                 if event.click_count() == 2 {
                     this.split = 0.5;
+                    cx.notify();
+                }
+            }))
+    }
+
+    fn preview_divider(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .id("preview divider")
+            .debug_selector(|| "preview divider".to_owned())
+            .role(Role::Splitter)
+            .aria_label(text::PREVIEW_DIVIDER)
+            .flex_none()
+            .w(px(DIVIDER_WIDTH))
+            .h_full()
+            .cursor_col_resize()
+            .bg(Theme::of(cx).bar)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.dragged = Some(Divider::Preview)),
+            )
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    this.preview_width = PREVIEW_WIDTH;
                     cx.notify();
                 }
             }))
@@ -1131,9 +1216,12 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
-        let width = window.viewport_size().width.as_f32();
         let is_split = self.panes.len() == 2;
         let places = self.places_width(window);
+        let preview = self.preview_width(window);
+        self.update_beside(preview > 0.0, window, cx);
+        // For the places and the lists.
+        let width = window.viewport_size().width.as_f32() - preview;
         let sidebar = (places > 0.0).then(|| self.sidebar.clone());
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.set_here(self.panes[self.active].view().read(cx).location(cx));
@@ -1156,6 +1244,15 @@ impl Render for WorkspaceView {
             content.push(self.pane(1, rest - first - DIVIDER_WIDTH, None, cx));
         } else {
             content.push(self.pane(0, width, sidebar, cx));
+        }
+        if let Some(beside) = self.beside.clone() {
+            content.push(self.preview_divider(cx).into_any_element());
+            let beside = div()
+                .flex_none()
+                .w(px(preview - DIVIDER_WIDTH))
+                .h_full()
+                .child(beside);
+            content.push(beside.into_any_element());
         }
         let question = self.asking.as_ref().map(|(_, question)| question.clone());
         let panes = div()
@@ -1194,10 +1291,14 @@ impl Render for WorkspaceView {
                 this.wants_sidebar = !this.wants_sidebar;
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &TogglePreviewPane, _, cx| {
+                this.wants_preview = !this.wants_preview;
+                cx.notify();
+            }))
             .on_mouse_move(cx.listener(Self::drag))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.is_dragging = false),
+                cx.listener(|this, _, _, _| this.dragged = None),
             )
             .on_action(cx.listener(|this, _: &Recycle, _, cx| {
                 this.delete_chosen(|items| Request::Recycle { items }, cx);
@@ -1521,26 +1622,52 @@ mod tests {
             })
         }
 
-        /// What the preview shows: the name of a file and what is below it.
-        fn preview(&mut self) -> Option<(String, String)> {
+        /// What a preview shows: the name of a file and what is below it.
+        fn preview_in(
+            &mut self,
+            preview: fn(&WorkspaceView) -> Option<&Entity<PreviewView>>,
+        ) -> Option<(String, String)> {
             self.workspace.read_with(self.cx, |workspace, cx| {
-                let preview = workspace.preview.as_ref()?.read(cx);
+                let preview = preview(workspace)?.read(cx);
                 let content = match &preview.content {
                     Content::Reading { .. } => "...".to_owned(),
                     Content::Text(text) => text.file.lines.join("|"),
                     Content::Picture { original, .. } => text::pixels(*original),
                     Content::Nothing(reason) => format!("{reason:?}"),
                 };
-                Some((preview.about.name.clone(), content))
+                Some((preview.about.as_ref()?.name.clone(), content))
             })
         }
 
+        /// What the preview on top of the list shows.
+        fn preview(&mut self) -> Option<(String, String)> {
+            self.preview_in(|workspace| workspace.preview.as_ref())
+        }
+
+        /// What the preview beside the list shows.
+        fn beside(&mut self) -> Option<(String, String)> {
+            self.preview_in(|workspace| workspace.beside.as_ref())
+        }
+
         fn wait_for_preview(&mut self, name: &str, content: &str) {
+            self.wait_for(Self::preview, name, content);
+        }
+
+        fn wait_beside(&mut self, name: &str, content: &str) {
+            self.wait_for(Self::beside, name, content);
+        }
+
+        fn wait_for(
+            &mut self,
+            preview: fn(&mut Self) -> Option<(String, String)>,
+            name: &str,
+            content: &str,
+        ) {
             let wanted = Some((name.to_owned(), content.to_owned()));
             let start = Instant::now();
             loop {
                 self.cx.run_until_parked();
-                let shown = self.preview();
+                let shown = preview(self);
                 if shown == wanted {
                     return;
                 }
@@ -2921,6 +3048,8 @@ mod tests {
     #[gpui::test]
     fn holding_an_arrow_shows_only_the_last_file(cx: &mut TestAppContext) {
         let mut test = Test::new(cx);
+        // Beside the list there is no other one that reads.
+        test.keys("alt-p");
         let names: Vec<_> = (100..=200).map(|ix| ix.to_string()).collect();
         let names: Vec<_> = names.iter().map(String::as_str).collect();
         test.source.set(r"C:\a", Answer::names(&names));
@@ -2973,6 +3102,8 @@ mod tests {
     #[gpui::test]
     fn the_file_can_change_under_the_preview(cx: &mut TestAppContext) {
         let mut test = Test::new(cx);
+        // Beside the list there is no other one that reads.
+        test.keys("alt-p");
         test.source.set(r"C:\a", Answer::names(&["1", "2", "3"]));
         test.previews.set(r"C:\a\2", "before");
         test.previews.set(r"C:\a\3", "other");
@@ -3076,6 +3207,14 @@ mod tests {
             self.cx
                 .simulate_mouse_down(at, MouseButton::Middle, Modifiers::default());
             self.ready();
+        }
+
+        fn drag(&mut self, from: gpui::Point<gpui::Pixels>, to: gpui::Point<gpui::Pixels>) {
+            let (left, none) = (MouseButton::Left, Modifiers::default());
+            self.cx.simulate_mouse_down(from, left, none);
+            self.cx.simulate_mouse_move(to, left, none);
+            self.cx.simulate_mouse_up(to, left, none);
+            self.cx.run_until_parked();
         }
 
         fn resize(&mut self, width: f32, height: f32) {
@@ -3311,6 +3450,7 @@ mod tests {
             FindBelow,
             ToggleHidden,
             ToggleSecondPane,
+            TogglePreviewPane,
         ] {
             let action = command.action().unwrap();
             let keys = command.keys().to_lowercase().replace('+', "-");
@@ -3545,12 +3685,12 @@ mod tests {
         assert!(menu.left() >= px(0.0) && menu.right() <= px(640.0));
         // All other menus are in this one, and the keyboard reaches the end of it.
         test.press("end");
-        assert!(test.bounds("item Cột bên trái").bottom() <= menu.bottom());
+        assert!(test.bounds("item Khung xem trước").bottom() <= menu.bottom());
         test.press("enter");
         assert!(
             !test
                 .workspace
-                .read_with(test.cx, |this, _| this.wants_sidebar)
+                .read_with(test.cx, |this, _| this.wants_preview)
         );
     }
 
@@ -3608,6 +3748,145 @@ mod tests {
         assert!(!chosen.is_empty());
         test.press("space");
         assert_eq!(test.chosen(), chosen);
+    }
+
+    #[gpui::test]
+    fn the_preview_beside_follows_what_is_chosen(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source
+            .set(r"C:\a", Answer::names(&["1", "2", "3", "4\\"]));
+        test.previews.set(r"C:\a\1", "first");
+        test.previews.set(r"C:\a\2", PNG);
+        test.previews.set(r"C:\a\3", b"\0\x01");
+        test.previews.set(r"C:\note", "note");
+        assert!(test.is_shown("preview pane"));
+        assert_eq!(test.beside(), None);
+        test.keys("end");
+        test.wait_beside("note", "note");
+        // In another folder nothing is chosen at first, and the pane stays.
+        test.go(r"C:\a");
+        assert_eq!(test.beside(), None);
+        assert!(test.is_shown("preview pane"));
+        test.keys("home");
+        test.wait_beside("4", "None");
+        test.keys("down");
+        test.wait_beside("1", "first");
+        test.click("row 2");
+        test.wait_beside("2", "400 × 300");
+        test.keys("down");
+        test.wait_beside("3", "Some(NotSupported)");
+        // More than one is no file to show.
+        test.keys("shift-up");
+        assert_eq!(test.beside(), None);
+        test.keys("up");
+        test.wait_beside("1", "first");
+        // The other keys mean the list, as without the pane.
+        test.keys("escape");
+        assert!(test.is_shown("preview pane"));
+        assert_eq!(test.preview(), None);
+    }
+
+    #[gpui::test]
+    fn the_preview_beside_stays_with_the_keyboard_elsewhere(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.cx.update(|window, _| window.activate_window());
+        test.previews.set(r"C:\note", "text");
+        test.keys("end");
+        test.wait_beside("note", "text");
+        test.keys("ctrl-l");
+        test.wait_beside("note", "text");
+        test.keys("escape");
+        // On top of the list it can be seen larger, and leaves the pane alone.
+        test.keys("space");
+        test.wait_for_preview("note", "text");
+        test.keys("escape");
+        assert_eq!(test.preview(), None);
+        test.wait_beside("note", "text");
+    }
+
+    #[gpui::test]
+    fn the_preview_beside_is_about_the_active_list(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.resize(1400.0, 700.0);
+        test.previews.set(r"C:\note", "text");
+        test.previews.set(r"C:\a\a1", "in a");
+        test.keys("end");
+        test.wait_beside("note", "text");
+        test.keys("ctrl-t");
+        assert_eq!(test.beside(), None);
+        test.go(r"C:\a");
+        test.keys("home");
+        test.wait_beside("a1", "in a");
+        test.keys("ctrl-shift-tab");
+        test.wait_beside("note", "text");
+        test.keys("ctrl-\\");
+        assert_eq!(test.beside(), None);
+        test.keys("f6");
+        test.wait_beside("note", "text");
+    }
+
+    #[gpui::test]
+    fn the_preview_beside_goes_when_not_wanted_or_without_room(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.previews.set(r"C:\note", "text");
+        test.keys("alt-p");
+        assert!(!test.is_shown("preview pane"));
+        test.keys("end");
+        test.cx.executor().advance_clock(Duration::from_secs(1));
+        test.cx.run_until_parked();
+        // Out of sight nothing is read.
+        assert!(test.previews.reads().is_empty());
+        test.click("button Khung xem trước");
+        test.wait_beside("note", "text");
+        // The list still has the keyboard.
+        test.keys("up");
+        assert_eq!(test.shown(), ["a", "b", "[c]", "note"]);
+
+        test.resize(640.0, 500.0);
+        assert!(test.is_shown("preview pane"));
+        test.keys("ctrl-\\");
+        assert!(!test.is_shown("preview pane"));
+        assert_eq!(test.beside(), None);
+        test.resize(1400.0, 500.0);
+        assert!(test.is_shown("preview pane"));
+        test.click("close preview pane");
+        assert!(!test.is_shown("preview pane"));
+    }
+
+    #[gpui::test]
+    fn the_preview_beside_lets_a_deleted_file_go(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set(r"C:\a", Answer::names(&["1", "2", "3"]));
+        test.previews.set(r"C:\a\3", "last");
+        test.go(r"C:\a");
+        test.keys("end");
+        test.wait_beside("3", "last");
+        test.source.set(r"C:\a", Answer::names(&["1", "2"]));
+        test.keys("f5");
+        test.until("the other files", |workspace, cx| {
+            browser(workspace, cx).len() == 2
+        });
+        test.cx.run_until_parked();
+        let shown = test.beside();
+        assert!(shown.is_none_or(|(name, _)| name != "3"));
+    }
+
+    #[gpui::test]
+    fn the_preview_beside_can_be_wider(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.resize(1400.0, 700.0);
+        let before = test.bounds("preview pane");
+        assert_eq!(before.right(), px(1400.0));
+        let from = test.bounds("preview divider").center();
+        let to = point(from.x - px(100.0), from.y);
+        test.drag(from, to);
+        let after = test.bounds("preview pane");
+        assert_eq!(after.size.width, before.size.width + px(100.0));
+        assert_eq!(after.right(), px(1400.0));
+        // The list keeps what it needs.
+        let from = test.bounds("preview divider").center();
+        test.drag(from, point(px(0.0), from.y));
+        assert!(test.bounds("preview pane").size.width <= px(600.0));
     }
 
     #[gpui::test]
