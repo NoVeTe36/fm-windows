@@ -12,7 +12,7 @@ use fm_core::{
 };
 use fm_engine::ops::{Jobs, OpError};
 use fm_engine::{
-    ClipError, DateText, Event, FileClipboard, FindEvent, FindSummary, Finder, Following,
+    Behind, ClipError, DateText, Event, FileClipboard, FindEvent, FindSummary, Finder, Following,
     IconSource, ListError, Lister, OpenError, Opener, PlaceSource, PreviewSource, Search, Signal,
     Watcher,
 };
@@ -619,18 +619,37 @@ impl Browser {
             return;
         };
         let name = entry.display_name();
+        let is_link = entry.is_link();
         self.notice = None;
         cx.notify();
         let opener = Arc::clone(&self.services.opener);
-        let opened = cx.background_spawn(async move { opener.open(&path) });
+        let link = Location::Folder(path.clone());
+        let opened = cx.background_spawn(async move {
+            // Windows says of a link from Linux only that it is one.
+            let file = match is_link.then(|| opener.follow(&path)).transpose()? {
+                Some(Behind::Folder(folder)) => return Ok(Some(folder)),
+                Some(Behind::File(file)) => file,
+                None => path,
+            };
+            opener.open(&file).map(|()| None)
+        });
         cx.spawn(async move |this, cx| {
-            if let Err(error) = opened.await {
-                // Fails only when the window is gone.
-                let _ = this.update(cx, |this, cx| {
+            let opened = opened.await;
+            // Fails only when the window is gone.
+            let _ = this.update(cx, |this, cx| match opened {
+                Ok(None) => {}
+                Ok(Some(folder)) => {
+                    // Whoever went on in the meantime is not taken away from there.
+                    let focused = this.focused();
+                    if focused.and_then(|position| this.target_of(position)) == Some(link) {
+                        this.go(Location::Folder(folder), cx);
+                    }
+                }
+                Err(error) => {
                     this.notice = Some(Notice::CannotOpen { name, error });
                     cx.notify();
-                });
-            }
+                }
+            });
         })
         .detach();
     }
@@ -1345,7 +1364,7 @@ mod tests {
     use std::path::Path;
     use std::sync::Mutex;
 
-    use fm_core::RawEntry;
+    use fm_core::{EntryTable, RawEntry};
     use fm_engine::{Change, OpenError};
     use fm_testkit::{
         Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSource, FakeWatch,
@@ -1371,6 +1390,14 @@ mod tests {
                 return Err(OpenError::NoApplication);
             }
             Ok(())
+        }
+
+        fn follow(&self, link: &Path) -> Result<Behind, OpenError> {
+            match link.file_name().and_then(|name| name.to_str()) {
+                Some("bin") => Ok(Behind::Folder(r"C:\usr\bin".into())),
+                Some("awk") => Ok(Behind::File(r"C:\usr\bin\gawk".into())),
+                _ => Err(OpenError::DeadLink),
+            }
         }
     }
 
@@ -1761,6 +1788,57 @@ mod tests {
                 })
             ));
         });
+    }
+
+    /// What Linux links look like: Windows does not say that one leads to a folder.
+    #[gpui::test]
+    fn links_are_followed_when_opened(cx: &mut TestAppContext) {
+        let mut links = EntryTable::default();
+        for name in ["awk", "bin", "dead"] {
+            let name: Vec<u16> = name.encode_utf16().collect();
+            let link = RawEntry {
+                name: &name,
+                size: 7,
+                modified: 0,
+                attributes: 0x400,
+                reparse_tag: 0xA000_001D,
+                drive: None,
+            };
+            links.push(link).unwrap();
+        }
+        let mut test = Test::new(Answer::default().then_table(links), cx);
+        test.source.set(r"C:\usr\bin", Answer::names(&["gawk"]));
+        test.ready();
+        test.select("awk");
+        test.act(|browser, cx| browser.open_focused(cx));
+        test.cx.run_until_parked();
+        let opened = [PathBuf::from(r"C:\usr\bin\gawk")];
+        assert_eq!(*test.opened.0.lock().unwrap(), opened);
+
+        test.select("dead");
+        test.act(|browser, cx| browser.open_focused(cx));
+        test.cx.run_until_parked();
+        test.browser.read_with(test.cx, |browser, _| {
+            let Some(Notice::CannotOpen { error, .. }) = browser.notice() else {
+                panic!("no notice");
+            };
+            assert_eq!(*error, OpenError::DeadLink);
+        });
+
+        // Somewhere else by the time the answer is there.
+        test.select("bin");
+        test.act(|browser, cx| {
+            browser.open_focused(cx);
+            browser.select(0, cx);
+        });
+        test.cx.run_until_parked();
+        assert_eq!(test.location(), folder(r"C:\"));
+
+        test.select("bin");
+        test.act(|browser, cx| browser.open_focused(cx));
+        test.cx.run_until_parked();
+        assert_eq!(test.location(), folder(r"C:\usr\bin"));
+        assert_eq!(*test.opened.0.lock().unwrap(), opened);
     }
 
     #[gpui::test]

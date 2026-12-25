@@ -9,6 +9,7 @@ mod disk;
 mod drives;
 mod file;
 mod icons;
+mod linux;
 mod list;
 mod message;
 mod path;

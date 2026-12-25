@@ -985,6 +985,17 @@ impl BrowserView {
             )
     }
 
+    /// What a row is called: a drive the way it is in the list of places.
+    pub(crate) fn row_name(&self, position: usize, cx: &App) -> Option<String> {
+        let browser = self.browser.read(cx);
+        let entry = browser.entry(position)?;
+        let places = self.places.read(cx);
+        let given = (browser.place_of(position)? == Location::Drives)
+            .then(|| places.given_name(&Location::Drives.child(entry.name())))
+            .flatten();
+        Some(given.map_or_else(|| entry.display_name(), str::to_owned))
+    }
+
     fn row(
         &self,
         position: usize,
@@ -997,7 +1008,7 @@ impl BrowserView {
         let count = browser.len();
         let is_chosen = browser.is_chosen(position);
         let is_here = browser.focused() == Some(position);
-        let name = entry.display_name();
+        let name = self.row_name(position, cx)?;
         let kind = text::kind(&entry);
         let mark = text::mark(&entry);
         let date = browser.date(entry.modified());
@@ -1480,7 +1491,7 @@ mod tests {
 
     use fm_core::Collation;
     use fm_engine::ops::Jobs;
-    use fm_engine::{Change, DateText, Finder, Lister, OpenError, Opener, Watcher};
+    use fm_engine::{Behind, Change, DateText, Finder, Lister, OpenError, Opener, Watcher};
     use fm_testkit::{
         Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSource, FakeWatch,
         folder,
@@ -1499,6 +1510,10 @@ mod tests {
     impl Opener for Plain {
         fn open(&self, _: &Path) -> Result<(), OpenError> {
             Err(OpenError::NoApplication)
+        }
+
+        fn follow(&self, _: &Path) -> Result<Behind, OpenError> {
+            Err(OpenError::DeadLink)
         }
     }
     impl DateText for Plain {

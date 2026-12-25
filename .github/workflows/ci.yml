@@ -1,6 +1,9 @@
 name: CI
 
-on: push
+# Not on every push: Windows minutes are few and have to stay free.
+on:
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

@@ -1,5 +1,5 @@
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use fm_core::{EntryTable, Location};
 
@@ -85,6 +85,21 @@ pub trait Opener: Send + Sync {
     ///
     /// Fails when nothing was opened, except when the person decided so.
     fn open(&self, path: &Path) -> Result<(), OpenError>;
+
+    /// Finds where a link leads that Windows does not count as a folder. May ask another
+    /// system, so not on the thread that draws the window either.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`OpenError::DeadLink`] when nothing is there, or nobody can tell.
+    fn follow(&self, link: &Path) -> Result<Behind, OpenError>;
+}
+
+/// What a link leads to, with the path that Windows can use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Behind {
+    Folder(PathBuf),
+    File(PathBuf),
 }
 
 /// Why a file could not be opened.
@@ -96,6 +111,8 @@ pub enum OpenError {
     AccessDenied,
     #[error("no application is set for this kind of file")]
     NoApplication,
+    #[error("the link leads nowhere")]
+    DeadLink,
     #[error("the path is too long for other applications")]
     PathTooLong,
     #[error("Windows reported error {code}")]

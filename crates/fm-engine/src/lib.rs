@@ -26,7 +26,7 @@ pub use lister::{Event, Lister, Listing};
 pub use places::{Place, PlaceGroup, PlaceReader, PlaceSource};
 pub use preview::{Picture, Preview, PreviewError, PreviewSource, Previewed, Previews};
 pub use source::{
-    Change, DateText, DirSource, FolderWatch, ListError, OpenError, Opener, WatchError,
+    Behind, Change, DateText, DirSource, FolderWatch, ListError, OpenError, Opener, WatchError,
 };
 pub use stop::Stop;
 pub use watcher::{Following, Pace, Signal, Watcher};

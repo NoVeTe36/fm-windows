@@ -124,6 +124,11 @@ impl Places {
         }
     }
 
+    /// The name of a drive or a share, when Windows said one.
+    pub fn given_name(&self, at: &Location) -> Option<&str> {
+        Some(&self.exactly(at)?.name)
+    }
+
     /// The icon of a location, as far as that is known without a look at it.
     pub fn icon(&self, at: &Location) -> IconKey {
         match self.exactly(at) {
