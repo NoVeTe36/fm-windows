@@ -13,7 +13,8 @@ use fm_core::{
 use fm_engine::ops::{Jobs, OpError};
 use fm_engine::{
     ClipError, DateText, Event, FileClipboard, FindEvent, FindSummary, Finder, Following,
-    IconSource, ListError, Lister, OpenError, Opener, PreviewSource, Search, Signal, Watcher,
+    IconSource, ListError, Lister, OpenError, Opener, PlaceSource, PreviewSource, Search, Signal,
+    Watcher,
 };
 use gpui::{AppContext, Context, EventEmitter, Task};
 
@@ -29,6 +30,7 @@ pub struct Services {
     pub icons: Arc<dyn IconSource>,
     pub jobs: Jobs,
     pub clipboard: Arc<dyn FileClipboard>,
+    pub places: Arc<dyn PlaceSource>,
     pub previews: Arc<dyn PreviewSource>,
 }
 
@@ -41,6 +43,16 @@ const WATCH_FIRST: Duration = Duration::from_millis(200);
 pub struct Row {
     folder: Option<PathBuf>,
     name: Vec<u16>,
+}
+
+/// See [`Browser::subject`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Subject {
+    location: Location,
+    picks: u64,
+    arrivals: u64,
+    chosen: usize,
+    focused: Option<Row>,
 }
 
 /// How long new files may take to show up in the list and still be chosen there.
@@ -140,6 +152,8 @@ pub struct Browser {
     awaited: Option<Awaited>,
     /// How often the person chose something here.
     picks: u64,
+    /// How often new files were chosen by themselves.
+    arrivals: u64,
     sort: Sort,
     filter: Filter,
     show_hidden: bool,
@@ -246,6 +260,7 @@ impl Browser {
             gone_from: None,
             awaited: None,
             picks: 0,
+            arrivals: 0,
             sort: Sort::default(),
             filter: Filter::default(),
             show_hidden,
@@ -657,6 +672,35 @@ impl Browser {
         cx.notify();
     }
 
+    pub fn choose_none(&mut self, cx: &mut Context<Self>) {
+        self.selection.choose_all(0);
+        self.picked();
+        cx.notify();
+    }
+
+    /// Whether files or folders are chosen, which drives are not.
+    pub fn has_files_chosen(&self) -> bool {
+        self.has_chosen() && *self.location() != Location::Drives
+    }
+
+    /// The row the keyboard is at, if that is chosen and no other.
+    pub fn only_chosen(&self) -> Option<usize> {
+        let is_only = self.selection.is_only_focus();
+        self.focused().filter(|_| is_only)
+    }
+
+    /// What a command would now be about. As long as this stays the same, it means the same
+    /// files.
+    pub fn subject(&self) -> Subject {
+        Subject {
+            location: self.location().clone(),
+            picks: self.picks,
+            arrivals: self.arrivals,
+            chosen: self.selection.len(),
+            focused: self.focused().and_then(|position| self.row(position)),
+        }
+    }
+
     /// The person chose, so nothing else is to be chosen for them.
     fn picked(&mut self) {
         self.chooses_found = false;
@@ -712,6 +756,7 @@ impl Browser {
                 self.gone_from = None;
             }
             self.selection.add(&found);
+            self.arrivals += 1;
             if std::mem::take(&mut awaited.is_first) {
                 let first = self.focused().and_then(|position| self.entry(position));
                 let first = first.map(|entry| entry.name().to_vec());
@@ -774,8 +819,14 @@ impl Browser {
             // The newest and the largest are what people look for.
             matches!(by, SortBy::Modified | SortBy::Size)
         };
-        self.sort = Sort { by, descending };
-        self.rearrange(cx);
+        self.set_sort(Sort { by, descending }, cx);
+    }
+
+    pub fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        if sort != self.sort {
+            self.sort = sort;
+            self.rearrange(cx);
+        }
     }
 
     pub fn set_filter(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -1297,8 +1348,8 @@ mod tests {
     use fm_core::RawEntry;
     use fm_engine::{Change, OpenError};
     use fm_testkit::{
-        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePreview, FakeSource, FakeWatch, Gate,
-        WatchAnswer, folder,
+        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSource, FakeWatch,
+        Gate, WatchAnswer, folder,
     };
     use gpui::{Entity, TestAppContext};
 
@@ -1358,6 +1409,7 @@ mod tests {
                 jobs: Jobs::new(Arc::new(FakeDisk::new()), Arc::new(FakeDisk::new())),
                 clipboard: Arc::new(FakeClipboard::default()),
                 previews: Arc::new(FakePreview::default()),
+                places: Arc::new(FakePlaces::default()),
             };
             let browser = cx.new(|cx| Browser::new(services, folder(r"C:\"), cx));
             Self {

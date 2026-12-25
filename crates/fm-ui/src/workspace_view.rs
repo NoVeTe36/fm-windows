@@ -7,29 +7,42 @@ use fm_core::Location;
 use fm_engine::ops::{Answer, Reply, Request};
 use fm_engine::{Clip, FileClipboard, Intent};
 use gpui::{
-    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, Entity, KeyBinding, MouseButton,
-    MouseMoveEvent, Render, Role, ScrollHandle, SharedString, Task, WeakEntity, Window,
-    WindowBounds, WindowHandle, WindowOptions, actions, div, prelude::*, px, size,
+    AccessibleAction, AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, Entity,
+    KeyBinding, MouseButton, MouseMoveEvent, Render, Role, ScrollHandle, Task, TitlebarOptions,
+    WeakEntity, Window, WindowBounds, WindowControlArea, WindowHandle, WindowOptions, actions, div,
+    prelude::*, px, rgb, size,
 };
 
 use crate::browser::{Browser, Notice, Services};
 use crate::browser_view::{
-    self, BrowserView, BrowserViewEvent, ClosePreview, CopyAcross, ICONS, MoveAcross,
-    PageDownInPreview, PageUpInPreview,
+    self, BrowserView, BrowserViewEvent, ClosePreview, CopyAcross, ICON_SIZE, ICONS, Layout,
+    MoveAcross, PageDownInPreview, PageUpInPreview, picture,
 };
+use crate::command::Command;
 use crate::icon_cache::IconCache;
 use crate::jobs::{Ended, JobList, ShowErrors};
+use crate::places::Places;
 use crate::preview::{Over, PreviewView};
 use crate::question_view::{self, Decided, QuestionView};
+use crate::sidebar::{self, Sidebar, SidebarEvent};
 use crate::text::{self, Prompt};
 use crate::theme::Theme;
-use crate::workspace::{Tabs, split};
+use crate::workspace::{Tabs, has_room_for_places, split};
 
+const TITLE_HEIGHT: f32 = 40.0;
+const CONTROL_WIDTH: f32 = 46.0;
+const CONTROLS_WIDTH: f32 = 3.0 * CONTROL_WIDTH;
+/// There is always this much beside the tabs to move the window by.
+const GRIP_WIDTH: f32 = 40.0;
 const TAB_WIDTH: f32 = 200.0;
 const NARROWEST_TAB: f32 = 90.0;
 const DIVIDER_WIDTH: f32 = 6.0;
 const ICON_CLOSE: &str = "\u{E8BB}";
 const ICON_ADD: &str = "\u{E710}";
+const ICON_MINIMIZE: &str = "\u{E921}";
+const ICON_MAXIMIZE: &str = "\u{E922}";
+const ICON_RESTORE: &str = "\u{E923}";
+const ICON_FOLDER: &str = "\u{E8B7}";
 
 /// Entries that tabs out of sight may keep in memory together.
 const HIDDEN_ENTRIES: usize = 100_000;
@@ -60,6 +73,7 @@ actions!(
         Tab9,
         ToggleSecondPane,
         OtherPane,
+        ToggleSidebar,
         Recycle,
         Erase,
         CopyFiles,
@@ -164,6 +178,10 @@ impl Target {
 pub struct WorkspaceView {
     services: Services,
     icons: Entity<IconCache>,
+    places: Entity<Places>,
+    sidebar: Entity<Sidebar>,
+    /// The person wants to see it. A narrow window has no room for it all the same.
+    wants_sidebar: bool,
     /// One or two.
     panes: Vec<Pane>,
     active: usize,
@@ -204,7 +222,22 @@ impl WorkspaceView {
             })
             .detach();
         let icons = cx.new(|cx| IconCache::new(Arc::clone(&services.icons), cx));
-        let first = Self::tab(&services, &icons, start, window, cx);
+        let source = Arc::clone(&services.places);
+        let places = cx.new(|cx| Places::new(source, &services.watcher, cx));
+        cx.observe(&places, |_, _, cx| cx.notify()).detach();
+        // What was pinned or connected meanwhile shows once the person is back.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.places.read(cx).refresh();
+            }
+        })
+        .detach();
+        let sidebar = cx.new(|cx| Sidebar::new(places.clone(), icons.clone(), cx));
+        cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| {
+            this.go_from_sidebar(event, window, cx);
+        })
+        .detach();
+        let first = Self::tab(&services, &icons, &places, start, window, cx);
         let jobs = cx.new(|_| JobList::new(services.jobs.clone()));
         cx.observe_in(&jobs, window, |this, _, window, cx| {
             this.jobs_changed(window, cx);
@@ -239,6 +272,9 @@ impl WorkspaceView {
         let workspace = Self {
             services,
             icons,
+            places,
+            sidebar,
+            wants_sidebar: true,
             panes: vec![Pane::new(first)],
             active: 0,
             split: 0.5,
@@ -270,11 +306,13 @@ impl WorkspaceView {
     fn tab(
         services: &Services,
         icons: &Entity<IconCache>,
+        places: &Entity<Places>,
         at: Location,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Tab {
-        let view = cx.new(|cx| BrowserView::new(services.clone(), icons.clone(), at, cx));
+        let view =
+            cx.new(|cx| BrowserView::new(services.clone(), icons.clone(), places.clone(), at, cx));
         cx.subscribe_in(&view, window, |this, view, event, window, cx| match event {
             BrowserViewEvent::Moved => {
                 if view == this.active_view() {
@@ -284,6 +322,7 @@ impl WorkspaceView {
             }
             BrowserViewEvent::OpenInTab(folder) => this.open(folder.clone(), window, cx),
             BrowserViewEvent::Preview => this.toggle_preview(window, cx),
+            BrowserViewEvent::Act(command) => this.act(view, *command, window, cx),
             BrowserViewEvent::Name(request) => {
                 let jobs = &this.jobs;
                 let id = jobs.update(cx, |jobs, cx| jobs.start(request.clone(), cx));
@@ -343,12 +382,26 @@ impl WorkspaceView {
         }
     }
 
+    /// The icons on the tabs, beside those of the lists.
+    fn show_icons_of_tabs(&self, window: &Window, cx: &mut Context<Self>) {
+        let places = self.places.read(cx);
+        let tabs = self.panes.iter().flat_map(|pane| pane.tabs.iter());
+        let keys: Vec<_> = tabs
+            .map(|tab| places.icon(tab.view.read(cx).location(cx)))
+            .collect();
+        let size = (ICON_SIZE * window.scale_factor()).round() as u32;
+        let who = cx.entity_id();
+        self.icons
+            .update(cx, |icons, cx| icons.show(who, &keys, size, cx));
+    }
+
     fn show_title(&self, window: &mut Window, cx: &App) {
-        window.set_window_title(&title(self.active_view().read(cx).location(cx)));
+        let at = self.active_view().read(cx).location(cx);
+        window.set_window_title(&self.places.read(cx).name(at));
     }
 
     /// Before another tab or pane becomes the active one.
-    fn leave(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_preview(cx);
         self.active_view()
             .update(cx, |view, cx| view.leave(window, cx));
@@ -424,7 +477,7 @@ impl WorkspaceView {
     }
 
     fn open(&mut self, at: Location, window: &mut Window, cx: &mut Context<Self>) {
-        let tab = Self::tab(&self.services, &self.icons, at, window, cx);
+        let tab = Self::tab(&self.services, &self.icons, &self.places, at, window, cx);
         self.change_tabs(window, cx, |tabs| tabs.open(tab));
     }
 
@@ -482,7 +535,7 @@ impl WorkspaceView {
         }
         self.leave(window, cx);
         let here = self.active_view().read(cx).location(cx).clone();
-        let tab = Self::tab(&self.services, &self.icons, here, window, cx);
+        let tab = Self::tab(&self.services, &self.icons, &self.places, here, window, cx);
         self.panes.push(Pane::new(tab));
         self.active = 1;
         self.arrive(window, cx);
@@ -726,7 +779,9 @@ impl WorkspaceView {
             return;
         }
         if event.pressed_button == Some(MouseButton::Left) {
-            self.split = event.position.x / window.viewport_size().width;
+            let places = self.places_width(window);
+            let width = window.viewport_size().width.as_f32() - places;
+            self.split = (event.position.x.as_f32() - places) / width;
         } else {
             // The button came up outside of the window.
             self.is_dragging = false;
@@ -738,12 +793,16 @@ impl WorkspaceView {
         let theme = Theme::of(cx);
         let pane = &self.panes[pane_ix];
         let count = pane.tabs.len();
+        let places = self.places.read(cx);
+        let icons = self.icons.read(cx);
         let tabs: Vec<_> = pane
             .tabs
             .iter()
             .enumerate()
             .map(|(ix, tab)| {
-                let name = title(tab.view.read(cx).location(cx));
+                let at = tab.view.read(cx).location(cx);
+                let name = places.name(at);
+                let image = icons.find(&places.icon(at));
                 let is_active = ix == pane.tabs.active_ix();
                 let close = div()
                     .id(("close", ix))
@@ -766,6 +825,7 @@ impl WorkspaceView {
                     .child(ICON_CLOSE);
                 div()
                     .id(("tab", ix))
+                    .debug_selector(|| format!("tab {pane_ix} {ix}"))
                     .role(Role::Tab)
                     .aria_label(name.clone())
                     .aria_selected(is_active)
@@ -777,13 +837,13 @@ impl WorkspaceView {
                     .h_full()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_2()
                     .pl_3()
                     .pr_1()
                     .rounded_t(px(6.0))
                     .map(|tab| {
                         if is_active {
-                            tab.bg(theme.background)
+                            tab.bg(theme.bar)
                         } else {
                             tab.text_color(theme.muted)
                                 .hover(|tab| tab.bg(theme.hovered))
@@ -800,18 +860,18 @@ impl WorkspaceView {
                             this.close(ix, window, cx);
                         }),
                     )
+                    .child(picture(image, ICON_FOLDER, theme.folder, ICON_SIZE))
                     .child(div().flex_1().min_w_0().truncate().child(name))
                     .child(close)
             })
             .collect();
         div()
             .flex()
-            .flex_none()
+            .min_w_0()
+            .h_full()
             .items_center()
-            .h(px(36.0))
-            .pt_1()
-            .px_1()
-            .bg(theme.bar)
+            .pt_2()
+            .pl_2()
             .child(
                 div()
                     .id("tabs")
@@ -827,6 +887,7 @@ impl WorkspaceView {
             .child(
                 div()
                     .id("new tab")
+                    .debug_selector(|| format!("new tab {pane_ix}"))
                     .role(Role::Button)
                     .aria_label(text::NEW_TAB)
                     .flex_none()
@@ -844,14 +905,177 @@ impl WorkspaceView {
                     }))
                     .child(ICON_ADD),
             )
+            // Beside the tabs and not behind them, or Windows would move the window instead of
+            // giving them the click.
+            .child(
+                div()
+                    .debug_selector(|| format!("grip {pane_ix}"))
+                    .window_control_area(WindowControlArea::Drag)
+                    .flex_1()
+                    .min_w(px(GRIP_WIDTH))
+                    .h_full(),
+            )
     }
 
-    fn pane(&self, ix: usize, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    /// The places need this much of the window.
+    fn places_width(&self, window: &Window) -> f32 {
+        let width = window.viewport_size().width.as_f32();
+        if self.wants_sidebar && has_room_for_places(width, sidebar::WIDTH) {
+            sidebar::WIDTH
+        } else {
+            0.0
+        }
+    }
+
+    /// The row with all tabs. `first` is how wide the part of the first pane is.
+    fn title_bar(&self, first: Option<f32>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut strips = vec![
+            div()
+                .h_full()
+                .min_w_0()
+                .map(|strip| match first {
+                    Some(width) => strip.flex_none().w(px(width)),
+                    None => strip.flex_1(),
+                })
+                .child(self.tab_strip(0, cx)),
+        ];
+        if first.is_some() {
+            strips.push(
+                div()
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.tab_strip(1, cx)),
+            );
+        }
+        div()
+            .flex_none()
+            .h(px(TITLE_HEIGHT))
+            .pr(px(CONTROLS_WIDTH))
+            .flex()
+            .bg(Theme::of(cx).title)
+            .children(strips)
+    }
+
+    /// The buttons for the window itself. Windows does what they are for.
+    fn window_buttons(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = Theme::of(cx);
+        let is_maximized = window.is_maximized();
+        let button = |id: &'static str, icon, area| {
+            div()
+                .id(id)
+                .debug_selector(|| id.to_owned())
+                .role(Role::Button)
+                .aria_label(id)
+                .window_control_area(area)
+                .w(px(CONTROL_WIDTH))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(ICONS)
+                .text_size(px(10.0))
+                .child(icon)
+        };
+        let plain = |button: gpui::Stateful<gpui::Div>| button.hover(|this| this.bg(theme.border));
+        // A click with the mouse never gets here, so a screen reader needs a way of its own.
+        let click = AccessibleAction::Click;
+        let this = cx.weak_entity();
+        let (size, size_icon) = if is_maximized {
+            (text::RESTORE, ICON_RESTORE)
+        } else {
+            (text::MAXIMIZE, ICON_MAXIMIZE)
+        };
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .h(px(TITLE_HEIGHT))
+            .flex()
+            .child(
+                plain(button(
+                    text::MINIMIZE,
+                    ICON_MINIMIZE,
+                    WindowControlArea::Min,
+                ))
+                .on_a11y_action(click, |_, window, _| window.minimize_window()),
+            )
+            .child(
+                plain(button(size, size_icon, WindowControlArea::Max))
+                    // GPUI has no way back from there except the click.
+                    .when(!is_maximized, |button| {
+                        button.on_a11y_action(click, |_, window, _| window.zoom_window())
+                    }),
+            )
+            .child(
+                button(text::CLOSE_WINDOW, ICON_CLOSE, WindowControlArea::Close)
+                    .hover(|this| this.bg(rgb(0xc42b1c)).text_color(gpui::white()))
+                    .on_a11y_action(click, move |_, window, cx| {
+                        let may_close = this.update(cx, |this, cx| this.may_close(window, cx));
+                        // Without the content of the window nothing speaks against it.
+                        if may_close.unwrap_or(true) {
+                            window.remove_window();
+                        }
+                    }),
+            )
+    }
+
+    /// Does what a button or a menu of `view` says, exactly as if its key were pressed there.
+    fn act(
+        &mut self,
+        view: &Entity<BrowserView>,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.panes.iter().position(|pane| pane.view() == view);
+        // A question comes first, and a tab out of sight has no buttons.
+        let (Some(pane), None) = (pane, &self.asking) else {
+            return;
+        };
+        self.activate(pane, window, cx);
+        view.update(cx, |view, cx| view.focus_list(window, cx));
+        if let Some(action) = command.action() {
+            window.dispatch_action(action, cx);
+        }
+    }
+
+    fn go_from_sidebar(
+        &mut self,
+        event: &SidebarEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.asking.is_some() {
+            return;
+        }
+        self.close_preview(cx);
+        let view = self.active_view().clone();
+        match event {
+            SidebarEvent::Go(at) => view.update(cx, |view, cx| view.go_to(at.clone(), window, cx)),
+            SidebarEvent::OpenInTab(at) => self.open(at.clone(), window, cx),
+            SidebarEvent::TypeNetwork => view.update(cx, |view, cx| view.type_network(window, cx)),
+        }
+    }
+
+    fn pane(
+        &self,
+        ix: usize,
+        width: f32,
+        sidebar: Option<Entity<Sidebar>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::of(cx);
         let is_split = self.panes.len() == 2;
         let is_active = ix == self.active;
+        let layout = Layout {
+            width,
+            is_split,
+            wants_sidebar: self.wants_sidebar,
+            sidebar,
+        };
         let view = self.panes[ix].view().clone();
-        view.update(cx, |view, _| view.set_width(width, is_split));
+        view.update(cx, |view, _| view.set_layout(layout));
         div()
             .id(("pane", ix))
             .h_full()
@@ -876,7 +1100,6 @@ impl WorkspaceView {
             .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
                 this.activate(ix, window, cx);
             }))
-            .child(self.tab_strip(ix, cx))
             .child(div().flex_1().min_h_0().child(view))
             .into_any_element()
     }
@@ -910,16 +1133,29 @@ impl Render for WorkspaceView {
         let theme = Theme::of(cx);
         let width = window.viewport_size().width.as_f32();
         let is_split = self.panes.len() == 2;
-        let at = split(self.split, width);
-        let first = if is_split {
-            width * at - DIVIDER_WIDTH / 2.0
-        } else {
-            width
-        };
-        let mut content = vec![self.pane(0, first, cx)];
+        let places = self.places_width(window);
+        let sidebar = (places > 0.0).then(|| self.sidebar.clone());
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_here(self.panes[self.active].view().read(cx).location(cx));
+            if places == 0.0 {
+                sidebar.leave(cx);
+            }
+        });
+        self.show_icons_of_tabs(window, cx);
+        let mut content = Vec::new();
+        let mut title_of_first = None;
         if is_split {
+            // Both panes share the places, so those are beside them.
+            let rest = width - places;
+            let at = split(self.split, rest);
+            let first = rest * at - DIVIDER_WIDTH / 2.0;
+            title_of_first = Some(places + first + DIVIDER_WIDTH);
+            content.extend(sidebar.map(IntoElement::into_any_element));
+            content.push(self.pane(0, first, None, cx));
             content.push(self.divider(at, cx).into_any_element());
-            content.push(self.pane(1, width - first - DIVIDER_WIDTH, cx));
+            content.push(self.pane(1, rest - first - DIVIDER_WIDTH, None, cx));
+        } else {
+            content.push(self.pane(0, width, sidebar, cx));
         }
         let question = self.asking.as_ref().map(|(_, question)| question.clone());
         let panes = div()
@@ -954,6 +1190,10 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &OtherPane, window, cx| {
                 this.activate(1 - this.active, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.wants_sidebar = !this.wants_sidebar;
+                cx.notify();
+            }))
             .on_mouse_move(cx.listener(Self::drag))
             .on_mouse_up(
                 MouseButton::Left,
@@ -980,6 +1220,7 @@ impl Render for WorkspaceView {
                 this.page_in_preview(true, cx);
             }))
             .on_action(cx.listener(|this, _: &LeaveJobs, window, cx| this.arrive(window, cx)))
+            .child(self.title_bar(title_of_first, cx))
             .child(div().flex_1().min_h_0().w_full().flex().children(content))
             .child(self.jobs.clone());
         // Beside the panes and not inside, so that no key gets from a question to them.
@@ -992,17 +1233,21 @@ impl Render for WorkspaceView {
             .text_size(px(14.0))
             .child(panes)
             .children(self.preview.clone())
-            .children(question)
+            .when_some(question, |window, question| {
+                // The tabs are out of reach, but the window can still be moved.
+                window.child(question).child(
+                    div()
+                        .debug_selector(|| "grip of question".to_owned())
+                        .window_control_area(WindowControlArea::Drag)
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right(px(CONTROLS_WIDTH))
+                        .h(px(TITLE_HEIGHT)),
+                )
+            })
+            .child(self.window_buttons(window, cx))
     }
-}
-
-/// The folder's own name; the whole path for a drive or a share.
-fn title(location: &Location) -> SharedString {
-    let Some(path) = location.path() else {
-        return text::DRIVES.into();
-    };
-    let name = path.file_name().unwrap_or(path.as_os_str());
-    name.to_string_lossy().into_owned().into()
 }
 
 /// Opens the window that browses from `start`.
@@ -1024,6 +1269,11 @@ pub(crate) fn open_view(
     let bounds = Bounds::centered(None, size(px(1000.0), px(680.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        // The tabs are where Windows would write the title.
+        titlebar: Some(TitlebarOptions {
+            appears_transparent: true,
+            ..Default::default()
+        }),
         window_min_size: Some(size(px(640.0), px(320.0))),
         // GPUI answers screen readers only once the window is complete. One that finds the
         // window earlier takes it for empty, and may never ask again.
@@ -1043,10 +1293,12 @@ mod tests {
 
     use fm_core::{Collation, EntryTable, RawEntry};
     use fm_engine::ops::{Jobs, OpError};
-    use fm_engine::{Change, ClipError, DateText, Finder, Lister, OpenError, Opener, Watcher};
+    use fm_engine::{
+        Change, ClipError, DateText, Finder, Lister, OpenError, Opener, PlaceGroup, Watcher,
+    };
     use fm_testkit::{
-        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePreview, FakeSource, FakeWatch, Fault,
-        Gate, folder,
+        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSource, FakeWatch,
+        Fault, Gate, folder,
     };
     use gpui::{
         EntityInputHandler, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext,
@@ -1056,6 +1308,7 @@ mod tests {
     use super::*;
     use crate::browser::{Browser, Status};
     use crate::jobs::State;
+    use crate::menu::Entry;
     use crate::preview::Content;
 
     struct Plain;
@@ -1081,6 +1334,7 @@ mod tests {
         disk: Arc<FakeDisk>,
         clipboard: Arc<FakeClipboard>,
         previews: Arc<FakePreview>,
+        places: Arc<FakePlaces>,
         workspace: Entity<WorkspaceView>,
         cx: &'a mut VisualTestContext,
     }
@@ -1102,6 +1356,11 @@ mod tests {
             }
             let clipboard = Arc::new(FakeClipboard::default());
             let previews = Arc::new(FakePreview::default());
+            let places = Arc::new(FakePlaces::default());
+            places.set(
+                PlaceGroup::Drives,
+                &[("Windows (C:)", r"C:\"), ("Data (D:)", r"D:\")],
+            );
             let services = Services {
                 lister: Lister::new(source.clone()),
                 finder: Finder::new(source.clone()),
@@ -1113,6 +1372,7 @@ mod tests {
                 jobs: Jobs::new(disk.clone(), disk.clone()),
                 clipboard: clipboard.clone(),
                 previews: previews.clone(),
+                places: places.clone(),
             };
             let (workspace, cx) = cx.add_window_view(|window, cx| {
                 WorkspaceView::new(services, folder(r"C:\"), window, cx)
@@ -1123,10 +1383,14 @@ mod tests {
                 disk,
                 clipboard,
                 previews,
+                places,
                 workspace,
                 cx,
             };
             test.ready();
+            test.until("places", |workspace, cx| {
+                workspace.places.read(cx).group(PlaceGroup::Drives).count() == 2
+            });
             test
         }
 
@@ -1166,7 +1430,10 @@ mod tests {
             self.workspace.read_with(self.cx, |workspace, cx| {
                 let pane = |pane: &Pane| {
                     let names = pane.tabs.iter().enumerate().map(|(ix, tab)| {
-                        let name = title(tab.view.read(cx).location(cx));
+                        let name = workspace
+                            .places
+                            .read(cx)
+                            .name(tab.view.read(cx).location(cx));
                         if ix == pane.tabs.active_ix() {
                             format!("[{name}]")
                         } else {
@@ -1336,11 +1603,11 @@ mod tests {
     fn a_folder_opens_in_another_tab(cx: &mut TestAppContext) {
         let mut test = Test::new(cx);
         test.keys("down down ctrl-enter");
-        assert_eq!(test.tabs(), [r"C:\ [b]"]);
+        assert_eq!(test.tabs(), ["Windows (C:) [b]"]);
         assert_eq!(test.shown(), ["b1"]);
         // A file has no tab of its own.
         test.keys("home ctrl-enter");
-        assert_eq!(test.tabs(), [r"C:\ [b]"]);
+        assert_eq!(test.tabs(), ["Windows (C:) [b]"]);
     }
 
     #[gpui::test]
@@ -1384,7 +1651,7 @@ mod tests {
         test.ready();
         assert_eq!(test.shown(), ["a1", "[a2]"]);
         test.keys("ctrl-tab");
-        assert_eq!(test.tabs(), [r"a [C:\]"]);
+        assert_eq!(test.tabs(), ["a [Windows (C:)]"]);
         assert_eq!(test.shown(), ["a", "[b]", "c", "note"]);
 
         // A half-typed address waits for its tab.
@@ -1417,7 +1684,7 @@ mod tests {
         }
 
         test.keys("ctrl-w");
-        assert_eq!(test.tabs(), [r"[C:\]"]);
+        assert_eq!(test.tabs(), ["[Windows (C:)]"]);
         assert_eq!(test.source.broken_off(), 0);
         gate.allow(1);
         while test.source.broken_off() == 0 {
@@ -1511,7 +1778,7 @@ mod tests {
 
         // A click goes to the pane it hits, wherever in it.
         test.cx
-            .simulate_click(point(px(30.0), px(300.0)), Modifiers::default());
+            .simulate_click(point(px(250.0), px(300.0)), Modifiers::default());
         test.ready();
         assert_eq!(test.active_pane(), 0);
         test.keys("home");
@@ -1544,7 +1811,7 @@ mod tests {
         test.keys("ctrl-\\");
         test.go(r"C:\b");
         test.keys("ctrl-w");
-        assert_eq!(test.tabs(), [r"[C:\]"]);
+        assert_eq!(test.tabs(), ["[Windows (C:)]"]);
         test.keys("down");
         assert_eq!(test.shown(), ["[a]", "b", "c", "note"]);
 
@@ -1656,7 +1923,7 @@ mod tests {
         test.cx.simulate_input("a2");
         // A click beside the box reaches nothing below it.
         test.cx
-            .simulate_click(point(px(60.0), px(300.0)), Modifiers::default());
+            .simulate_click(point(px(250.0), px(300.0)), Modifiers::default());
         assert_eq!(test.tabs(), [r"[a]"]);
         assert_eq!(test.shown(), ["[a1]", "a2"]);
         assert_eq!(test.jobs(), ["Xóa hẳn a1..."]);
@@ -2463,7 +2730,7 @@ mod tests {
         assert_eq!(test.shown(), ["a1", "[a2]"]);
         // From a found folder on, one goes back to where the search began.
         test.keys("alt-left");
-        assert_eq!(test.tabs(), [r"[C:\]"]);
+        assert_eq!(test.tabs(), ["[Windows (C:)]"]);
         test.search("b");
         test.keys("home enter");
         assert_eq!(test.tabs(), ["[b]"]);
@@ -2780,5 +3047,609 @@ mod tests {
         assert_eq!(top(&mut test), 0);
         // The list stayed where it was.
         assert_eq!(test.shown(), ["a", "b", "c", "[note]"]);
+    }
+
+    impl Test<'_> {
+        fn bounds(&mut self, what: &'static str) -> Bounds<gpui::Pixels> {
+            self.cx.run_until_parked();
+            let bounds = self.cx.debug_bounds(what);
+            bounds.unwrap_or_else(|| panic!("no {what}"))
+        }
+
+        fn is_shown(&mut self, what: &'static str) -> bool {
+            self.cx.run_until_parked();
+            self.cx.debug_bounds(what).is_some()
+        }
+
+        fn click(&mut self, what: &'static str) {
+            let at = self.bounds(what).center();
+            self.cx.simulate_click(at, Modifiers::default());
+            self.ready();
+        }
+
+        fn press_middle(&mut self, what: &'static str) {
+            let at = self.bounds(what).center();
+            self.cx
+                .simulate_mouse_down(at, MouseButton::Middle, Modifiers::default());
+            self.ready();
+        }
+
+        fn resize(&mut self, width: f32, height: f32) {
+            self.cx.simulate_resize(size(px(width), px(height)));
+            self.cx.run_until_parked();
+        }
+
+        fn place(&mut self) -> Location {
+            self.workspace.read_with(self.cx, |workspace, cx| {
+                browser(workspace, cx).location().clone()
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn the_tabs_leave_room_to_move_the_window(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.resize(640.0, 400.0);
+        test.keys("ctrl-t ctrl-t ctrl-t ctrl-t ctrl-t ctrl-t ctrl-t");
+        for split in [false, true] {
+            if split {
+                test.keys("ctrl-\\");
+                assert!(test.bounds("grip 1").size.width >= px(GRIP_WIDTH));
+                assert!(!test.bounds("grip 1").intersects(&test.bounds("tab 1 0")));
+            }
+            let grip = test.bounds("grip 0");
+            assert!(grip.size.width >= px(GRIP_WIDTH));
+            // Windows moves the window there, so no click would arrive.
+            for button in ["tab 0 0", "tab 0 7", "new tab 0"] {
+                assert!(!grip.intersects(&test.bounds(button)), "{button}");
+            }
+            let close = test.bounds(text::CLOSE_WINDOW);
+            assert_eq!((close.right(), close.top()), (px(640.0), px(0.0)));
+            let last = test.bounds(if split { "grip 1" } else { "grip 0" });
+            assert!(last.right() <= test.bounds(text::MINIMIZE).left());
+        }
+    }
+
+    #[gpui::test]
+    fn a_click_chooses_a_tab(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.keys("ctrl-t");
+        test.go(r"C:\a");
+        test.click("tab 0 0");
+        assert_eq!(test.tabs(), ["[Windows (C:)] a"]);
+        test.click("tab 0 1");
+        assert_eq!(test.tabs(), ["Windows (C:) [a]"]);
+        test.click("new tab 0");
+        assert_eq!(test.tabs(), ["Windows (C:) a [a]"]);
+    }
+
+    #[gpui::test]
+    fn a_question_keeps_the_tabs_out_of_reach(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("ctrl-t home shift-delete");
+        test.asked();
+        let at = test.bounds("tab 0 0").center();
+        test.cx.simulate_click(at, Modifiers::default());
+        assert_eq!(test.tabs(), ["a [a]"]);
+        // The window can still be moved and closed.
+        assert!(test.bounds("grip of question").contains(&at));
+        assert!(test.is_shown(text::CLOSE_WINDOW));
+    }
+
+    #[gpui::test]
+    fn a_click_goes_to_a_place(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set(r"D:\", Answer::names(&["d1"]));
+        test.source.set_drives(Answer::names(&["C: Windows"]));
+        test.keys("ctrl-f");
+        test.click("place Data (D:)");
+        assert_eq!(test.place(), folder(r"D:\"));
+        // The keyboard is in the list, not in the field where it was.
+        test.keys("home");
+        assert_eq!(test.shown(), ["[d1]"]);
+        test.press_middle("place Windows (C:)");
+        assert_eq!(test.tabs(), ["Data (D:) [Windows (C:)]"]);
+        test.click("head PC này");
+        assert_eq!(test.place(), Location::Drives);
+    }
+
+    #[gpui::test]
+    fn a_place_opens_in_the_active_pane(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set(r"D:\", Answer::names(&["d1"]));
+        test.keys("ctrl-\\");
+        assert_eq!(test.active_pane(), 1);
+        test.click("place Data (D:)");
+        assert_eq!(test.tabs(), ["[Windows (C:)]", "[Data (D:)]"]);
+        test.keys("f6");
+        test.click("place Data (D:)");
+        assert_eq!(test.tabs(), ["[Data (D:)]", "[Data (D:)]"]);
+    }
+
+    /// As with a pinned folder on a server that is off.
+    #[gpui::test]
+    fn a_dead_place_holds_up_nothing(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let gate = Gate::default();
+        let names = Answer::names(&["never"]);
+        test.source.set(r"D:\", names.behind(&gate));
+        let at = test.bounds("place Data (D:)").center();
+        test.cx.simulate_click(at, Modifiers::default());
+        test.cx.run_until_parked();
+        assert_eq!(test.place(), folder(r"D:\"));
+        test.click("place Windows (C:)");
+        assert_eq!(test.shown().len(), 4);
+        gate.allow(1);
+        test.ready();
+        assert_eq!(test.shown().len(), 4);
+    }
+
+    #[gpui::test]
+    fn a_group_folds(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.click("arrow PC này");
+        assert!(!test.is_shown("place Data (D:)"));
+        // Only that: the list stays where it was.
+        assert_eq!(test.place(), folder(r"C:\"));
+        test.click("arrow PC này");
+        assert!(test.is_shown("place Data (D:)"));
+    }
+
+    #[gpui::test]
+    fn the_name_of_a_server_can_be_typed(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set(r"\\nas\docs\", Answer::names(&["report"]));
+        test.click("head Mạng");
+        test.cx.simulate_input(r"nas\docs");
+        test.keys("enter");
+        assert_eq!(test.place(), folder(r"\\nas\docs\"));
+        assert_eq!(test.shown(), ["report"]);
+    }
+
+    #[gpui::test]
+    fn places_go_when_there_is_no_room_or_no_wish(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        assert!(test.is_shown("places"));
+        test.resize(700.0, 500.0);
+        assert!(!test.is_shown("places"));
+        test.resize(1000.0, 500.0);
+        assert!(test.is_shown("places"));
+        test.cx.dispatch_action(ToggleSidebar);
+        assert!(!test.is_shown("places"));
+        test.cx.dispatch_action(ToggleSidebar);
+        assert!(test.is_shown("places"));
+    }
+
+    #[gpui::test]
+    fn coming_back_reads_the_places_again(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.places
+            .set(PlaceGroup::Drives, &[("Windows (C:)", r"C:\")]);
+        test.cx.deactivate_window();
+        test.cx.run_until_parked();
+        assert!(test.is_shown("place Data (D:)"));
+        test.cx.update(|window, _| window.activate_window());
+        test.until("the drive to go", |workspace, cx| {
+            workspace.places.read(cx).group(PlaceGroup::Drives).count() == 1
+        });
+        assert!(!test.is_shown("place Data (D:)"));
+    }
+
+    impl Test<'_> {
+        fn right_click(&mut self, what: &'static str) {
+            let at = self.bounds(what).center();
+            self.right_click_at(at);
+        }
+
+        fn right_click_at(&mut self, at: gpui::Point<gpui::Pixels>) {
+            self.cx
+                .simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+            self.cx
+                .simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+            self.cx.run_until_parked();
+        }
+
+        fn recycled(&self) -> Vec<String> {
+            let paths = self.disk.recycled();
+            paths.iter().map(|path| text::name(path)).collect()
+        }
+
+        /// The names of the files that are really in a folder.
+        fn files(&self, folder: &str) -> Vec<String> {
+            let tree = self.disk.tree();
+            let below = format!(r"{folder}\");
+            let names = tree.iter().filter_map(|line| line.strip_prefix(&below));
+            let name = |line: &str| line.split([' ', '=']).next().unwrap_or(line).to_owned();
+            names.map(name).collect()
+        }
+
+        /// The entries of the open menu that can be chosen, and `-` before the others.
+        fn menu(&mut self) -> Vec<String> {
+            self.workspace.read_with(self.cx, |workspace, cx| {
+                let Some(menu) = workspace.active_view().read(cx).menu() else {
+                    return Vec::new();
+                };
+                let entries = menu.read(cx).entries().iter();
+                let label = |entry: &Entry| match entry {
+                    Entry::Line => None,
+                    Entry::Item {
+                        label,
+                        is_enabled: true,
+                        ..
+                    } => Some(label.to_string()),
+                    Entry::Item { label, .. } => Some(format!("-{label}")),
+                };
+                entries.filter_map(label).collect()
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn every_command_is_what_its_key_does(cx: &mut TestAppContext) {
+        use Command::*;
+        let test = Test::new(cx);
+        for command in [
+            NewFolder,
+            Cut,
+            Copy,
+            Paste,
+            Rename,
+            Recycle,
+            Erase,
+            Open,
+            OpenInTab,
+            OpenPlace,
+            CopyAcross,
+            MoveAcross,
+            ChooseAll,
+            Refresh,
+            FindBelow,
+            ToggleHidden,
+            ToggleSecondPane,
+        ] {
+            let action = command.action().unwrap();
+            let keys = command.keys().to_lowercase().replace('+', "-");
+            let keys: &str = keys.leak();
+            let wanted = Keystroke::parse(keys).unwrap();
+            let is_bound = test.cx.update(|_, cx| {
+                let keymap = cx.key_bindings();
+                let keymap = keymap.borrow();
+                let mut bindings = keymap.bindings_for_action(&*action);
+                bindings.any(|binding| *binding.keystrokes()[0].inner() == wanted)
+            });
+            assert!(is_bound, "{command:?} and {keys}");
+        }
+    }
+
+    #[gpui::test]
+    fn the_buttons_know_what_is_chosen(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        // Nothing is chosen, so nothing happens and nothing is asked.
+        for button in [
+            "button Xóa vào Thùng rác",
+            "button Đổi tên",
+            "button Cắt",
+            "button Chép",
+        ] {
+            test.click(button);
+        }
+        assert_eq!(test.jobs(), Vec::<String>::new());
+        assert_eq!(test.name_field(), None);
+
+        test.keys("home");
+        test.click("button Đổi tên");
+        assert_eq!(test.name_field().unwrap().1, "a1");
+        test.keys("escape");
+        test.click("button Thư mục mới");
+        assert_eq!(test.name_field().unwrap().1, text::NEW_FOLDER_NAME);
+        test.keys("escape");
+        test.click("button Xóa vào Thùng rác");
+        test.idle();
+        assert_eq!(test.recycled(), ["a1"]);
+    }
+
+    #[gpui::test]
+    fn cut_and_paste_with_the_mouse(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("home");
+        test.click("button Cắt");
+        test.idle();
+        test.go(r"C:\b");
+        test.click("button Dán");
+        test.idle();
+        assert_eq!(test.files(r"C:\b"), ["a1", "b1"]);
+        assert_eq!(test.files(r"C:\a"), ["a2"]);
+    }
+
+    /// The one mistake that must never happen.
+    #[gpui::test]
+    fn a_button_deletes_in_its_own_pane(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("ctrl-\\");
+        test.go(r"C:\b");
+        test.keys("home f6 home");
+        assert_eq!(test.active_pane(), 0);
+        // Both panes have such a button, and the last one drawn is the one on the right.
+        let right = test.bounds("button Xóa vào Thùng rác").center();
+        assert!(right.x > px(600.0));
+        test.cx.simulate_click(right, Modifiers::default());
+        test.idle();
+        assert_eq!(test.recycled(), ["b1"]);
+
+        // A screen reader can press it without a mouse coming near the pane.
+        test.keys("f6");
+        assert_eq!(test.active_pane(), 0);
+        let view = test
+            .workspace
+            .read_with(test.cx, |workspace, _| workspace.panes[1].view().clone());
+        test.cx.update(|window, cx| {
+            test.workspace.update(cx, |workspace, cx| {
+                workspace.act(&view, Command::NewFolder, window, cx);
+            });
+        });
+        test.cx.run_until_parked();
+        assert_eq!(test.active_pane(), 1);
+        assert!(test.name_field().is_some());
+    }
+
+    #[gpui::test]
+    fn a_right_click_is_about_the_row_it_hits(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("home");
+        test.right_click("row 1");
+        assert_eq!(test.shown(), ["a1", "[a2]"]);
+        assert_eq!(
+            test.menu(),
+            [
+                "Mở",
+                "-Mở trong tab mới",
+                "Xem trước",
+                "Cắt",
+                "Chép",
+                "Đổi tên",
+                "Xóa vào Thùng rác",
+                "Xóa hẳn…",
+            ]
+        );
+        test.click("item Xóa vào Thùng rác");
+        test.idle();
+        assert_eq!(test.recycled(), ["a2"]);
+        assert_eq!(test.menu(), Vec::<String>::new());
+    }
+
+    #[gpui::test]
+    fn a_right_click_on_one_of_several_is_about_all(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("ctrl-a");
+        test.right_click("row 0");
+        assert_eq!(test.chosen(), ["a1", "a2"]);
+        assert!(test.menu().contains(&"-Đổi tên".to_owned()));
+        // Erasing asks here just as it does with the key.
+        test.click("item Xóa hẳn…");
+        test.asked();
+        assert_eq!(test.files(r"C:\a"), ["a1", "a2"]);
+        test.press("escape");
+        test.idle();
+    }
+
+    #[gpui::test]
+    fn a_right_click_beside_the_rows_is_about_the_folder(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("home");
+        let below = test.bounds("row 1").center() + point(px(0.0), px(100.0));
+        test.right_click_at(below);
+        assert_eq!(test.chosen(), Vec::<String>::new());
+        assert_eq!(test.menu()[..2], ["Thư mục mới", "Dán"]);
+        test.press("escape");
+        assert_eq!(test.menu(), Vec::<String>::new());
+        // The keyboard is back in the list.
+        test.keys("home");
+        assert_eq!(test.shown(), ["[a1]", "a2"]);
+    }
+
+    #[gpui::test]
+    fn a_menu_goes_when_its_file_goes(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.right_click("row 0");
+        let delete = test.bounds("item Xóa vào Thùng rác").center();
+        test.source.set(r"C:\a", Answer::names(&["a2", "a3"]));
+        test.watch.report(r"C:\a", Change::Changed);
+        test.until("the other list", |workspace, cx| {
+            shown(browser(workspace, cx))[0].contains("a2")
+        });
+        assert_eq!(test.menu(), Vec::<String>::new());
+        test.cx.simulate_click(delete, Modifiers::default());
+        test.idle();
+        assert_eq!(test.jobs(), Vec::<String>::new());
+    }
+
+    #[gpui::test]
+    fn a_menu_stays_while_its_file_does(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.right_click("row 1");
+        test.source.set(r"C:\a", Answer::names(&["a0", "a1", "a2"]));
+        test.watch.report(r"C:\a", Change::Changed);
+        test.until("the other list", |workspace, cx| {
+            browser(workspace, cx).len() == 3
+        });
+        test.click("item Xóa vào Thùng rác");
+        test.idle();
+        assert_eq!(test.recycled(), ["a2"]);
+    }
+
+    #[gpui::test]
+    fn the_keyboard_works_a_menu(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.keys("end shift-f10");
+        assert_eq!(test.menu()[0], "Mở");
+        // Up from the first one is the last one: erase. Before that, delete and rename.
+        for key in ["up", "up", "up", "enter"] {
+            test.press(key);
+        }
+        assert_eq!(test.name_field().unwrap().1, "a2");
+        test.keys("escape");
+        // A letter in a menu is no letter for the list below it.
+        test.keys("home menu");
+        test.cx.simulate_input("a2");
+        test.press("escape");
+        assert_eq!(test.shown(), ["[a1]", "a2"]);
+        // Another tab has no use for this menu.
+        test.keys("menu ctrl-t");
+        assert_eq!(test.tabs(), ["a [a]"]);
+        test.keys("ctrl-tab");
+        assert_eq!(test.menu(), Vec::<String>::new());
+    }
+
+    #[gpui::test]
+    fn the_sort_menu_sorts(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        test.click("button Sắp xếp");
+        test.click("item Giảm dần");
+        assert_eq!(test.shown(), ["a2", "a1"]);
+        test.click("button Sắp xếp");
+        test.click("item Giảm dần");
+        assert_eq!(test.shown(), ["a2", "a1"]);
+        // A second click on the button closes its menu.
+        test.click("button Sắp xếp");
+        assert!(test.is_shown("menu"));
+        test.click("button Sắp xếp");
+        assert!(!test.is_shown("menu"));
+        test.click("button Xem");
+        test.click("item Hai khung cạnh nhau");
+        assert_eq!(test.tabs(), ["[a]", "[a]"]);
+    }
+
+    #[gpui::test]
+    fn a_menu_fits_into_a_small_window(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.resize(640.0, 320.0);
+        test.keys("ctrl-\\");
+        test.click("button Lệnh khác");
+        let menu = test.bounds("menu");
+        assert!(menu.top() >= px(0.0) && menu.bottom() <= px(320.0));
+        assert!(menu.left() >= px(0.0) && menu.right() <= px(640.0));
+        // All other menus are in this one, and the keyboard reaches the end of it.
+        test.press("end");
+        assert!(test.bounds("item Cột bên trái").bottom() <= menu.bottom());
+        test.press("enter");
+        assert!(
+            !test
+                .workspace
+                .read_with(test.cx, |this, _| this.wants_sidebar)
+        );
+    }
+
+    #[gpui::test]
+    fn each_part_of_the_address_leads_there(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set(r"C:\a\Ảnh cưới", Answer::names(&["1.jpg"]));
+        test.go(r"C:\a\Ảnh cưới");
+        assert!(test.is_shown("part Ảnh cưới"));
+        test.click("part a");
+        assert_eq!(test.place(), folder(r"C:\a"));
+        test.keys("home");
+        assert_eq!(test.shown(), ["[a1]", "a2"]);
+        test.click("part Windows (C:)");
+        assert_eq!(test.place(), folder(r"C:\"));
+
+        test.source
+            .set(r"\\wsl.localhost\Ubuntu\home", Answer::names(&["me\\"]));
+        test.source
+            .set(r"\\wsl.localhost\Ubuntu\", Answer::names(&["home\\"]));
+        test.go(r"\\wsl.localhost\Ubuntu\home");
+        test.click("part Ubuntu");
+        assert_eq!(test.place(), folder(r"\\wsl.localhost\Ubuntu\"));
+        test.source.set(r"\\nas\docs\x", Answer::names(&[]));
+        test.source.set(r"\\nas\docs\", Answer::names(&["x\\"]));
+        test.go(r"\\nas\docs\x");
+        test.click(r"part docs (\\nas)");
+        assert_eq!(test.place(), folder(r"\\nas\docs\"));
+    }
+
+    #[gpui::test]
+    fn two_narrow_panes_show_where_they_are_and_every_button(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source
+            .set(r"C:\a\folder of mine", Answer::names(&["x"]));
+        test.go(r"C:\a\folder of mine");
+        test.keys("ctrl-\\");
+        for width in [640.0, 830.0] {
+            test.resize(width, 500.0);
+            // The second pane, drawn last, is the one found, and ends with the window.
+            let more = test.bounds("button Lệnh khác");
+            assert!(more.right() <= px(width), "{width}: {more:?}");
+            let last = test.bounds("part folder of mine");
+            assert!(last.size.width >= px(60.0), "{width}: {last:?}");
+            assert!(last.right() <= test.bounds("parts").right(), "{width}");
+        }
+    }
+
+    /// The list has the keyboard, so letting go of the space bar counts as a click on it.
+    #[gpui::test]
+    fn a_preview_keeps_what_is_chosen(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.keys("ctrl-a");
+        let chosen = test.chosen();
+        assert!(!chosen.is_empty());
+        test.press("space");
+        assert_eq!(test.chosen(), chosen);
+    }
+
+    #[gpui::test]
+    fn a_long_address_shows_its_end(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let parts: Vec<_> = (0..20).map(|ix| format!("folder number {ix}")).collect();
+        let deep = format!(r"C:\{}", parts.join("\\"));
+        test.source.set(&deep, Answer::names(&["x"]));
+        for width in [1400.0, 640.0] {
+            test.resize(width, 500.0);
+            test.go(&deep);
+            let last = test.bounds("part folder number 19");
+            assert!(last.right() <= test.bounds("parts").right());
+            assert!(!test.is_shown("part folder number 0"));
+        }
+        test.source
+            .set(r"C:\folder number 0", Answer::names(&["found"]));
+        test.click("button Các thư mục phía trên");
+        assert_eq!(test.menu().last().unwrap(), "PC này");
+        for key in ["end", "up", "up", "enter"] {
+            test.press(key);
+        }
+        test.ready();
+        assert_eq!(test.shown(), ["found"]);
+    }
+
+    #[gpui::test]
+    fn the_empty_part_of_the_address_takes_typing(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        let parts = test.bounds("parts");
+        let empty = point(parts.right() - px(10.0), parts.center().y);
+        test.cx.simulate_click(empty, Modifiers::default());
+        assert!(!test.is_shown("parts"));
+        test.cx.simulate_input(r"C:\b");
+        test.keys("enter");
+        assert_eq!(test.shown(), ["b1"]);
+        assert!(test.is_shown("parts"));
+
+        // Half typed and left, it starts from where one is.
+        test.keys("ctrl-l");
+        test.cx.simulate_input("half");
+        test.click("row 0");
+        test.keys("ctrl-l right");
+        test.cx.simulate_input(r"\.");
+        test.keys("enter");
+        assert_eq!(test.place(), folder(r"C:\b"));
     }
 }

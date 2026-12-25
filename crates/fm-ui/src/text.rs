@@ -8,7 +8,20 @@ use fm_engine::{ClipError, FindSummary, ListError, OpenError, PreviewError};
 
 use crate::browser::{Notice, Searched, Status};
 
-pub const DRIVES: &str = "Các ổ đĩa";
+pub const DRIVES: &str = "PC này";
+pub const NETWORK: &str = "Mạng";
+pub const LINUX: &str = "Linux";
+pub const MENU: &str = "Menu";
+pub const NEW: &str = "Mới";
+pub const SORT: &str = "Sắp xếp";
+pub const VIEW: &str = "Xem";
+pub const MORE: &str = "Lệnh khác";
+pub const HIDDEN_PARTS: &str = "Các thư mục phía trên";
+pub const PLACES: &str = "Các nơi hay mở";
+pub const MINIMIZE: &str = "Thu nhỏ cửa sổ";
+pub const MAXIMIZE: &str = "Phóng to cửa sổ";
+pub const RESTORE: &str = "Thu cửa sổ về cỡ cũ";
+pub const CLOSE_WINDOW: &str = "Đóng cửa sổ";
 pub const ADDRESS: &str = "Địa chỉ";
 pub const FILTER: &str = "Lọc theo tên";
 pub const SEARCH: &str = "Tìm trong mọi thư mục con";
@@ -46,6 +59,11 @@ pub const FOR_ALL: &str = "Làm vậy với mọi trường hợp giống thế 
 
 pub fn close_tab(name: &str) -> String {
     format!("Đóng tab {name}")
+}
+
+pub fn fold(name: &str, is_open: bool) -> String {
+    let what = if is_open { "Thu gọn" } else { "Mở rộng" };
+    format!("{what} {name}")
 }
 
 pub fn column(by: SortBy) -> &'static str {

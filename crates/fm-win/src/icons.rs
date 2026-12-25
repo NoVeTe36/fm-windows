@@ -16,8 +16,8 @@ use windows::Win32::UI::Shell::{
     ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_SHELLEXTENSION, AssocQueryStringW, SHFILEINFOW,
     SHGFI_ICONLOCATION, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_ICONLOCATION,
     SHGetFileInfoW, SHGetImageList, SHGetStockIconInfo, SHIL_EXTRALARGE, SHIL_LARGE, SHIL_SMALL,
-    SHSTOCKICONID, SHSTOCKICONINFO, SIID_DOCNOASSOC, SIID_DRIVECD, SIID_DRIVEFIXED, SIID_DRIVENET,
-    SIID_DRIVEREMOVE, SIID_DRIVEUNKNOWN, SIID_FOLDER,
+    SHSTOCKICONID, SHSTOCKICONINFO, SIID_DESKTOPPC, SIID_DOCNOASSOC, SIID_DRIVECD, SIID_DRIVEFIXED,
+    SIID_DRIVENET, SIID_DRIVEREMOVE, SIID_DRIVEUNKNOWN, SIID_FOLDER, SIID_MYNETWORK,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetIconInfo, HICON, ICONINFO, PrivateExtractIconsW,
@@ -57,6 +57,9 @@ impl IconSource for ShellIcons {
                 },
                 size,
             ),
+            IconKey::Computer => stock(SIID_DESKTOPPC, size),
+            IconKey::Network => stock(SIID_MYNETWORK, size),
+            IconKey::Resource { file, index } => extract(&fixed(file)?, *index, size),
             IconKey::Kind(extension) => of_kind(extension, size),
             IconKey::Own { path, .. } => own(path, size),
         }?;
@@ -87,6 +90,11 @@ fn own(path: &Path, size: u32) -> Option<Icon> {
     if !is_built_in(char::from(letter)) {
         return None;
     }
+    extract(&fixed(path)?, 0, size)
+}
+
+/// The path in the form that `extract` wants.
+fn fixed(path: &Path) -> Option<[u16; MAX_PATH as usize]> {
     let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
     if units.contains(&0) {
         return None;
@@ -94,10 +102,7 @@ fn own(path: &Path, size: u32) -> Option<Icon> {
     units.resize(units.len().max(MAX_PATH as usize), 0);
     // Windows cannot do this for longer paths.
     let file: [u16; MAX_PATH as usize] = units.try_into().ok()?;
-    if file.last() != Some(&0) {
-        return None;
-    }
-    extract(&file, 0, size)
+    (file.last() == Some(&0)).then_some(file)
 }
 
 fn of_kind(extension: &[u16], size: u32) -> Option<Icon> {

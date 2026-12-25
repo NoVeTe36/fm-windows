@@ -136,7 +136,7 @@ impl Render for PreviewView {
             .rounded(px(4.0))
             .font_family(ICONS)
             .text_size(px(10.0))
-            .hover(|button| button.bg(theme.hovered))
+            .hover(|button| button.bg(theme.lit))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(Over)))
             .child(ICON_CLOSE);
         let heading = div()

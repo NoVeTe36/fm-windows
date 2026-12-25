@@ -16,8 +16,8 @@ use fm_engine::{Finder, Lister, Watcher, ui_thread};
 use fm_ui::Services;
 use fm_win::{
     DECODE_PICTURE, LocalDates, ShellIcons, ShellOpener, ShellRecycleBin, WindowsClipboard,
-    WindowsCollation, WindowsDisk, WindowsPreview, WindowsSource, WindowsWatch, decode_picture,
-    show_error,
+    WindowsCollation, WindowsDisk, WindowsPlaces, WindowsPreview, WindowsSource, WindowsWatch,
+    decode_picture, show_error,
 };
 
 fn main() -> ExitCode {
@@ -55,6 +55,7 @@ fn run() -> Result<()> {
         icons: Arc::new(ShellIcons),
         jobs: Jobs::new(Arc::new(WindowsDisk), Arc::new(ShellRecycleBin)),
         clipboard: Arc::new(WindowsClipboard),
+        places: Arc::new(WindowsPlaces),
         previews: Arc::new(WindowsPreview::new(program)),
     };
 

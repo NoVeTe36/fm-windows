@@ -1,46 +1,51 @@
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use fm_core::{Entry, Location, Pick, SortBy, check_new_name, numbered};
 use fm_engine::icon_key;
 use fm_engine::ops::{OpError, Request, Summary};
 use gpui::{
-    Action, App, Bounds, ClickEvent, Context, ElementInputHandler, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, FontWeight, ImageSource, KeyBinding, KeyDownEvent,
-    MouseButton, NavigationDirection, Pixels, Point, Render, Role, ScrollStrategy, Task,
-    UTF16Selection, UniformListScrollHandle, Window, actions, canvas, div, img, prelude::*, px,
-    uniform_list,
+    Action, AnyElement, App, Bounds, ClickEvent, Context, ElementInputHandler, Entity,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Hsla, ImageSource, KeyBinding,
+    KeyDownEvent, MouseButton, NavigationDirection, Pixels, Point, Render, RenderImage, Role,
+    ScrollStrategy, Task, UTF16Selection, UniformListScrollHandle, Window, actions, canvas, div,
+    img, prelude::*, px, uniform_list,
 };
 
 use crate::browser::{Browser, BrowserEvent, Notice, Row, Services, Status};
+use crate::command::Command;
 use crate::icon_cache::IconCache;
+use crate::menu;
+use crate::places::Places;
 use crate::search::Searching;
+use crate::sidebar::{self, Sidebar};
 use crate::text;
 use crate::text_input::{self, Changed, TextInput};
 use crate::theme::Theme;
+use crate::toolbar::Toolbar;
 use crate::type_ahead::{BackspaceMeans, TypeAhead, Wanted};
 use crate::workspace::{self, Columns};
 
-const ROW_HEIGHT: f32 = 28.0;
-const ICON_SIZE: f32 = 16.0;
+pub(crate) const ROW_HEIGHT: f32 = 28.0;
+/// Between a row and the edges of the list. The names of the columns count with it.
+const ROW_MARGIN: f32 = 4.0;
+pub(crate) const ICON_SIZE: f32 = 16.0;
 const DATE_WIDTH: f32 = 150.0;
 const KIND_WIDTH: f32 = 110.0;
 const SIZE_WIDTH: f32 = 100.0;
 
 /// Part of Windows 11, so the application brings no images of its own.
 pub(crate) const ICONS: &str = "Segoe Fluent Icons";
-const ICON_BACK: &str = "\u{E72B}";
-const ICON_FORWARD: &str = "\u{E72A}";
-const ICON_UP: &str = "\u{E74A}";
 const ICON_FOLDER: &str = "\u{E8B7}";
+const ICON_ASCENDING: &str = "\u{E70E}";
+const ICON_DESCENDING: &str = "\u{E70D}";
 const ICON_FILE: &str = "\u{E8A5}";
 const ICON_DRIVE: &str = "\u{EDA2}";
 const ICON_LINK: &str = "\u{E71B}";
 const ICON_CLOUD: &str = "\u{E753}";
-const ICON_COPY: &str = "\u{E8C8}";
-const ICON_MOVE: &str = "\u{E8DE}";
 
 actions!(
     browser,
@@ -66,6 +71,8 @@ actions!(
         NewFolder,
         FindBelow,
         OpenPlace,
+        ShowPreview,
+        ShowMenu,
     ]
 );
 
@@ -93,6 +100,8 @@ pub fn bind_keys(cx: &mut App) {
     let input = Some("Browser > TextInput");
     cx.bind_keys([
         KeyBinding::new("f2", Rename, list),
+        KeyBinding::new("menu", ShowMenu, list),
+        KeyBinding::new("shift-f10", ShowMenu, list),
         KeyBinding::new("ctrl-shift-n", NewFolder, window),
         KeyBinding::new("ctrl-space", ToggleChosen, list),
         KeyBinding::new("ctrl-a", ChooseAll, list),
@@ -134,6 +143,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("pageup", PageUpInPreview, previewing),
         KeyBinding::new("pagedown", PageDownInPreview, previewing),
     ]);
+    menu::bind_keys(cx);
     text_input::bind_keys(cx);
 }
 
@@ -148,32 +158,30 @@ pub enum BrowserViewEvent {
     /// Something is to get the name that a person typed.
     /// [`BrowserView::named`] takes the outcome.
     Name(Request),
+    /// A button or a menu of this list was used. The same is to happen as with the key.
+    Act(Command),
 }
 
-fn icon_button(
-    id: &'static str,
-    icon: &'static str,
-    label: &'static str,
-    is_enabled: bool,
-    cx: &App,
-) -> gpui::Stateful<gpui::Div> {
-    let theme = Theme::of(cx);
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .size(px(30.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.0))
-        .font_family(ICONS)
-        .text_color(if is_enabled { theme.text } else { theme.border })
-        .when(is_enabled, |button| {
-            button.hover(|button| button.bg(theme.hovered))
-        })
-        .child(icon)
+/// An icon, or what stands in for it.
+pub(crate) fn picture(
+    image: Option<Arc<RenderImage>>,
+    symbol: &'static str,
+    color: Hsla,
+    size: f32,
+) -> AnyElement {
+    match image {
+        Some(image) => img(ImageSource::Render(image))
+            .flex_none()
+            .size(px(size))
+            .into_any_element(),
+        None => div()
+            .flex_none()
+            .w(px(size))
+            .font_family(ICONS)
+            .text_color(color)
+            .child(symbol)
+            .into_any_element(),
+    }
 }
 
 /// What stands in for an icon.
@@ -212,14 +220,28 @@ struct Naming {
     is_waiting: bool,
 }
 
+/// The room for a tab, and what is around it.
+#[derive(Clone, Default)]
+pub struct Layout {
+    pub width: f32,
+    /// There is another pane beside it.
+    pub is_split: bool,
+    /// The person wants to see the list of places.
+    pub wants_sidebar: bool,
+    /// The list of places, when it is drawn beside this list.
+    pub sidebar: Option<Entity<Sidebar>>,
+}
+
 /// One tab: address, filter, list and status line.
 pub struct BrowserView {
     /// What the list shows: the folder, or what a search in it found.
     pub(crate) browser: Entity<Browser>,
     pub(crate) services: Services,
     pub(crate) searching: Option<Searching>,
-    icons: Entity<IconCache>,
-    address: Entity<TextInput>,
+    pub(crate) icons: Entity<IconCache>,
+    pub(crate) places: Entity<Places>,
+    pub(crate) toolbar: Toolbar,
+    pub(crate) address: Entity<TextInput>,
     pub(crate) filter: Entity<TextInput>,
     pub(crate) list_focus: FocusHandle,
     pub(crate) scroll: UniformListScrollHandle,
@@ -233,8 +255,8 @@ pub struct BrowserView {
     naming: Option<Naming>,
     /// Where the keyboard was when the tab was left.
     pub(crate) left_in: Part,
+    layout: Layout,
     columns: Columns,
-    is_split: bool,
     /// Its rows were given back to save memory, and with them the place in the list.
     has_forgotten: bool,
     /// Something from this list is on screen in a preview.
@@ -250,6 +272,7 @@ impl BrowserView {
     pub fn new(
         services: Services,
         icons: Entity<IconCache>,
+        places: Entity<Places>,
         start: Location,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -271,6 +294,8 @@ impl BrowserView {
             services,
             searching: None,
             icons,
+            places,
+            toolbar: Toolbar::default(),
             address,
             filter,
             list_focus,
@@ -282,8 +307,8 @@ impl BrowserView {
             going_back: None,
             naming: None,
             left_in: Part::default(),
+            layout: Layout::default(),
             columns: workspace::columns(f32::MAX),
-            is_split: false,
             has_forgotten: false,
             is_previewing: false,
         };
@@ -292,7 +317,11 @@ impl BrowserView {
     }
 
     pub(crate) fn follow_browser(browser: &Entity<Browser>, cx: &mut Context<Self>) {
-        cx.observe(browser, |_, _, cx| cx.notify()).detach();
+        cx.observe(browser, |this, _, cx| {
+            this.close_outdated_menu(cx);
+            cx.notify();
+        })
+        .detach();
         cx.subscribe(browser, |this, browser, event, cx| {
             // The other one is not on screen.
             if browser != this.browser {
@@ -347,7 +376,8 @@ impl BrowserView {
     }
 
     /// Remembers where the keyboard is, before it goes elsewhere.
-    pub fn leave(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menu(window, cx);
         self.left_in = if self.address.focus_handle(cx).is_focused(window) {
             Part::Address
         } else if self.filter.focus_handle(cx).is_focused(window) {
@@ -391,11 +421,38 @@ impl BrowserView {
         self.has_forgotten |= self.browser.update(cx, |browser, _| browser.forget_rows());
     }
 
-    /// Leaves out columns that have no room. Called for each frame before this is drawn.
-    /// `is_split` says that there is another pane beside it.
-    pub fn set_width(&mut self, width: f32, is_split: bool) {
-        self.columns = workspace::columns(width);
-        self.is_split = is_split;
+    /// Leaves out what has no room. Called for each frame before this is drawn.
+    pub fn set_layout(&mut self, layout: Layout) {
+        let places = layout.sidebar.as_ref().map_or(0.0, |_| sidebar::WIDTH);
+        self.columns = workspace::columns(layout.width - places);
+        self.layout = layout;
+    }
+
+    pub(crate) fn width(&self) -> f32 {
+        self.layout.width
+    }
+
+    pub(crate) fn is_split(&self) -> bool {
+        self.layout.is_split
+    }
+
+    pub(crate) fn wants_sidebar(&self) -> bool {
+        self.layout.wants_sidebar
+    }
+
+    /// Goes to a place from outside of the list, and gives the list the keyboard.
+    pub fn go_to(&mut self, at: Location, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_list(window, cx);
+        self.browser.update(cx, |browser, cx| browser.go(at, cx));
+    }
+
+    /// Lets the person type the name of another computer.
+    pub fn type_network(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.address.update(cx, |address, cx| {
+            address.set_text(r"\\", cx);
+            address.focus_part(2..2, window, cx);
+        });
+        cx.notify();
     }
 
     pub fn set_previewing(&mut self, is_previewing: bool, cx: &mut Context<Self>) {
@@ -428,7 +485,7 @@ impl BrowserView {
         is_folder
     }
 
-    fn show_address(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn show_address(&mut self, cx: &mut Context<Self>) {
         let path = self.browser.read(cx).location().path();
         let path = path.map_or_else(String::new, |path| path.display().to_string());
         self.address
@@ -512,7 +569,7 @@ impl BrowserView {
     }
 
     /// Goes back to the list, where a half-typed address is of no use any more.
-    fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.list_focus, cx);
         self.stop_naming();
         self.show_address(cx);
@@ -853,116 +910,20 @@ impl BrowserView {
         }
     }
 
-    fn button(
-        &self,
-        id: &'static str,
-        icon: &'static str,
-        label: &'static str,
-        is_enabled: bool,
-        cx: &mut Context<Self>,
-        act: fn(&mut Browser, &mut Context<Browser>),
-    ) -> impl IntoElement + use<> {
-        icon_button(id, icon, label, is_enabled, cx).when(is_enabled, |button| {
-            button.on_click(cx.listener(move |this, _, _, cx| {
-                this.browser.update(cx, act);
-            }))
-        })
-    }
-
-    /// A button for what is chosen here and the other pane.
-    fn across(
-        &self,
-        id: &'static str,
-        icon: &'static str,
-        label: &'static str,
-        action: Box<dyn Action>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let is_chosen = self.browser.read(cx).has_chosen();
-        icon_button(id, icon, label, is_chosen, cx).when(is_chosen, |button| {
-            button.on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-        })
-    }
-
-    fn bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let browser = self.browser.read(cx);
-        let can_go_back = browser.can_go_back();
-        let can_go_forward = browser.can_go_forward();
-        let can_go_up = *browser.location() != Location::Drives;
-        let theme = Theme::of(cx);
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .p_2()
-            .bg(theme.bar)
-            .child(self.button(
-                "back",
-                ICON_BACK,
-                text::BACK,
-                can_go_back,
-                cx,
-                Browser::back,
-            ))
-            .child(self.button(
-                "forward",
-                ICON_FORWARD,
-                text::FORWARD,
-                can_go_forward,
-                cx,
-                Browser::forward,
-            ))
-            .child(self.button("up", ICON_UP, text::UP, can_go_up, cx, Browser::up))
-            .when(self.is_split, |bar| {
-                bar.child(self.across(
-                    "copy across",
-                    ICON_COPY,
-                    text::COPY_ACROSS,
-                    Box::new(CopyAcross),
-                    cx,
-                ))
-                .child(self.across(
-                    "move across",
-                    ICON_MOVE,
-                    text::MOVE_ACROSS,
-                    Box::new(MoveAcross),
-                    cx,
-                ))
-            })
-            .child(
-                div()
-                    .id("address")
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.address.clone()),
-            )
-            .child(
-                div()
-                    .id("filter")
-                    .w(px(match self.columns {
-                        Columns { kind: true, .. } => 220.0,
-                        Columns { modified: true, .. } => 120.0,
-                        _ => 96.0,
-                    }))
-                    .flex_none()
-                    .child(self.filter.clone()),
-            )
-    }
-
     fn column(&self, by: SortBy, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let theme = Theme::of(cx);
         let sort = self.browser.read(cx).sort();
         let name = text::column(by);
         let (arrow, order) = match (sort.by == by, sort.descending) {
             (false, _) => ("", ""),
-            (true, false) => (" ▲", ", đang xếp tăng dần"),
-            (true, true) => (" ▼", ", đang xếp giảm dần"),
+            (true, false) => (ICON_ASCENDING, ", đang xếp tăng dần"),
+            (true, true) => (ICON_DESCENDING, ", đang xếp giảm dần"),
         };
         div()
             .id(name)
             .role(Role::Button)
             .aria_label(format!("Sắp xếp theo {name}{order}"))
+            .relative()
             .h_full()
             .flex()
             .items_center()
@@ -971,7 +932,32 @@ impl BrowserView {
                 this.browser
                     .update(cx, |browser, cx| browser.sort_by(by, cx));
             }))
-            .child(format!("{name}{arrow}"))
+            .child(name)
+            // Above the name, so that no name moves when the order changes.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .font_family(ICONS)
+                    .text_size(px(8.0))
+                    .line_height(px(8.0))
+                    .child(arrow),
+            )
+            .when(by != SortBy::Name, |column| {
+                column.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(-7.0))
+                        .w(px(1.0))
+                        .h_full()
+                        .bg(theme.border),
+                )
+            })
     }
 
     fn columns(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -981,11 +967,7 @@ impl BrowserView {
             .flex_none()
             .h(px(ROW_HEIGHT))
             .px_3()
-            .bg(theme.bar)
-            .border_b_1()
-            .border_color(theme.border)
             .text_color(theme.muted)
-            .font_weight(FontWeight::MEDIUM)
             .child(self.column(SortBy::Name, cx).flex_1())
             .when(self.shows_results(), |bar| {
                 bar.child(self.column(SortBy::Folder, cx).flex_1())
@@ -1063,17 +1045,20 @@ impl BrowserView {
         };
         let row = div()
             .id(position)
+            .debug_selector(|| format!("row {position}"))
             .role(Role::ListItem)
             .aria_label(label)
             .aria_position_in_set(position + 1)
             .aria_size_of_set(count)
             .aria_selected(is_chosen)
             .when(is_here, |row| row.aria_active_descendant())
-            .h(px(ROW_HEIGHT))
-            .w_full()
+            .h_full()
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
-            .px_3()
+            .px(px(12.0 - ROW_MARGIN))
+            .rounded(px(4.0))
             .when(is_chosen, |row| {
                 row.bg(if is_focused {
                     theme.selected
@@ -1122,19 +1107,7 @@ impl BrowserView {
                     .gap_2()
                     .pr_3()
                     .when(is_dimmed, |cell| cell.opacity(0.6))
-                    .child(match icon {
-                        Some(icon) => img(ImageSource::Render(icon))
-                            .flex_none()
-                            .size(px(ICON_SIZE))
-                            .into_any_element(),
-                        None => div()
-                            .flex_none()
-                            .w(px(ICON_SIZE))
-                            .font_family(ICONS)
-                            .text_color(icon_color)
-                            .child(symbol)
-                            .into_any_element(),
-                    })
+                    .child(picture(icon, symbol, icon_color, ICON_SIZE))
                     .child(div().min_w_0().truncate().child(name))
                     .children(mark_icon.map(|icon| {
                         div()
@@ -1159,12 +1132,19 @@ impl BrowserView {
             })
             .when(self.columns.kind, |row| row.child(cell(KIND_WIDTH, kind)))
             .child(cell(SIZE_WIDTH, size).text_right());
+        let row = div()
+            .h(px(ROW_HEIGHT))
+            .w_full()
+            .flex()
+            .px(px(ROW_MARGIN))
+            .child(row);
         Some(row)
     }
 
     fn list(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = Theme::of(cx);
-        let is_focused = self.list_focus.is_focused(window);
+        // A menu about the chosen rows does not make them pale.
+        let is_focused = self.list_focus.is_focused(window) || self.toolbar.has_menu();
         let browser = self.browser.read(cx);
         let len = browser.len();
         let message = match browser.status() {
@@ -1254,6 +1234,21 @@ impl BrowserView {
                 }
             }))
             .on_action(cx.listener(Self::backspace_in_list))
+            .on_action(cx.listener(|this, _: &ShowMenu, window, cx| {
+                this.menu_by_key(window, cx);
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::right_click))
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                // Letting go of the space bar counts as a click too, and has no place.
+                if !matches!(event, ClickEvent::Mouse(_)) {
+                    return;
+                }
+                // Beside the rows it is about none of them.
+                if this.row_at(event.position(), cx).is_none() {
+                    this.focus_list(window, cx);
+                    this.browser.update(cx, Browser::choose_none);
+                }
+            }))
             .relative()
             .flex_1()
             .min_h_0()
@@ -1304,9 +1299,6 @@ impl BrowserView {
             .flex()
             .items_center()
             .truncate()
-            .bg(theme.bar)
-            .border_t_1()
-            .border_color(theme.border)
             .text_color(color)
             .child(line)
     }
@@ -1342,9 +1334,10 @@ impl Render for BrowserView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusAddress, window, cx| {
-                this.address
-                    .update(cx, |address, cx| address.focus_all(window, cx));
-                cx.notify();
+                this.type_address(window, cx);
+            }))
+            .on_action(cx.listener(|_, _: &ShowPreview, _, cx| {
+                cx.emit(BrowserViewEvent::Preview);
             }))
             .on_action(cx.listener(Self::find_below))
             .on_action(cx.listener(|this, _: &OpenPlace, _, cx| {
@@ -1363,12 +1356,28 @@ impl Render for BrowserView {
                 MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(move |this, _, _, cx| forward(this, cx)),
             )
-            .child(self.bar(cx))
+            .child(self.bar(window, cx))
+            .child(self.command_bar(cx))
             .children(self.search_field(cx))
-            .child(self.columns(cx))
-            .children(self.name_field(cx))
-            .child(self.list(window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .children(self.layout.sidebar.clone())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.columns(cx))
+                            .children(self.name_field(cx))
+                            .child(self.list(window, cx)),
+                    ),
+            )
             .child(self.status_line(cx))
+            .children(self.menu())
     }
 }
 
@@ -1467,14 +1476,14 @@ impl EntityInputHandler for BrowserView {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::Arc;
     use std::time::Instant;
 
     use fm_core::Collation;
     use fm_engine::ops::Jobs;
     use fm_engine::{Change, DateText, Finder, Lister, OpenError, Opener, Watcher};
     use fm_testkit::{
-        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePreview, FakeSource, FakeWatch, folder,
+        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSource, FakeWatch,
+        folder,
     };
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
 
@@ -1529,10 +1538,13 @@ mod tests {
                 jobs: Jobs::new(Arc::new(FakeDisk::new()), Arc::new(FakeDisk::new())),
                 clipboard: Arc::new(FakeClipboard::default()),
                 previews: Arc::new(FakePreview::default()),
+                places: Arc::new(FakePlaces::default()),
             };
             let (view, cx) = cx.add_window_view(|window, cx| {
                 let icons = cx.new(|cx| IconCache::new(Arc::clone(&services.icons), cx));
-                let mut view = BrowserView::new(services, icons, folder(r"C:\"), cx);
+                let source = Arc::clone(&services.places);
+                let places = cx.new(|cx| Places::new(source, &services.watcher, cx));
+                let mut view = BrowserView::new(services, icons, places, folder(r"C:\"), cx);
                 view.focus(window, cx);
                 view
             });
@@ -1619,6 +1631,18 @@ mod tests {
         assert_eq!(test.address(), r"C:\");
         test.keys("backspace");
         assert_eq!(test.names(), ["1.jpg"]);
+    }
+
+    #[gpui::test]
+    fn a_row_keeps_away_from_the_edges(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        let list = test.read(|view, _| view.scroll.0.borrow().base_handle.bounds());
+        let row = test.cx.debug_bounds("row 1").expect("the row is shown");
+        assert_eq!(row.left(), list.left() + px(ROW_MARGIN));
+        assert_eq!(row.right(), list.right() - px(ROW_MARGIN));
+        // Rows touch: between two of them there is nothing to click.
+        assert_eq!(row.top(), list.top() + px(ROW_HEIGHT));
+        assert_eq!(row.size.height, px(ROW_HEIGHT));
     }
 
     #[gpui::test]

@@ -36,7 +36,7 @@ pub fn button(
         .border_1()
         .border_color(theme.border)
         .bg(theme.field)
-        .hover(|button| button.bg(theme.hovered))
+        .hover(|button| button.bg(theme.lit))
         .focus(|button| button.border_color(theme.accent))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .on_click(act)
