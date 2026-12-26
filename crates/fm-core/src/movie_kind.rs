@@ -20,6 +20,12 @@ pub fn movie_kind(bytes: &[u8]) -> Option<MovieKind> {
             b"mif1",
             b"msf1",
             b"avif",
+            b"heim",
+            b"heis",
+            b"hevc",
+            b"hevx",
+            b"avis",
+            b"crx ",
             b"M4A ",
             b"M4B ",
         ]

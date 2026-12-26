@@ -501,6 +501,13 @@ impl PreviewView {
         if number != self.wanted {
             return;
         }
+        // Read again for other room or because the file has changed. Who watches it would only
+        // lose the place.
+        if let Content::Movie(film) = &self.content
+            && !film.read(cx).is_untouched()
+        {
+            return;
+        }
         let content = match preview {
             Ok(Preview::Text(file)) => Content::Text(Arc::new(Text::new(file))),
             Ok(Preview::Picture(picture)) => {

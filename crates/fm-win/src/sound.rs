@@ -105,6 +105,10 @@ fn play(format: SoundFormat, source: &dyn SoundSource, end: &AtomicBool) -> Resu
     let (room, latency) = unsafe { (client.GetBufferSize()?, client.GetStreamLatency()?) };
     let latency = Duration::from_nanos(latency.max(0).cast_unsigned() * 100);
     let fill = || -> Result<()> {
+        // What is taken now would be missing where the movie goes on.
+        if end.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         // SAFETY: Only asks.
         let waiting = unsafe { client.GetCurrentPadding() }?;
         let free = room.saturating_sub(waiting);

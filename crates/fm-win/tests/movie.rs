@@ -17,7 +17,7 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some(DECODE_MOVIE) {
         return decode_movie();
     }
-    let tests: [(&str, fn()); 5] = [
+    let tests: [(&str, fn()); 6] = [
         ("a_movie_comes_out_right", a_movie_comes_out_right),
         ("other_kinds_play_too", other_kinds_play_too),
         ("a_movie_goes_where_it_is_led", a_movie_goes_where_it_is_led),
@@ -25,6 +25,7 @@ fn main() -> ExitCode {
             "damaged_movies_are_only_an_error",
             damaged_movies_are_only_an_error,
         ),
+        ("large_and_silent_movies_play", large_and_silent_movies_play),
         ("a_movie_can_be_stopped", a_movie_can_be_stopped),
     ];
     // As the usual one does with a name to filter by.
@@ -144,13 +145,22 @@ fn other_kinds_play_too() {
             colour(&frame, 0.9, 0.5),
             colour(&frame, 0.5, 0.95),
         );
+        if name == "turned.mp4" {
+            let colours = [(0.5, 0.1), (0.1, 0.5), (0.5, 0.95)]
+                .map(|(across, down)| colour(&frame, across, down));
+            assert_eq!(colours, ["blue", "green", "red"]);
+        } else {
+            assert_picture(&frame);
+        }
         let (times, sound) = play(&mut movie);
         println!("{name}: {} more pictures, sound of {sound} s", times.len());
+        assert_eq!(times.len(), 74, "{name}");
     }
 }
 
 fn a_movie_goes_where_it_is_led() {
     let mut movie = open(&data("movie.mp4"), (400, 400)).unwrap();
+    let start = first_picture(&mut movie).at;
     let mut first_after = |to: u64, turn: u32| {
         movie.jumper.jump(Duration::from_millis(to));
         loop {
@@ -167,9 +177,7 @@ fn a_movie_goes_where_it_is_led() {
     // The last picture is there for the very end.
     let after = first_after(3000, 2);
     assert!((2900..=3000).contains(&after.as_millis()), "{after:?}");
-    // Media Foundation leaves out a picture or two here.
-    let after = first_after(0, 3);
-    assert!(after <= Duration::from_millis(80), "{after:?}");
+    assert_eq!(first_after(0, 3), start);
     // From the end too.
     play(&mut movie);
     movie.jumper.jump(Duration::ZERO);
@@ -192,6 +200,23 @@ fn damaged_movies_are_only_an_error() {
     std::fs::remove_dir_all(&folder).unwrap();
     assert!(results.iter().all(Result::is_err), "{results:?}");
     assert_eq!(words, Err(PreviewError::NotSupported));
+}
+
+/// Without the help of the graphics card, and with little memory.
+fn large_and_silent_movies_play() {
+    let mut movie = open(&data("large.mp4"), (1280, 720)).unwrap();
+    assert_eq!(movie.facts.original, (3840, 2160));
+    assert_eq!(movie.facts.sound, None);
+    let start = Instant::now();
+    let mut count = 0;
+    while !matches!(movie.parts.next().unwrap(), (_, Part::End)) {
+        count += 1;
+    }
+    println!("{count} large pictures in {:?}", start.elapsed());
+    assert_eq!(count, 90);
+    let mut movie = open(&data("quiet.mp4"), (400, 400)).unwrap();
+    assert_eq!(movie.facts.sound, None);
+    assert_eq!(colour(&first_picture(&mut movie), 0.5, 0.5), "red");
 }
 
 fn a_movie_can_be_stopped() {

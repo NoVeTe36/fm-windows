@@ -19,6 +19,14 @@ const MOST_FRAMES: usize = 5;
 /// How much sound waits for its time.
 const MOST_SOUND: Duration = Duration::from_secs(2);
 
+/// More sound than this is of no use, even when no picture comes with it.
+const TOO_MUCH_SOUND: Duration = Duration::from_secs(10);
+const TOO_MANY_PIECES: usize = 2000;
+
+/// A movie can end this long before its stated length because its last picture stays. If
+/// more is missing, the file is cut off.
+const LONG_LAST: Duration = Duration::from_secs(10);
+
 /// Sound that is no further from the pictures than this stays as it is. Nobody notices, but
 /// a gap would be heard.
 const CLOSE: Duration = Duration::from_millis(40);
@@ -46,7 +54,7 @@ pub struct Look {
     /// Also while it waits for the first picture.
     pub is_playing: bool,
     pub is_muted: bool,
-    /// It has played to its end.
+    /// It has played to its end and is closed. The last picture can still be taken.
     pub is_over: bool,
     /// Why it cannot go on.
     pub error: Option<PreviewError>,
@@ -78,9 +86,13 @@ struct State {
     is_first: bool,
     frames: VecDeque<Frame>,
     sounds: VecDeque<Piece>,
-    /// The time of the last picture that came.
+    /// The time of the last picture that came, and when all that came is over.
     last: Duration,
+    end: Duration,
+    /// No more parts come.
     has_ended: bool,
+    /// It has played to the end, and that was it.
+    is_over: bool,
     error: Option<PreviewError>,
     is_closed: bool,
 }
@@ -130,7 +142,9 @@ impl State {
             frames: VecDeque::new(),
             sounds: VecDeque::new(),
             last: Duration::ZERO,
+            end: Duration::ZERO,
             has_ended: false,
+            is_over: false,
             error: None,
             is_closed: false,
         }
@@ -138,16 +152,41 @@ impl State {
 
     fn position(&self, now: Instant) -> Duration {
         let since = self.since.map(|since| now.saturating_duration_since(since));
-        let at = self.at + since.unwrap_or_default();
-        match self.facts {
-            Some(facts) if !facts.length.is_zero() => at.min(facts.length),
-            _ => at,
+        self.at.saturating_add(since.unwrap_or_default())
+    }
+
+    /// As stated by the file, which may be wrong. Zero if unknown.
+    fn length(&self) -> Duration {
+        self.facts.map(|facts| facts.length).unwrap_or_default()
+    }
+
+    /// The position as the person should see it.
+    fn shown_position(&self, now: Instant) -> Duration {
+        let position = self.position(now);
+        if self.length().is_zero() {
+            position
+        } else {
+            position.min(self.length())
         }
+    }
+
+    /// When it is over, if all parts are there.
+    fn end(&self) -> Duration {
+        let missing = self.length().saturating_sub(self.end);
+        if missing <= LONG_LAST {
+            self.end.max(self.length())
+        } else {
+            self.end
+        }
+    }
+
+    fn is_at_end(&self, now: Instant) -> bool {
+        self.has_ended && self.position(now) >= self.end()
     }
 
     /// Lets the time run, or stand, as it should now.
     fn set_clock(&mut self, now: Instant) {
-        let runs = self.wants_to_play && self.is_filled && self.error.is_none();
+        let runs = self.wants_to_play && self.is_filled && self.error.is_none() && !self.is_over;
         if runs != self.since.is_some() {
             self.at = self.position(now);
             self.since = runs.then_some(now);
@@ -171,12 +210,8 @@ impl State {
                 self.sounds.pop_front();
             }
         }
-        let length = self.facts.map(|facts| facts.length).unwrap_or_default();
-        let is_over = self.has_ended
-            && self.frames.iter().all(|frame| frame.at <= position)
-            && position >= length
-            && (!length.is_zero() || self.sounds.is_empty());
-        if is_over {
+        if self.is_at_end(now) {
+            self.is_over = true;
             self.wants_to_play = false;
             self.set_clock(now);
         }
@@ -190,13 +225,8 @@ impl State {
         self.is_first = true;
         self.has_ended = false;
         self.set_clock(now);
+        self.end = Duration::ZERO;
         self.at = to;
-        self.at = self.position(now);
-    }
-
-    fn is_at_end(&self) -> bool {
-        let length = self.facts.map(|facts| facts.length).unwrap_or_default();
-        self.has_ended && self.at >= length.max(self.last)
     }
 
     /// The picture for now, unless it was taken before.
@@ -214,7 +244,11 @@ impl State {
     fn take(&mut self, part: Part, now: Instant) {
         match part {
             Part::Frame(frame) => {
+                // Each stays about as long as the one before it did.
+                let lasted = frame.at.saturating_sub(self.last);
+                let lasts = lasted.clamp(Duration::from_millis(1), CLOSE);
                 self.last = frame.at;
+                self.end = self.end.max(frame.at.saturating_add(lasts));
                 let is_late = frame.at + LATE < self.position(now);
                 if self.since.is_some() && is_late {
                     self.at = frame.at;
@@ -223,11 +257,22 @@ impl State {
                 self.frames.push_back(frame);
                 self.is_filled = true;
             }
-            Part::Sound { at, samples } => self.sounds.push_back(Piece {
-                at,
-                samples,
-                used: 0,
-            }),
+            Part::Sound { at, samples } => {
+                let format = self.facts.and_then(|facts| facts.sound);
+                // Before the first picture nobody can wait, so the oldest has to go.
+                while self.has_too_much_sound() {
+                    self.sounds.pop_front();
+                }
+                if let Some(format) = format {
+                    let end = at.saturating_add(length_of(samples.len(), format));
+                    self.end = self.end.max(end);
+                    self.sounds.push_back(Piece {
+                        at,
+                        samples,
+                        used: 0,
+                    });
+                }
+            }
             Part::End => {
                 self.has_ended = true;
                 self.is_filled = true;
@@ -242,12 +287,22 @@ impl State {
             // The first picture must come, however much sound there is before it.
             return false;
         }
+        self.frames.len() >= MOST_FRAMES
+            || (!self.frames.is_empty() && self.sound() >= MOST_SOUND)
+            || self.has_too_much_sound()
+    }
+
+    /// How much sound waits.
+    fn sound(&self) -> Duration {
         let format = self.facts.and_then(|facts| facts.sound);
-        let sound = format.map_or(Duration::ZERO, |format| {
+        format.map_or(Duration::ZERO, |format| {
             let samples = self.sounds.iter().map(|piece| piece.rest().len()).sum();
             length_of(samples, format)
-        });
-        self.frames.len() >= MOST_FRAMES || sound >= MOST_SOUND
+        })
+    }
+
+    fn has_too_much_sound(&self) -> bool {
+        self.sounds.len() >= TOO_MANY_PIECES || self.sound() >= TOO_MUCH_SOUND
     }
 
     /// Fills in the sound for a time that begins `after` from now.
@@ -318,7 +373,11 @@ impl Shared {
             let (turn, part) = match parts.next() {
                 Ok(next) => next,
                 Err(error) => {
-                    if !self.lock().is_closed {
+                    let is_wanted = {
+                        let state = self.lock();
+                        !state.is_closed && !state.is_over
+                    };
+                    if is_wanted {
                         self.fail(error);
                     }
                     return;
@@ -330,7 +389,7 @@ impl Shared {
                 self.changed.notify_all();
             }
             loop {
-                if state.is_closed {
+                if state.is_closed || state.is_over {
                     return;
                 }
                 state.settle(Instant::now());
@@ -350,7 +409,7 @@ impl Shared {
         }
     }
 
-    /// Does what the person asks for, until the movie is closed.
+    /// Does what the person asks for, until the movie is over or closed.
     fn lead(
         self: &Arc<Self>,
         jumper: &mut dyn Jumper,
@@ -360,13 +419,20 @@ impl Shared {
         let mut turn = 0;
         let mut sound = None;
         let mut state = self.lock();
-        while !state.is_closed {
+        while !state.is_closed && !state.is_over {
             let to = (state.turn != turn).then_some(state.at);
             let plays = state.since.is_some();
             let is_done = to.is_none() && plays == sound.is_some();
             if is_done || (to.is_none() && format.is_none()) {
-                let waiting = self.changed.wait(state);
-                state = waiting.unwrap_or_else(PoisonError::into_inner);
+                state = if plays {
+                    // The end comes even when nobody looks or listens.
+                    let waiting = self.changed.wait_timeout(state, LATE);
+                    waiting.unwrap_or_else(PoisonError::into_inner).0
+                } else {
+                    let waiting = self.changed.wait(state);
+                    waiting.unwrap_or_else(PoisonError::into_inner)
+                };
+                state.settle(Instant::now());
                 continue;
             }
             // Each jump is one turn, also those that nobody waited for.
@@ -395,6 +461,13 @@ impl SoundSource for Source {
     fn fill(&self, samples: &mut [f32], after: Duration) {
         self.0.lock().fill(samples, after, Instant::now());
         self.0.changed.notify_all();
+    }
+}
+
+fn no_thread(error: &std::io::Error) -> PreviewError {
+    let code = error.raw_os_error().unwrap_or_default();
+    PreviewError::Other {
+        code: code.cast_unsigned(),
     }
 }
 
@@ -431,14 +504,14 @@ impl Player {
             let reading = thread::Builder::new()
                 .name("movie parts".to_owned())
                 .spawn(move || reader.read(parts));
-            if reading.is_err() {
-                return shared.fail(PreviewError::Stopped);
+            if let Err(error) = reading {
+                return shared.fail(no_thread(&error));
             }
             shared.lead(&mut *movie.jumper, &*sounds, movie.facts.sound);
         };
         let leading = thread::Builder::new().name("movie".to_owned()).spawn(work);
-        if leading.is_err() {
-            player.shared.fail(PreviewError::Stopped);
+        if let Err(error) = leading {
+            player.shared.fail(no_thread(&error));
         }
         player
     }
@@ -453,13 +526,14 @@ impl Player {
         self.shared.changed.notify_all();
     }
 
-    /// Goes on, from the start if it was at the end.
+    /// Goes on, or from the start when it rests at the end. Once it has played to the end it
+    /// is closed, and takes a new player.
     pub fn play(&self) {
         self.change(|state, now| {
-            if state.is_at_end() {
+            if state.is_at_end(now) {
                 state.jump(Duration::ZERO, now);
             }
-            state.wants_to_play = state.error.is_none();
+            state.wants_to_play = state.error.is_none() && !state.is_over;
         });
     }
 
@@ -469,7 +543,11 @@ impl Player {
 
     /// Goes on from another place, or shows the picture there.
     pub fn jump(&self, to: Duration) {
-        self.change(|state, now| state.jump(to, now));
+        self.change(|state, now| {
+            if !state.is_over {
+                state.jump(to, now);
+            }
+        });
     }
 
     pub fn set_muted(&self, is_muted: bool) {
@@ -481,10 +559,10 @@ impl Player {
         let now = Instant::now();
         state.settle(now);
         Look {
-            at: state.position(now),
+            at: state.shown_position(now),
             is_playing: state.wants_to_play,
             is_muted: state.is_muted,
-            is_over: state.is_at_end() && !state.wants_to_play && state.frames.is_empty(),
+            is_over: state.is_over,
             error: state.error,
         }
     }
@@ -570,7 +648,7 @@ mod tests {
         assert_eq!(taken(&mut state, start + ms(42)), None);
         // One that nobody took in time is left out.
         assert_eq!(taken(&mut state, start + ms(125)), Some(ms(120)));
-        assert_eq!(state.position(start + ms(5000)), ms(1000));
+        assert_eq!(state.shown_position(start + ms(5000)), ms(1000));
     }
 
     #[test]
@@ -603,9 +681,6 @@ mod tests {
         state.take(frame(4980), start + ms(300));
         assert_eq!(taken(&mut state, start + ms(300)), Some(ms(4980)));
         assert_eq!(state.position(start + ms(310)), ms(5010));
-        // Never behind the end.
-        state.jump(ms(50_000), start);
-        assert_eq!(state.position(start), ms(10_000));
     }
 
     #[test]
@@ -616,12 +691,72 @@ mod tests {
         state.take(frame(40), start);
         state.take(Part::End, start);
         state.settle(start + ms(50));
-        assert!(state.wants_to_play && !state.is_at_end());
+        assert!(state.wants_to_play && !state.is_over);
         state.settle(start + ms(101));
-        assert!(!state.wants_to_play && state.is_at_end());
-        assert_eq!(state.position(start + ms(500)), ms(100));
+        assert!(!state.wants_to_play && state.is_over);
+        assert_eq!(state.shown_position(start + ms(500)), ms(100));
         // The last picture can still be taken.
         assert_eq!(taken(&mut state, start + ms(500)), Some(ms(40)));
+    }
+
+    /// The length in a file can be wrong either way.
+    #[test]
+    fn it_ends_with_what_there_is() {
+        let start = Instant::now();
+        // Pictures and sound go on behind the stated end.
+        let mut long = state(100);
+        for at in [0, 40, 80, 120, 160] {
+            long.take(frame(at), start);
+        }
+        long.take(sound(0, 230), start);
+        long.take(Part::End, start);
+        long.settle(start + ms(225));
+        assert!(!long.is_over);
+        assert_eq!(taken(&mut long, start + ms(225)), Some(ms(160)));
+        long.settle(start + ms(231));
+        assert!(long.is_over);
+        // Most of the file is missing.
+        let mut cut = state(3_600_000);
+        cut.take(frame(0), start);
+        cut.take(frame(40), start);
+        cut.take(Part::End, start);
+        cut.settle(start + ms(100));
+        assert!(cut.is_over);
+        // The last picture stays for a while.
+        let mut slow = state(3000);
+        slow.take(frame(0), start);
+        slow.take(Part::End, start);
+        slow.settle(start + ms(2900));
+        assert!(!slow.is_over);
+        slow.settle(start + ms(3001));
+        assert!(slow.is_over);
+    }
+
+    #[test]
+    fn a_flood_of_sound_is_not_kept() {
+        let start = Instant::now();
+        let mut state = state(10_000);
+        for _ in 0..3 * TOO_MANY_PIECES {
+            state.take(sound(0, 1), start);
+        }
+        assert!(state.sounds.len() <= TOO_MANY_PIECES);
+        for _ in 0..30 {
+            state.take(sound(0, 1000), start);
+        }
+        assert!(state.sound() <= TOO_MUCH_SOUND);
+        // With a picture, others wait. That picture was used, and it is still too much.
+        state.take(frame(0), start);
+        assert!(state.is_full());
+        assert!(state.frame(start).is_some());
+        assert!(state.is_full());
+        // Without sound by the facts, there is none.
+        let mut silent = self::state(10_000);
+        silent.facts = silent.facts.map(|facts| MovieFacts {
+            sound: None,
+            ..facts
+        });
+        silent.take(sound(0, 1000), start);
+        assert!(silent.sounds.is_empty());
     }
 
     #[test]

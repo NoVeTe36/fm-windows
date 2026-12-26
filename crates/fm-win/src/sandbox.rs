@@ -178,7 +178,7 @@ fn for_child(file: &File) -> windows::core::Result<OwnedHandle> {
             true,
             DUPLICATE_HANDLE_OPTIONS(0),
         )?;
-        // SAFETY: The handle is new, and nothing else closes it.
+        // The handle is new, and nothing else closes it.
         Ok(OwnedHandle::from_raw_handle(copy.0))
     }
 }
@@ -460,4 +460,31 @@ fn system_folder(ask: impl Fn(Option<&mut [u16]>) -> u32) -> PathBuf {
     let mut path = [0; 260];
     let len = ask(Some(&mut path)) as usize;
     OsString::from_wide(path.get(..len).unwrap_or_default()).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Foundation::GENERIC_WRITE;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, OPEN_EXISTING,
+    };
+
+    use super::*;
+
+    #[test]
+    fn a_child_cannot_write_to_its_file() {
+        use std::io::{Read, Write};
+        let path = std::env::temp_dir().join(format!("fm-child-{}", std::process::id()));
+        std::fs::write(&path, "x").unwrap();
+        let access = FILE_GENERIC_READ.0 | GENERIC_WRITE.0;
+        let flags = FILE_FLAGS_AND_ATTRIBUTES(0);
+        let file = File::open(&path, access, FILE_SHARE_READ, OPEN_EXISTING, flags).unwrap();
+        let mut child = std::fs::File::from(for_child(&file).unwrap());
+        let mut byte = [0];
+        assert_eq!(child.read(&mut byte).unwrap(), 1);
+        assert!(child.write(b"y").is_err());
+        drop((file, child));
+        assert_eq!(std::fs::read(&path).unwrap(), b"x");
+        std::fs::remove_file(path).unwrap();
+    }
 }

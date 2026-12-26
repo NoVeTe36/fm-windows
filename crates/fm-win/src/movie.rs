@@ -19,7 +19,7 @@ use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, HANDLE, S_FALSE, S_OK, STG_E
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaType, IMFSample, IMFSourceReader, MF_BYTESTREAM_CONTENT_TYPE,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
     MF_MT_VIDEO_ROTATION, MF_PD_DURATION, MF_SOURCE_READER_ALL_STREAMS,
     MF_SOURCE_READER_DISABLE_DXVA, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
@@ -115,6 +115,8 @@ struct Parts {
     facts: MovieFacts,
     /// Gone once the first picture is there. Until then the helper has little time.
     haste: Option<Haste>,
+    /// Nobody wants it any more.
+    is_closed: Arc<AtomicBool>,
 }
 
 struct Haste {
@@ -122,24 +124,25 @@ struct Haste {
     is_late: Arc<AtomicBool>,
 }
 
-impl Haste {
-    fn why(&self) -> PreviewError {
-        if self.is_late.load(Ordering::SeqCst) {
-            PreviewError::TooSlow
-        } else {
-            PreviewError::Stopped
-        }
+/// Why the helper is gone. Without a reason, the content of the file has ended it.
+fn why_gone(haste: Option<&Haste>, is_closed: &AtomicBool) -> PreviewError {
+    if is_closed.load(Ordering::SeqCst) {
+        PreviewError::Stopped
+    } else if haste.is_some_and(|haste| haste.is_late.load(Ordering::SeqCst)) {
+        PreviewError::TooSlow
+    } else {
+        PreviewError::Damaged
     }
 }
 
 impl MovieParts for Parts {
     fn next(&mut self) -> std::result::Result<(u32, Part), PreviewError> {
-        let why = |haste: &Option<Haste>| haste.as_ref().map_or(PreviewError::Stopped, Haste::why);
-        let header = read_header(&mut self.from).map_err(|_| why(&self.haste))?;
+        let gone = |haste: &Option<Haste>| why_gone(haste.as_ref(), &self.is_closed);
+        let header = read_header(&mut self.from).map_err(|_| gone(&self.haste))?;
         let mut rest = |len: usize| {
             let mut bytes = vec![0; len];
             let read = self.from.read_exact(&mut bytes);
-            read.map(|()| bytes).map_err(|_| why(&self.haste))
+            read.map(|()| bytes).map_err(|_| gone(&self.haste))
         };
         let (width, height) = (self.facts.width, self.facts.height);
         let picture = width as usize * height as usize * 4;
@@ -154,7 +157,7 @@ impl MovieParts for Parts {
                     bgra,
                 })
             }
-            SOUND if header.len <= MOST_SOUND => {
+            SOUND if is_sound(self.facts.sound, header.len) => {
                 let bytes = rest(header.len)?;
                 let samples = bytes.as_chunks().0.iter();
                 // A number that is none would be a loud noise or worse.
@@ -179,7 +182,15 @@ impl MovieParts for Parts {
     }
 }
 
+/// Whether so many bytes can be sound for a movie with this format.
+fn is_sound(format: Option<SoundFormat>, len: usize) -> bool {
+    format.is_some_and(|format| {
+        len > 0 && len <= MOST_SOUND && len.is_multiple_of(format.channels as usize * 4)
+    })
+}
+
 struct Orders {
+    is_closed: Arc<AtomicBool>,
     to: std::fs::File,
     job: Arc<sandbox::Job>,
 }
@@ -193,6 +204,7 @@ impl Jumper for Orders {
 
 impl Drop for Orders {
     fn drop(&mut self) {
+        self.is_closed.store(true, Ordering::SeqCst);
         self.job.end();
     }
 }
@@ -219,7 +231,9 @@ pub(crate) fn open(
     let arguments = format!("{DECODE_MOVIE} {} {} {kind}", within.0, within.1);
     let running = sandbox::start_with(helper, &arguments, file).map_err(sandbox::error)?;
     let job = Arc::new(running.job);
+    let is_closed = Arc::new(AtomicBool::new(false));
     let orders = Orders {
+        is_closed: Arc::clone(&is_closed),
         to: running.input,
         job: Arc::clone(&job),
     };
@@ -259,6 +273,7 @@ pub(crate) fn open(
             from,
             facts,
             haste: Some(haste),
+            is_closed,
         }),
         jumper: Box::new(orders),
     })
@@ -308,15 +323,17 @@ fn why_of(code: u32) -> PreviewError {
         MF_E_UNSUPPORTED_BYTESTREAM_TYPE, MF_E_UNSUPPORTED_FORMAT, MF_E_UNSUPPORTED_SERVICE,
     };
     const OF_MEDIA_FOUNDATION: u32 = 0xC00D;
-    const NONE_FOR_THIS: [HRESULT; 6] = [
+    const NONE_FOR_THIS: [HRESULT; 5] = [
         MF_E_INVALIDMEDIATYPE,
-        MF_E_INVALIDSTREAMNUMBER,
         MF_E_TOPO_CODEC_NOT_FOUND,
         MF_E_UNSUPPORTED_BYTESTREAM_TYPE,
         MF_E_UNSUPPORTED_FORMAT,
         MF_E_UNSUPPORTED_SERVICE,
     ];
-    if NONE_FOR_THIS.contains(&error) {
+    if error == MF_E_INVALIDSTREAMNUMBER {
+        // Sound alone, in the same wrapping.
+        PreviewError::NotSupported
+    } else if NONE_FOR_THIS.contains(&error) {
         PreviewError::NoDecoder
     } else if error.0.cast_unsigned() >> 16 == OF_MEDIA_FOUNDATION {
         PreviewError::Damaged
@@ -359,7 +376,7 @@ pub fn decode_movie() -> ExitCode {
         return ExitCode::FAILURE;
     };
     // SAFETY: The application made this handle for this process, and nothing else uses it.
-    let file = File::from_handle(HANDLE(std::ptr::without_provenance_mut(file)));
+    let file = unsafe { File::from_handle(HANDLE(std::ptr::without_provenance_mut(file))) };
 
     let asked = Asked::default();
     let ask = Arc::clone(&asked);
@@ -407,6 +424,9 @@ fn play(file: File, kind: &str, within: (u32, u32), asked: &Asked) -> Result<()>
     let reader = open_reader(file, kind)?;
     let (size, original) = choose_video(&reader, within)?;
     let sound = choose_sound(&reader);
+    // Back from the look at the first pictures. Any earlier, there would be no sound.
+    // SAFETY: The null GUID means that times are in units of 100 ns.
+    unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(0_i64)) }?;
     let length = length(&reader);
     let (rate, channels) = sound.unwrap_or_default();
     let mut more = Vec::with_capacity(MORE_FACTS);
@@ -570,9 +590,64 @@ fn choose_video(reader: &IMFSourceReader, within: (u32, u32)) -> Result<((u32, u
         form.SetUINT64(&MF_MT_FRAME_SIZE, joined(size))?;
         form.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, joined((1, 1)))?;
         form.SetUINT32(&MF_MT_DEFAULT_STRIDE, size.0 * 4)?;
+        if let Some(rate) = hidden_rate(reader, &native)? {
+            form.SetUINT64(&MF_MT_FRAME_RATE, joined(rate))?;
+        }
         reader.SetCurrentMediaType(VIDEO, None, &form)?;
         Ok((size, original))
     }
+}
+
+/// How many pictures there are to look at, to know how fast they follow each other.
+const LOOKED_AT: usize = 32;
+
+/// How many pictures a second really has, as a fraction, if the file says that there are
+/// fewer. Some Matroska files say half, and Windows would leave out every other picture.
+///
+/// Has to come before a format is chosen: until then the pictures are not even unpacked. The
+/// reader is somewhere behind the start afterwards.
+fn hidden_rate(reader: &IMFSourceReader, native: &IMFMediaType) -> Result<Option<(u32, u32)>> {
+    // SAFETY: Only asks.
+    let said = unsafe { native.GetUINT64(&MF_MT_FRAME_RATE) }.map(pair);
+    let Ok((said, per @ 1..)) = said else {
+        return Ok(None);
+    };
+    let mut times = Vec::with_capacity(LOOKED_AT);
+    while times.len() < LOOKED_AT {
+        let (mut flags, mut at, mut sample) = (0, 0, None);
+        // SAFETY: The pointers are valid during the call.
+        unsafe {
+            reader.ReadSample(
+                VIDEO,
+                0,
+                None,
+                Some(&raw mut flags),
+                Some(&raw mut at),
+                Some(&raw mut sample),
+            )
+        }?;
+        if sample.is_some() {
+            times.push(at);
+        }
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0.cast_unsigned() != 0 {
+            break;
+        }
+    }
+    Ok(faster_than(f64::from(said) / f64::from(per), times))
+}
+
+/// The rate of pictures at these times, if it is clearly more than `said`.
+fn faster_than(said: f64, mut times: Vec<i64>) -> Option<(u32, u32)> {
+    const SECOND: u32 = 10_000_000;
+    // They come in the order in which they are unpacked.
+    times.sort_unstable();
+    let gaps = times.array_windows();
+    let mut gaps: Vec<i64> = gaps.map(|[from, to]| to.saturating_sub(*from)).collect();
+    gaps.sort_unstable();
+    let gap = u32::try_from(*gaps.get(gaps.len() / 2)?).ok()?;
+    // More than 240 a second is no movie but a mistake.
+    let is_faster = gap >= SECOND / 240 && f64::from(SECOND) / f64::from(gap) > said * 1.1;
+    is_faster.then_some((SECOND, gap))
 }
 
 /// The width in pixels that are as wide as high.
@@ -822,6 +897,21 @@ mod tests {
         assert_eq!(time(-1), Duration::ZERO);
     }
 
+    #[test]
+    fn a_file_that_says_too_few_pictures_is_found_out() {
+        let every = |gap: i64| (0..32).map(|at| at * gap).collect::<Vec<_>>();
+        let rate = Some((10_000_000, 400_000));
+        assert_eq!(faster_than(12.5, every(400_000)), rate);
+        assert_eq!(faster_than(25.0, every(400_000)), None);
+        assert_eq!(faster_than(30.0, every(400_000)), None);
+        assert_eq!(
+            faster_than(12.5, vec![0, 1_200_000, 400_000, 800_000]),
+            rate
+        );
+        assert_eq!(faster_than(25.0, every(10_000)), None);
+        assert_eq!(faster_than(25.0, vec![0]), None);
+    }
+
     /// The helper may be in the hands of whoever made the file.
     #[test]
     fn nonsense_from_the_helper_is_damage() {
@@ -838,5 +928,56 @@ mod tests {
         for len in 0..good.len() {
             assert_eq!(facts(&good[..len]), Err(PreviewError::Damaged));
         }
+    }
+
+    #[test]
+    fn only_right_parts_are_taken() {
+        let path = std::env::temp_dir().join(format!("fm-parts-{}", std::process::id()));
+        let format = Some(SoundFormat {
+            rate: 48_000,
+            channels: 2,
+        });
+        let next = |sound: Option<SoundFormat>, kind: u32, len: u32, bytes: &[u8]| {
+            let numbers = [kind, 7, 10_000, 0, 0, 0, 0, len];
+            let mut all: Vec<u8> = numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
+            all.extend(bytes);
+            std::fs::write(&path, all).unwrap();
+            let mut parts = Parts {
+                from: BufReader::new(std::fs::File::open(&path).unwrap()),
+                facts: MovieFacts {
+                    width: 2,
+                    height: 1,
+                    original: (2, 1),
+                    length: Duration::ZERO,
+                    sound,
+                },
+                haste: None,
+                is_closed: Arc::default(),
+            };
+            parts.next()
+        };
+        let frame = next(None, FRAME, 8, &[9; 8]).unwrap();
+        assert!(matches!(frame, (7, Part::Frame(frame)) if frame.at == Duration::from_millis(1)));
+        let mut loud = f32::NAN.to_le_bytes().to_vec();
+        loud.extend(9.0_f32.to_le_bytes());
+        let Ok((7, Part::Sound { samples, .. })) = next(format, SOUND, 8, &loud) else {
+            panic!("no sound");
+        };
+        assert_eq!(samples, [0.0, 1.0]);
+        for (sound, kind, len, bytes) in [
+            (None, FRAME, 4, 8),
+            (None, FRAME, u32::MAX, 8),
+            (None, FRAME, 8, 7),
+            (None, SOUND, 8, 8),
+            (format, SOUND, 0, 0),
+            (format, SOUND, 4, 4),
+            (format, SOUND, u32::MAX - 7, 8),
+            (None, FACTS, 0, 0),
+            (None, 77, 0, 0),
+        ] {
+            let result = next(sound, kind, len, &vec![1; bytes]);
+            assert_eq!(result, Err(PreviewError::Damaged), "{kind} {len}");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }

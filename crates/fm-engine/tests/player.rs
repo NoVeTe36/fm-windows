@@ -43,8 +43,8 @@ fn until(what: &str, condition: impl Fn() -> bool) {
 #[test]
 fn a_movie_plays_to_its_end_and_again() {
     let test = Test::new();
-    let player = test.play("short", Duration::ZERO);
     for _ in 0..2 {
+        let player = test.play("short", Duration::ZERO);
         let mut last = None;
         let start = Instant::now();
         while player.look().is_playing {
@@ -61,8 +61,15 @@ fn a_movie_plays_to_its_end_and_again() {
                 .is_some()
         );
         assert_eq!(player.look().at, Duration::from_millis(400));
-        until("the sound ends", || test.sound.playing() == 0);
+        // Closed by itself, while the player is still there.
+        until("all ends", || {
+            test.sound.playing() == 0 && test.previews.open_movies() == 0
+        });
+        let look = player.look();
+        assert!(look.is_over && look.error.is_none());
         player.play();
+        player.jump(Duration::ZERO);
+        assert!(player.look().is_over && !player.look().is_playing);
     }
     assert!(test.sound.loud() > 2000);
 }
@@ -105,6 +112,30 @@ fn nothing_is_left_open() {
     drop(player);
     until("all is closed", || {
         test.previews.open_movies() == 0 && test.sound.playing() == 0
+    });
+}
+
+#[test]
+fn the_person_can_be_faster_than_the_movie() {
+    let test = Test::new();
+    let player = test.play("long", Duration::from_secs(5));
+    player.pause();
+    for to in 6..10 {
+        player.jump(Duration::from_secs(to));
+    }
+    until("the picture at 9 s", || {
+        player.frame().is_some_and(|frame| frame.at.as_secs() == 9)
+    });
+    assert!(!player.look().is_playing);
+    assert_eq!(test.sound.loud(), 0);
+    // Resting at the very end is not the end yet.
+    player.jump(Duration::from_secs(60));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!player.look().is_over);
+    assert_eq!(player.look().at, Duration::from_secs(60));
+    player.play();
+    until("it begins again", || {
+        player.frame().is_some_and(|frame| frame.at.as_secs() == 0)
     });
 }
 

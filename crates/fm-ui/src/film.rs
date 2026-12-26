@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use fm_engine::{Frame, MovieFacts, Player, PreviewError, PreviewSource, SoundOutput};
 use gpui::{
-    AnyElement, Bounds, Context, Global, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, Role, Window, canvas, div, fill,
-    img, point, prelude::*, px, relative, size,
+    AnyElement, Bounds, Context, Global, Hitbox, HitboxBehavior, ImageSource, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage,
+    Role, Window, canvas, div, fill, img, point, prelude::*, px, relative, size,
 };
 
 use crate::browser_view::ICONS;
@@ -55,8 +55,10 @@ pub(crate) struct Film {
     /// After a jump, until its picture is there.
     is_waiting: bool,
     error: Option<PreviewError>,
-    /// The mouse holds the dot.
-    is_held: bool,
+    /// While the mouse holds the dot: whether it plays on afterwards.
+    held: Option<bool>,
+    /// Where to go once the last jump is done.
+    next: Option<Duration>,
     /// The next picture of the screen is waited for.
     is_ticking: bool,
 }
@@ -73,7 +75,8 @@ impl Film {
             is_playing: false,
             is_waiting: false,
             error: None,
-            is_held: false,
+            held: None,
+            next: None,
             is_ticking: false,
         })
     }
@@ -94,6 +97,8 @@ impl Film {
         self.player = None;
         self.is_playing = false;
         self.is_waiting = false;
+        self.held = None;
+        self.next = None;
         self.show(None, cx);
     }
 
@@ -106,6 +111,14 @@ impl Film {
 
     fn start(&mut self, cx: &mut Context<Self>) -> &Player {
         let is_muted = cx.try_global::<Muted>().copied().unwrap_or_default().0;
+        // One that is over is closed.
+        if self
+            .player
+            .as_ref()
+            .is_some_and(|player| player.look().is_over)
+        {
+            self.player = None;
+        }
         self.is_waiting |= self.player.is_none();
         self.player.get_or_insert_with(|| {
             Player::new(
@@ -142,9 +155,26 @@ impl Film {
         }
     }
 
+    fn hold(&mut self, cx: &mut Context<Self>) {
+        self.held = Some(self.is_playing);
+        self.pause(cx);
+    }
+
+    fn let_go(&mut self, cx: &mut Context<Self>) {
+        if self.held.take() == Some(true) {
+            self.play(cx);
+        }
+    }
+
     pub(crate) fn jump(&mut self, to: Duration, cx: &mut Context<Self>) {
         self.at = to.min(self.facts.length);
         self.error = None;
+        if self.is_waiting && self.player.is_some() {
+            // Otherwise no picture would ever be done while the mouse moves.
+            self.next = Some(self.at);
+            cx.notify();
+            return;
+        }
         let (at, is_playing) = (self.at, self.is_playing);
         let is_new = self.player.is_none();
         let player = self.start(cx);
@@ -195,7 +225,9 @@ impl Film {
         if look.at.as_secs() != self.at.as_secs() || is_new {
             cx.notify();
         }
-        self.at = look.at;
+        if self.next.is_none() {
+            self.at = look.at;
+        }
         if let Some(frame) = frame {
             // One that is not what it says is left out.
             if let Some(image) = render_image(frame.width, frame.height, frame.bgra) {
@@ -205,9 +237,15 @@ impl Film {
         if look.error.is_some() || look.is_over {
             self.error = look.error;
             self.player = None;
+            self.next = None;
             // The next time it begins at the start.
             self.at = Duration::ZERO;
             cx.notify();
+        }
+        if !self.is_waiting
+            && let Some(next) = self.next.take()
+        {
+            self.jump(next, cx);
         }
     }
 
@@ -249,7 +287,14 @@ impl Film {
         let length = self.facts.length;
         let colors = (theme.border, theme.accent);
         let this = cx.weak_entity();
-        let paint = move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut gpui::App| {
+        // What lies on top of the line takes the mouse.
+        let prepaint = |bounds, window: &mut Window, _: &mut gpui::App| {
+            window.insert_hitbox(bounds, HitboxBehavior::Normal)
+        };
+        let paint = move |bounds: Bounds<Pixels>,
+                          hitbox: Hitbox,
+                          window: &mut Window,
+                          _: &mut gpui::App| {
             let middle = bounds.center().y;
             let line = |from: Pixels, to: Pixels| {
                 let start = point(from, middle - px(LINE / 2.0));
@@ -271,12 +316,12 @@ impl Film {
                 length.mul_f32(part.clamp(0.0, 1.0))
             };
             let view = this.clone();
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
-                let is_here = event.button == MouseButton::Left && bounds.contains(&event.position);
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                let is_here = event.button == MouseButton::Left && hitbox.is_hovered(window);
                 if phase.bubble() && is_here {
                     // Fails only when the movie is gone.
                     let _ = view.update(cx, |view, cx| {
-                        view.is_held = true;
+                        view.hold(cx);
                         view.jump(time(event.position), cx);
                     });
                 }
@@ -287,15 +332,19 @@ impl Film {
                     return;
                 }
                 let _ = view.update(cx, |view, cx| {
-                    // The button can come up outside of the window.
-                    view.is_held &= event.pressed_button == Some(MouseButton::Left);
-                    if view.is_held {
+                    if view.held.is_none() {
+                        return;
+                    }
+                    if event.pressed_button == Some(MouseButton::Left) {
                         view.jump(time(event.position), cx);
+                    } else {
+                        // The button came up outside of the window.
+                        view.let_go(cx);
                     }
                 });
             });
             window.on_mouse_event(move |_: &MouseUpEvent, _, _, cx| {
-                let _ = this.update(cx, |view, _| view.is_held = false);
+                let _ = this.update(cx, Self::let_go);
             });
         };
         div()
@@ -310,11 +359,11 @@ impl Film {
             .min_w_0()
             .h_full()
             .cursor_pointer()
-            .child(canvas(|_, _, _| (), paint).size_full())
+            .child(canvas(prepaint, paint).size_full())
     }
 
     fn controls(&self, theme: &Theme, cx: &Context<Self>) -> AnyElement {
-        let (label, icon) = if self.is_playing {
+        let (label, icon) = if self.is_playing || self.held == Some(true) {
             (text::MOVIE_PAUSE, ICON_PAUSE)
         } else {
             (text::MOVIE_PLAY, ICON_PLAY)

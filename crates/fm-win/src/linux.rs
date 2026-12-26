@@ -5,11 +5,14 @@ use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
+use std::sync::PoisonError;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use fm_engine::{Behind, OpenError};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+use crate::sandbox::STARTING;
 
 /// The program that talks to the Linux systems.
 const WSL: &str = r"%SystemRoot%\System32\wsl.exe";
@@ -126,12 +129,14 @@ fn in_windows(sign: char) -> char {
 /// What the program writes, if it ends well and in time.
 fn answer(mut command: Command, longest: Duration) -> Option<Vec<u8>> {
     let start = Instant::now();
-    let mut child = command
+    let starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .spawn();
+    drop(starting);
+    let mut child = child.ok()?;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
