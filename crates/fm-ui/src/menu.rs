@@ -137,6 +137,15 @@ impl MenuView {
         self.handle.is_focused(window)
     }
 
+    /// The words of the entry that Enter would choose.
+    #[cfg(test)]
+    pub fn lit(&self) -> Option<&SharedString> {
+        match self.entries.get(self.lit?)? {
+            Entry::Item { label, .. } => Some(label),
+            Entry::Line => None,
+        }
+    }
+
     #[cfg(test)]
     pub fn entries(&self) -> &[Entry] {
         &self.entries

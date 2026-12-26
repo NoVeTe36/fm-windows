@@ -79,15 +79,20 @@ fn why_not_found(path: &Path) -> OpenError {
 }
 
 /// A file as the shell knows it. Freed when dropped.
-struct ShellItem(*mut ITEMIDLIST);
+pub(crate) struct ShellItem(*mut ITEMIDLIST);
 
 impl ShellItem {
-    fn new(path: &Path) -> Result<Self, WIN32_ERROR> {
+    pub(crate) fn new(path: &Path) -> Result<Self, WIN32_ERROR> {
         let path = HSTRING::from(path.as_os_str());
         let mut item = ptr::null_mut();
         // SAFETY: `path` ends in a null and outlives the call; `item` receives the result.
         unsafe { SHParseDisplayName(&path, None, &mut item, 0, None) }.map_err(win32)?;
         Ok(Self(item))
+    }
+
+    /// Valid for as long as the item.
+    pub(crate) fn as_ptr(&self) -> *const ITEMIDLIST {
+        self.0
     }
 }
 
@@ -98,7 +103,7 @@ impl Drop for ShellItem {
     }
 }
 
-fn win32(error: Error) -> WIN32_ERROR {
+pub(crate) fn win32(error: Error) -> WIN32_ERROR {
     WIN32_ERROR::from_error(&error).unwrap_or(WIN32_ERROR(error.code().0 as u32))
 }
 

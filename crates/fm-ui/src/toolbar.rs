@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use fm_core::{Location, Pick, Sort, SortBy};
+use fm_engine::{ArchiveKind, Tool, UnpackTo};
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, Focusable, MouseButton, MouseDownEvent, Pixels,
     Point, Render, Role, SharedString, TextRun, Window, canvas, div, font, point, prelude::*, px,
@@ -152,6 +153,7 @@ impl BrowserView {
     fn allows(&self, command: Command, cx: &App) -> bool {
         let browser = self.browser.read(cx);
         let only = browser.only_chosen();
+        let can_use = |tool| browser.can_use(tool);
         match command {
             Command::NewFolder | Command::Paste => browser.folder_for_new().is_ok(),
             Command::Cut | Command::Copy | Command::Recycle | Command::Erase => {
@@ -168,6 +170,17 @@ impl BrowserView {
             Command::Preview => browser.focused().is_some() && browser.has_files_chosen(),
             Command::ChooseAll => browser.len() > 0,
             Command::FindBelow => *browser.location() != Location::Drives,
+            Command::OpenWith => can_use(Tool::OpenWith),
+            Command::Properties => can_use(Tool::Properties),
+            Command::CopyPath => browser.has_chosen() || browser.location().path().is_some(),
+            Command::MoreOptions => can_use(Tool::MoreOptions),
+            Command::Terminal => can_use(Tool::Terminal),
+            Command::UnpackHere | Command::UnpackToFolder => {
+                self.has_archiver() && can_use(Tool::Unpack(UnpackTo::Here))
+            }
+            Command::PackRar | Command::PackZip => {
+                self.has_archiver() && can_use(Tool::Pack(ArchiveKind::Rar))
+            }
             Command::Refresh
             | Command::ToggleHidden
             | Command::ToggleSecondPane
@@ -304,6 +317,13 @@ impl BrowserView {
         commands.iter().map(entry).collect()
     }
 
+    /// Only those that would do anything now.
+    fn possible(&self, commands: &[Command], cx: &App) -> Vec<Entry> {
+        let mut commands = commands.to_vec();
+        commands.retain(|&command| self.allows(command, cx));
+        self.entries(&commands, cx)
+    }
+
     fn more_entries(&self, cx: &App) -> Vec<Entry> {
         let mut entries = self.entries(
             &[
@@ -332,6 +352,11 @@ impl BrowserView {
             entries.extend(self.entries(&[Command::ChooseAll, Command::Refresh], cx));
             entries.push(Entry::Line);
             entries.extend(self.view_entries(cx));
+            entries.push(Entry::Line);
+            entries.extend(self.possible(
+                &[Command::CopyPath, Command::Terminal, Command::Properties],
+                cx,
+            ));
             return entries;
         }
         let mut entries = self.entries(&[Command::Open, Command::OpenInTab], cx);
@@ -339,16 +364,27 @@ impl BrowserView {
             entries.extend(self.entries(&[Command::OpenPlace], cx));
         }
         if *browser.location() == Location::Drives {
+            entries.push(Entry::Line);
+            entries.extend(self.possible(&[Command::Terminal, Command::Properties], cx));
             return entries;
         }
+        entries.extend(self.possible(&[Command::OpenWith], cx));
         entries.extend(self.entries(&[Command::Preview], cx));
         entries.push(Entry::Line);
-        entries.extend(self.entries(&[Command::Cut, Command::Copy], cx));
+        entries.extend(self.entries(&[Command::Cut, Command::Copy, Command::CopyPath], cx));
         if self.is_split() {
             entries.extend(self.entries(&[Command::CopyAcross, Command::MoveAcross], cx));
         }
         entries.push(Entry::Line);
         entries.extend(self.entries(&[Command::Rename, Command::Recycle, Command::Erase], cx));
+        entries.push(Entry::Line);
+        let unpack = self.possible(&[Command::UnpackHere, Command::UnpackToFolder], cx);
+        if unpack.is_empty() {
+            entries.extend(self.possible(&[Command::PackRar, Command::PackZip], cx));
+        }
+        entries.extend(unpack);
+        entries.extend(self.possible(&[Command::Terminal], cx));
+        entries.extend(self.entries(&[Command::Properties, Command::MoreOptions], cx));
         entries
     }
 

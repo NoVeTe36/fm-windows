@@ -230,6 +230,8 @@ pub struct Layout {
     pub wants_sidebar: bool,
     /// The person wants to see a preview beside the lists.
     pub wants_preview: bool,
+    /// There is a program for archives.
+    pub has_archiver: bool,
     /// The list of places, when it is drawn beside this list.
     pub sidebar: Option<Entity<Sidebar>>,
 }
@@ -444,6 +446,10 @@ impl BrowserView {
 
     pub(crate) fn wants_preview(&self) -> bool {
         self.layout.wants_preview
+    }
+
+    pub(crate) fn has_archiver(&self) -> bool {
+        self.layout.has_archiver
     }
 
     /// Goes to a place from outside of the list, and gives the list the keyboard.
@@ -1499,8 +1505,8 @@ mod tests {
     use fm_engine::ops::Jobs;
     use fm_engine::{Behind, Change, DateText, Finder, Lister, OpenError, Opener, Watcher};
     use fm_testkit::{
-        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSource, FakeWatch,
-        folder,
+        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSource, FakeTools,
+        FakeWatch, folder,
     };
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
 
@@ -1559,6 +1565,7 @@ mod tests {
                 jobs: Jobs::new(Arc::new(FakeDisk::new()), Arc::new(FakeDisk::new())),
                 clipboard: Arc::new(FakeClipboard::default()),
                 previews: Arc::new(FakePreview::default()),
+                tools: Arc::new(FakeTools::new(false)),
                 places: Arc::new(FakePlaces::default()),
             };
             let (view, cx) = cx.add_window_view(|window, cx| {

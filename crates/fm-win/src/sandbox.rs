@@ -39,6 +39,10 @@ use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 /// Windows keeps a folder and a registry key of this name for the person.
 const NAME: PCWSTR = w!("fm.preview");
 
+/// Held while a process is started. A pipe for one child can be inherited by any other that
+/// starts at the same moment, and would then stay open for as long as that one lives.
+pub(crate) static STARTING: Mutex<()> = Mutex::new(());
+
 const MOST_MEMORY: usize = 512 * 1024 * 1024;
 
 /// `PROCESS_CREATION_CHILD_PROCESS_RESTRICTED`, which the crate does not have.
@@ -57,12 +61,14 @@ pub(crate) fn run(
     time: Duration,
     stop: &Stop,
 ) -> Result<Vec<u8>, PreviewError> {
+    let starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
     let (their_input, to_them) = pipe(End::Read).map_err(error)?;
     let (from_them, their_output) = pipe(End::Write).map_err(error)?;
     let job = Job::new().map_err(error)?;
     start(program, arguments, &their_input, &their_output, &job).map_err(error)?;
     // Now only the program holds these ends, so its own end is the end of the pipes.
     drop((their_input, their_output));
+    drop(starting);
 
     // `stop` comes from the thread of the window, which leaves everything else to `watch`.
     let (tell, told) = mpsc::channel();

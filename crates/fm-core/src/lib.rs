@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+mod archive;
 mod entries;
 mod filter;
 mod found;
@@ -15,6 +16,7 @@ mod picture_kind;
 mod selection;
 mod text_file;
 
+pub use archive::{is_archive, unpacked_name};
 pub use entries::{DriveKind, Entry, EntryTable, RawEntry, TableFull};
 pub use filter::Filter;
 pub use found::{Found, without_nested};

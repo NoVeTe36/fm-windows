@@ -74,6 +74,9 @@ fn explorer_understands_the_clipboard() {
     let read: Vec<_> = read.lines().map(PathBuf::from).collect();
     assert_eq!(read, items);
 
+    WindowsClipboard.put_text("\"C:\\a b\"".as_ref()).unwrap();
+    assert_eq!(powershell("Get-Clipboard").trim(), "\"C:\\a b\"");
+
     // And the other way round.
     powershell(r"Set-Clipboard -LiteralPath C:\Windows\win.ini");
     let clip = WindowsClipboard.get().unwrap().unwrap();

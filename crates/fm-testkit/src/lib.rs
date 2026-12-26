@@ -18,11 +18,13 @@ mod clipboard;
 mod disk;
 mod places;
 mod preview;
+mod tools;
 
 pub use clipboard::FakeClipboard;
 pub use disk::{FakeDisk, FakePerson, Fault};
 pub use places::FakePlaces;
 pub use preview::FakePreview;
+pub use tools::FakeTools;
 
 const FOLDER: u32 = 0x10;
 

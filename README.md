@@ -27,6 +27,7 @@ It browses folders, finds files by name, previews them, copies, moves, renames a
 | Tab, Esc | To the running jobs, back to the list |
 | Backspace, Alt+Left / Alt+Right | Back / forward |
 | Alt+Up | Parent folder |
+| Alt+Enter | Properties of what is chosen, or of the folder |
 | Ctrl+L | Type an address |
 | Ctrl+F, Esc | Filter by name, clear the filter |
 | Ctrl+Shift+F, Esc | Find by name in all folders below, back to the folder |

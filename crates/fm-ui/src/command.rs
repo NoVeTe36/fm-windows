@@ -9,8 +9,9 @@ use crate::browser_view::{
 };
 use crate::text;
 use crate::workspace_view::{
-    CopyFiles, CutFiles, Erase, PasteFiles, Recycle, TogglePreviewPane, ToggleSecondPane,
-    ToggleSidebar,
+    CopyFiles, CopyPath, CutFiles, Erase, MoreOptions, OpenTerminal, OpenWith, PackRar, PackZip,
+    PasteFiles, Recycle, ShowProperties, TogglePreviewPane, ToggleSecondPane, ToggleSidebar,
+    UnpackHere, UnpackToFolder,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +36,15 @@ pub enum Command {
     ToggleSecondPane,
     ToggleSidebar,
     TogglePreviewPane,
+    OpenWith,
+    CopyPath,
+    UnpackHere,
+    UnpackToFolder,
+    PackRar,
+    PackZip,
+    Terminal,
+    Properties,
+    MoreOptions,
     Sort(SortBy),
     Descending(bool),
 }
@@ -63,6 +73,15 @@ impl Command {
             Self::ToggleSecondPane => Box::new(ToggleSecondPane),
             Self::ToggleSidebar => Box::new(ToggleSidebar),
             Self::TogglePreviewPane => Box::new(TogglePreviewPane),
+            Self::OpenWith => Box::new(OpenWith),
+            Self::CopyPath => Box::new(CopyPath),
+            Self::UnpackHere => Box::new(UnpackHere),
+            Self::UnpackToFolder => Box::new(UnpackToFolder),
+            Self::PackRar => Box::new(PackRar),
+            Self::PackZip => Box::new(PackZip),
+            Self::Terminal => Box::new(OpenTerminal),
+            Self::Properties => Box::new(ShowProperties),
+            Self::MoreOptions => Box::new(MoreOptions),
             Self::Sort(_) | Self::Descending(_) => return None,
         })
     }
@@ -89,6 +108,15 @@ impl Command {
             Self::ToggleSecondPane => "Hai khung cạnh nhau",
             Self::ToggleSidebar => "Cột bên trái",
             Self::TogglePreviewPane => text::PREVIEW_PANE,
+            Self::OpenWith => "Mở bằng…",
+            Self::CopyPath => "Chép đường dẫn",
+            Self::UnpackHere => "Giải nén tại đây",
+            Self::UnpackToFolder => "Giải nén vào thư mục riêng",
+            Self::PackRar => "Nén thành file RAR",
+            Self::PackZip => "Nén thành file ZIP",
+            Self::Terminal => "Mở trong Terminal",
+            Self::Properties => "Thuộc tính",
+            Self::MoreOptions => "Thêm lựa chọn…",
             Self::Sort(by) => text::column(by),
             Self::Descending(false) => "Tăng dần",
             Self::Descending(true) => "Giảm dần",
@@ -117,7 +145,18 @@ impl Command {
             Self::ToggleHidden => "Ctrl+H",
             Self::ToggleSecondPane => "Ctrl+\\",
             Self::TogglePreviewPane => "Alt+P",
-            Self::ToggleSidebar | Self::Sort(_) | Self::Descending(_) => "",
+            Self::Properties => "Alt+Enter",
+            Self::ToggleSidebar
+            | Self::OpenWith
+            | Self::CopyPath
+            | Self::UnpackHere
+            | Self::UnpackToFolder
+            | Self::PackRar
+            | Self::PackZip
+            | Self::Terminal
+            | Self::MoreOptions
+            | Self::Sort(_)
+            | Self::Descending(_) => "",
         }
     }
 
@@ -140,6 +179,13 @@ impl Command {
             Self::Refresh => "\u{E72C}",
             Self::FindBelow => "\u{E721}",
             Self::TogglePreviewPane => "\u{E90D}",
+            Self::OpenWith => "\u{E7AC}",
+            Self::CopyPath => "\u{E71B}",
+            Self::UnpackHere | Self::UnpackToFolder => "\u{E896}",
+            Self::PackRar | Self::PackZip => "\u{E7B8}",
+            Self::Terminal => "\u{E756}",
+            Self::Properties => "\u{E946}",
+            Self::MoreOptions => "\u{E712}",
             Self::Erase
             | Self::ToggleHidden
             | Self::ToggleSecondPane

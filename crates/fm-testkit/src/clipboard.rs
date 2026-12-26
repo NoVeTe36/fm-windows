@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -10,6 +11,7 @@ pub struct FakeClipboard(Mutex<Held>);
 #[derive(Default)]
 struct Held {
     clip: Option<Clip>,
+    text: Option<OsString>,
     ticket: u32,
     is_busy: bool,
     cannot_clear: bool,
@@ -18,6 +20,10 @@ struct Held {
 impl FakeClipboard {
     pub fn clip(&self) -> Option<Clip> {
         self.0.lock().unwrap().clip.clone()
+    }
+
+    pub fn text(&self) -> Option<OsString> {
+        self.0.lock().unwrap().text.clone()
     }
 
     /// Another program holds it from now on, or lets go.
@@ -38,11 +44,23 @@ impl FileClipboard for FakeClipboard {
             return Err(ClipError::Busy);
         }
         held.ticket += 1;
+        held.text = None;
         held.clip = Some(Clip {
             items: items.to_vec(),
             intent,
             ticket: held.ticket,
         });
+        Ok(())
+    }
+
+    fn put_text(&self, text: &OsStr) -> Result<(), ClipError> {
+        let mut held = self.0.lock().unwrap();
+        if held.is_busy {
+            return Err(ClipError::Busy);
+        }
+        held.ticket += 1;
+        held.clip = None;
+        held.text = Some(text.to_owned());
         Ok(())
     }
 

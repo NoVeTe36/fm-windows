@@ -514,7 +514,8 @@ fn closing_the_preview_ends_the_helper() {
     let stop = Arc::new(Stop::default());
     let stopped = std::thread::scope(|scope| {
         let shown = scope.spawn(|| helper.picture(picture.clone(), (100, 100), &stop));
-        std::thread::sleep(Duration::from_millis(500));
+        // A new program can start late, because Windows looks through it first.
+        std::thread::sleep(Duration::from_secs(2));
         // A program that runs cannot be erased.
         assert!(fs::remove_file(&program).is_err(), "it does not run yet");
         let start = Instant::now();
