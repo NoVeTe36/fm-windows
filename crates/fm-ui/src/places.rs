@@ -211,7 +211,7 @@ mod tests {
         );
         source.set(
             PlaceGroup::Drives,
-            &[("Windows (C:)", r"C:\"), ("D_WINDOWS (D:)", r"D:\")],
+            &[("Windows (C:)", r"C:\"), ("Data (D:)", r"D:\")],
         );
         source.set(PlaceGroup::Network, &[(r"docs (\\nas)", r"\\nas\docs\")]);
         source.set(
@@ -249,7 +249,7 @@ mod tests {
         places.read_with(cx, |places, _| {
             for (at, name) in [
                 (r"C:\Users\me\Desktop", "Desktop"),
-                (r"D:\", "D_WINDOWS (D:)"),
+                (r"D:\", "Data (D:)"),
                 (r"E:\", "E:"),
                 (r"\\nas\docs\", r"docs (\\nas)"),
                 (r"\\nas\other\", r"other (\\nas)"),
