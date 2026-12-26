@@ -231,7 +231,7 @@ mod tests {
                 (r"C:\Users\me\Desktop2", Some((PlaceGroup::Drives, 0))),
                 (r"C:\Users", Some((PlaceGroup::Drives, 0))),
                 // Of two, the one further up.
-                (r"D:\Code", Some((PlaceGroup::Pinned, 1))),
+                (r"D:\Work", Some((PlaceGroup::Pinned, 1))),
                 (r"\\NAS\docs\a", Some((PlaceGroup::Network, 0))),
                 (r"\\nas\other", None),
                 (r"\\wsl$\Ubuntu-24.04\home", Some((PlaceGroup::Linux, 0))),

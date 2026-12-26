@@ -20,7 +20,7 @@ rác, đổi tên và tạo thư mục. Sau mỗi bước, file trên đĩa đư
 
 ## Chép nhiều file nhỏ trên máy thật
 
-i5-11300H, SSD NVMe, Defender đang bật, 10.000 file 4 KB, trung vị:
+Laptop Core i5 đời 11, SSD NVMe, Defender đang bật, 10.000 file 4 KB, trung vị:
 
 | Cách chép | Thời gian |
 |---|---|

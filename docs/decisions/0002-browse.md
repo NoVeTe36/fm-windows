@@ -13,8 +13,8 @@
 
 ## Trên máy thật
 
-i5-11300H, 34 GB RAM, SSD NVMe, màn hình 144 Hz, cắm điện, Defender đang bật; thư mục 100.000 file. Tốc độ đọc
-đo ở bản 898a7ee, cửa sổ đo ở bản 48984ac với màn hình mở khóa. Lúc đo cửa sổ, một game đang chạy và cả máy dùng
+Laptop Core i5 đời 11, SSD NVMe, màn hình 144 Hz, cắm điện, Defender đang bật; thư mục 100.000 file. Tốc độ đọc
+đo ở bản 898a7ee, cửa sổ đo ở bản 48984ac với màn hình mở khóa. Lúc đo cửa sổ, một chương trình nặng khác đang chạy và cả máy dùng
 31 đến 63% CPU.
 
 | Tiêu chí | Ngưỡng | Kết quả |
