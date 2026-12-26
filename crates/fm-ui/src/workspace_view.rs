@@ -990,6 +990,8 @@ impl WorkspaceView {
             })
             .collect();
         div()
+            // What is inside has the same names in both panes, and screen readers would miss one.
+            .id(("tabs of pane", pane_ix))
             .flex()
             .min_w_0()
             .h_full()

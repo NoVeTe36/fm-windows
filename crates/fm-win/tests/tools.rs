@@ -249,9 +249,11 @@ fn properties_show() {
     }
 
     // The same as the application does it.
-    let name = format!("fm-tools-{}.txt", std::process::id());
+    // Windows leaves the extension out of the title, unless it is set to show it.
+    let name = format!("fm-tools-{}", std::process::id());
+    let file = folder.file(&format!("{name}.txt"));
     let tools = WindowsTools::new(std::env::current_exe().unwrap());
-    tools.run(Tool::Properties, &[folder.file(&name)]).unwrap();
+    tools.run(Tool::Properties, &[file]).unwrap();
     let start = Instant::now();
     let window = loop {
         let mut windows = windows_of(None).into_iter();
