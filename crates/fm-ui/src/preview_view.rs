@@ -217,6 +217,14 @@ impl Render for PreviewView {
                     )
                     .into_any_element()
             }
+            Content::Movie(film) => {
+                let movie = &film.read(cx).facts;
+                facts = format!("{facts} · {}", text::pixels(movie.original));
+                if !movie.length.is_zero() {
+                    facts = format!("{facts} · {}", text::clock(movie.length));
+                }
+                film.clone().into_any_element()
+            }
             Content::Nothing(reason) => {
                 let reason = reason.map(text::no_preview);
                 self.card(about, reason.unwrap_or_default(), &theme)

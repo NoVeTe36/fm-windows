@@ -14,7 +14,7 @@ use fm_engine::ops::{Jobs, OpError};
 use fm_engine::{
     Behind, ClipError, DateText, Event, FileClipboard, FindEvent, FindSummary, Finder, Following,
     IconSource, ListError, Lister, OpenError, Opener, PlaceSource, PreviewSource, Search, Signal,
-    Tool, ToolError, Tools, Watcher,
+    SoundOutput, Tool, ToolError, Tools, Watcher,
 };
 use gpui::{AppContext, Context, EventEmitter, Task};
 
@@ -32,6 +32,7 @@ pub struct Services {
     pub clipboard: Arc<dyn FileClipboard>,
     pub places: Arc<dyn PlaceSource>,
     pub previews: Arc<dyn PreviewSource>,
+    pub sounds: Arc<dyn SoundOutput>,
     pub tools: Arc<dyn Tools>,
 }
 
@@ -1428,8 +1429,8 @@ mod tests {
     use fm_core::{EntryTable, RawEntry};
     use fm_engine::{Change, OpenError};
     use fm_testkit::{
-        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSource, FakeTools,
-        FakeWatch, Gate, WatchAnswer, folder,
+        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSound, FakeSource,
+        FakeTools, FakeWatch, Gate, WatchAnswer, folder,
     };
     use gpui::{Entity, TestAppContext};
 
@@ -1497,6 +1498,7 @@ mod tests {
                 jobs: Jobs::new(Arc::new(FakeDisk::new()), Arc::new(FakeDisk::new())),
                 clipboard: Arc::new(FakeClipboard::default()),
                 previews: Arc::new(FakePreview::default()),
+                sounds: Arc::new(FakeSound::default()),
                 tools: Arc::new(FakeTools::new(false)),
                 places: Arc::new(FakePlaces::default()),
             };

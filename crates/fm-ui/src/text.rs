@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use fm_core::{DriveKind, Entry, NameError, SortBy};
 use fm_engine::ops::{Facts, Failure, Kind, OpError, Progress, Question, Reply, Request, Summary};
@@ -61,6 +62,12 @@ pub const PREVIEW_CUT: &str = "Chỉ hiện phần đầu của tệp";
 pub const PREVIEW_TEXT: &str = "Nội dung văn bản";
 pub const PREVIEW_PAGE: &str = "Trang đầu";
 pub const PREVIEW_PICTURE: &str = "Hình ảnh";
+pub const MOVIE: &str = "Video";
+pub const MOVIE_PLAY: &str = "Phát";
+pub const MOVIE_PAUSE: &str = "Tạm dừng";
+pub const MOVIE_MUTE: &str = "Tắt tiếng";
+pub const MOVIE_UNMUTE: &str = "Bật tiếng";
+pub const MOVIE_LINE: &str = "Vị trí trong video";
 pub const FOR_ALL: &str = "Làm vậy với mọi trường hợp giống thế này trong tác vụ";
 
 pub fn close_tab(name: &str) -> String {
@@ -159,6 +166,17 @@ pub fn pixels((width, height): (u32, u32)) -> String {
     format!("{} × {}", count(width.into()), count(height.into()))
 }
 
+/// A place in a movie, or its length.
+pub fn clock(time: Duration) -> String {
+    let seconds = time.as_secs();
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
 /// Which part of a document a preview shows.
 pub fn first_page(pages: u32) -> String {
     match pages {
@@ -179,6 +197,9 @@ pub fn no_preview(error: PreviewError) -> String {
         PreviewError::TooSlow => "Tệp này đọc quá lâu. Nhấn Enter để mở",
         PreviewError::Locked => "Tệp được khóa bằng mật khẩu. Nhấn Enter để mở",
         PreviewError::NotSupported => "Loại này không xem trước được. Nhấn Enter để mở",
+        PreviewError::NoDecoder => {
+            "Windows trên máy này không giải mã được video này. Nhấn Enter để mở bằng app khác"
+        }
         PreviewError::Stopped => "",
         PreviewError::Other { code } => {
             return format!("Không đọc được tệp này (lỗi {code})");
@@ -703,6 +724,14 @@ pub fn errors(summary: &Summary) -> Prompt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_in_a_movie() {
+        let clock = |seconds| clock(Duration::from_secs(seconds));
+        assert_eq!(clock(0), "0:00");
+        assert_eq!(clock(75), "1:15");
+        assert_eq!(clock(3600 + 62), "1:01:02");
+    }
 
     #[test]
     fn sizes() {

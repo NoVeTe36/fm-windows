@@ -113,25 +113,47 @@ fn read_header(from: &mut impl Read) -> std::io::Result<Header> {
 struct Parts {
     from: BufReader<std::fs::File>,
     facts: MovieFacts,
+    /// Gone once the first picture is there. Until then the helper has little time.
+    haste: Option<Haste>,
+}
+
+struct Haste {
+    _tell: mpsc::Sender<()>,
+    is_late: Arc<AtomicBool>,
+}
+
+impl Haste {
+    fn why(&self) -> PreviewError {
+        if self.is_late.load(Ordering::SeqCst) {
+            PreviewError::TooSlow
+        } else {
+            PreviewError::Stopped
+        }
+    }
 }
 
 impl MovieParts for Parts {
     fn next(&mut self) -> std::result::Result<(u32, Part), PreviewError> {
-        let header = read_header(&mut self.from).map_err(|_| PreviewError::Stopped)?;
+        let why = |haste: &Option<Haste>| haste.as_ref().map_or(PreviewError::Stopped, Haste::why);
+        let header = read_header(&mut self.from).map_err(|_| why(&self.haste))?;
         let mut rest = |len: usize| {
             let mut bytes = vec![0; len];
             let read = self.from.read_exact(&mut bytes);
-            read.map(|()| bytes).map_err(|_| PreviewError::Stopped)
+            read.map(|()| bytes).map_err(|_| why(&self.haste))
         };
         let (width, height) = (self.facts.width, self.facts.height);
         let picture = width as usize * height as usize * 4;
         let part = match header.kind {
-            FRAME if header.len == picture => Part::Frame(Frame {
-                at: header.at,
-                width,
-                height,
-                bgra: rest(picture)?,
-            }),
+            FRAME if header.len == picture => {
+                let bgra = rest(picture)?;
+                self.haste = None;
+                Part::Frame(Frame {
+                    at: header.at,
+                    width,
+                    height,
+                    bgra,
+                })
+            }
             SOUND if header.len <= MOST_SOUND => {
                 let bytes = rest(header.len)?;
                 let samples = bytes.as_chunks().0.iter();
@@ -150,6 +172,7 @@ impl MovieParts for Parts {
                 }
             }
             END => Part::End,
+            FAILED => return Err(why_of(header.numbers[0])),
             _ => return Err(PreviewError::Damaged),
         };
         Ok((header.turn, part))
@@ -219,17 +242,24 @@ pub(crate) fn open(
             code: error.raw_os_error().unwrap_or_default().cast_unsigned(),
         })?;
     let facts = read_facts(&mut from, within);
-    drop(tell);
     if stop.is_stopped() {
         return Err(PreviewError::Stopped);
     }
-    if is_late.load(Ordering::SeqCst) {
+    let haste = Haste {
+        _tell: tell,
+        is_late,
+    };
+    if haste.is_late.load(Ordering::SeqCst) {
         return Err(PreviewError::TooSlow);
     }
     let facts = facts?;
     Ok(Movie {
         facts,
-        parts: Box::new(Parts { from, facts }),
+        parts: Box::new(Parts {
+            from,
+            facts,
+            haste: Some(haste),
+        }),
         jumper: Box::new(orders),
     })
 }
@@ -240,7 +270,7 @@ fn read_facts(
 ) -> std::result::Result<MovieFacts, PreviewError> {
     let header = read_header(from).map_err(|_| PreviewError::Damaged)?;
     if header.kind == FAILED {
-        return Err(why(HRESULT(header.numbers[0].cast_signed())));
+        return Err(why_of(header.numbers[0]));
     }
     let mut more = [0; MORE_FACTS];
     if header.kind != FACTS || header.len != MORE_FACTS || from.read_exact(&mut more).is_err() {
@@ -271,7 +301,8 @@ fn read_facts(
 }
 
 /// What Media Foundation says when Windows has nothing for this kind of movie.
-fn why(error: HRESULT) -> PreviewError {
+fn why_of(code: u32) -> PreviewError {
+    let error = HRESULT(code.cast_signed());
     use windows::Win32::Media::MediaFoundation::{
         MF_E_INVALIDMEDIATYPE, MF_E_INVALIDSTREAMNUMBER, MF_E_TOPO_CODEC_NOT_FOUND,
         MF_E_UNSUPPORTED_BYTESTREAM_TYPE, MF_E_UNSUPPORTED_FORMAT, MF_E_UNSUPPORTED_SERVICE,
@@ -286,7 +317,7 @@ fn why(error: HRESULT) -> PreviewError {
         MF_E_UNSUPPORTED_SERVICE,
     ];
     if NONE_FOR_THIS.contains(&error) {
-        PreviewError::NotSupported
+        PreviewError::NoDecoder
     } else if error.0.cast_unsigned() >> 16 == OF_MEDIA_FOUNDATION {
         PreviewError::Damaged
     } else {
@@ -395,11 +426,27 @@ fn play(file: File, kind: &str, within: (u32, u32), asked: &Asked) -> Result<()>
         ..Track::default()
     };
     let mut has_ended = false;
+    // Where the last jump leads. Movies can only begin at some of their pictures, so there
+    // may be many before it.
+    let mut target = 0;
+    let mut skipped: Option<(i64, IMFSample)> = None;
+    let send_picture = |turn, at, sample: &IMFSample| {
+        // It can change in the middle of a movie.
+        // SAFETY: Only asks.
+        let form = unsafe { reader.GetCurrentMediaType(VIDEO) }?;
+        let picture = with_bytes(sample, |bytes| picture(bytes, &form, size))?;
+        sent(send(FRAME, turn, at, [0; 3], &picture.ok_or(E_FAIL)?))
+    };
     loop {
         let (now, to) = *asked.lock().unwrap_or_else(PoisonError::into_inner);
         if now != turn {
             turn = now;
-            let to = PROPVARIANT::from(to.clamp(0, length.max(0)));
+            target = to.max(0);
+            if length > 0 {
+                target = target.min(length);
+            }
+            skipped = None;
+            let to = PROPVARIANT::from(target);
             // SAFETY: The null GUID means that times are in units of 100 ns.
             unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &to) }?;
             for track in [&mut video, &mut audio] {
@@ -437,22 +484,31 @@ fn play(file: File, kind: &str, within: (u32, u32), asked: &Asked) -> Result<()>
         }?;
         if flags & MF_SOURCE_READERF_ENDOFSTREAM.0.cast_unsigned() != 0 {
             track.is_over = true;
+            // The last picture is all there is to see at the end.
+            if !is_sound && let Some((at, sample)) = skipped.take() {
+                send_picture(turn, at, &sample)?;
+            }
         }
         let Some(sample) = sample else {
             continue;
         };
         track.at = at;
+        // SAFETY: Only asks. Without an answer it is taken for a moment.
+        let lasts = unsafe { sample.GetSampleDuration() }.unwrap_or(1);
+        let is_before = at.saturating_add(lasts) <= target;
+        if is_sound && is_before {
+            continue;
+        }
         if is_sound {
             let bytes = with_bytes(&sample, <[u8]>::to_vec)?;
             for bytes in bytes.chunks(MOST_SOUND) {
                 sent(send(SOUND, turn, at, [0; 3], bytes))?;
             }
+        } else if is_before {
+            skipped = Some((at, sample));
         } else {
-            // It can change in the middle of a movie.
-            // SAFETY: Only asks.
-            let form = unsafe { reader.GetCurrentMediaType(VIDEO) }?;
-            let picture = with_bytes(&sample, |bytes| picture(bytes, &form, size))?;
-            sent(send(FRAME, turn, at, [0; 3], &picture.ok_or(E_FAIL)?))?;
+            skipped = None;
+            send_picture(turn, at, &sample)?;
         }
     }
 }

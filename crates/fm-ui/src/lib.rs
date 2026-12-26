@@ -10,6 +10,7 @@ mod browser;
 mod browser_view;
 mod command;
 mod crumbs;
+mod film;
 mod icon_cache;
 mod jobs;
 mod jobs_view;

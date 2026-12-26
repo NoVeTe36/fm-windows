@@ -135,3 +135,20 @@ fn nothing_comes_after_the_end() {
     std::thread::sleep(Duration::from_millis(50));
     assert!(previews.ready.is_empty());
 }
+
+#[test]
+fn a_movie_shows_its_first_picture_and_is_closed() {
+    let source = Arc::new(FakePreview::default());
+    source.set_movie("film", Duration::from_secs(3));
+    source.set("strange", b"RIFF\0\0\0\0AVI ");
+    let previews = Previews::new(source.clone());
+    previews.show(PathBuf::from("film"), WITHIN);
+    let Ok(Preview::Movie(facts, frame)) = next(&previews).1 else {
+        panic!("no movie");
+    };
+    assert_eq!(facts.length, Duration::from_secs(3));
+    assert_eq!((frame.at, frame.bgra.len()), (Duration::ZERO, 16));
+    assert_eq!(source.open_movies(), 0);
+    previews.show(PathBuf::from("strange"), WITHIN);
+    assert_eq!(next(&previews).1, Err(PreviewError::NoDecoder));
+}

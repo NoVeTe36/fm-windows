@@ -162,14 +162,19 @@ fn a_movie_goes_where_it_is_led() {
             }
         }
     };
-    // It goes on at a picture that does not need the ones before it, which is not after.
-    assert!(first_after(2000, 1) <= Duration::from_millis(2000));
-    assert_eq!(first_after(0, 2), Duration::ZERO);
+    let after = first_after(2010, 1);
+    assert!((1960..=2010).contains(&after.as_millis()), "{after:?}");
+    // The last picture is there for the very end.
+    let after = first_after(3000, 2);
+    assert!((2900..=3000).contains(&after.as_millis()), "{after:?}");
+    // Media Foundation leaves out a picture or two here.
+    let after = first_after(0, 3);
+    assert!(after <= Duration::from_millis(80), "{after:?}");
     // From the end too.
     play(&mut movie);
     movie.jumper.jump(Duration::ZERO);
     let (turn, _) = movie.parts.next().unwrap();
-    assert_eq!(turn, 3);
+    assert_eq!(turn, 4);
 }
 
 fn damaged_movies_are_only_an_error() {

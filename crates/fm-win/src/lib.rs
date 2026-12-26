@@ -23,6 +23,7 @@ mod sandbox;
 mod shell;
 mod shell_tool;
 mod small;
+mod sound;
 mod tools;
 mod watch;
 
@@ -40,5 +41,6 @@ pub use preview::WindowsPreview;
 pub use recycle::ShellRecycleBin;
 pub use shell::ShellOpener;
 pub use shell_tool::run_shell_tool;
+pub use sound::WindowsSound;
 pub use tools::{SHELL_TOOL, WindowsTools};
 pub use watch::WindowsWatch;

@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fm_core::{Entry, Location, TextFile};
-use fm_engine::{IconKey, IconLoader, Preview, PreviewError, Previews, icon_key};
+use fm_engine::{
+    IconKey, IconLoader, Preview, PreviewError, PreviewSource, Previews, SoundOutput, icon_key,
+};
 use gpui::{
     Context, Entity, EntityId, EventEmitter, Pixels, RenderImage, ScrollStrategy, Subscription,
     Task, UniformListScrollHandle, Window, prelude::*, px,
@@ -13,6 +15,7 @@ use gpui::{
 
 use crate::browser::{Browser, Services};
 use crate::browser_view::{BrowserView, symbol};
+use crate::film::{Film, Origin};
 use crate::icon_cache::render_image;
 use crate::text;
 
@@ -126,6 +129,7 @@ pub(crate) enum Content {
         /// How many pages the document has that this is the first page of.
         pages: Option<u32>,
     },
+    Movie(Entity<Film>),
     /// An icon, and why there is nothing else.
     Nothing(Option<PreviewError>),
 }
@@ -162,6 +166,9 @@ pub struct PreviewView {
     /// The file is not in the list any more.
     is_gone: bool,
     previews: Previews,
+    /// For movies, which are read as they play.
+    source: Arc<dyn PreviewSource>,
+    sounds: Arc<dyn SoundOutput>,
     /// The request whose answer counts.
     wanted: u64,
     /// The largest size for pictures, in pixels.
@@ -238,6 +245,8 @@ impl PreviewView {
         let about = kind.about(shown);
         let previews = Previews::new(Arc::clone(&services.previews));
         let icons = IconLoader::new(Arc::clone(&services.icons));
+        let source = Arc::clone(&services.previews);
+        let sounds = Arc::clone(&services.sounds);
         cx.new(|cx| {
             let ready = previews.ready.clone();
             let loaded = icons.loaded.clone();
@@ -278,6 +287,8 @@ impl PreviewView {
                 content: Content::Reading { is_slow: false },
                 is_gone: false,
                 previews,
+                source,
+                sounds,
                 wanted: 0,
                 within,
                 icons,
@@ -310,10 +321,12 @@ impl PreviewView {
             return;
         }
         self.within = within;
-        if matches!(
-            self.content,
-            Content::Picture { .. } | Content::Reading { .. }
-        ) {
+        let is_made_to_fit = match &self.content {
+            Content::Picture { .. } | Content::Reading { .. } => true,
+            Content::Movie(film) => film.read(cx).is_untouched(),
+            Content::Text(_) | Content::Nothing(_) => false,
+        };
+        if is_made_to_fit {
             self.read_soon(PASSING, cx);
         }
     }
@@ -323,6 +336,13 @@ impl PreviewView {
         self.previews.stop();
         self.set_content(Content::Nothing(None), cx);
         forget(self.icon.take(), cx);
+    }
+
+    /// Lets a movie rest, for example while another preview is on top.
+    pub fn pause(&mut self, cx: &mut Context<Self>) {
+        if let Content::Movie(film) = &self.content {
+            film.update(cx, Film::pause);
+        }
     }
 
     /// The first line on screen.
@@ -493,14 +513,31 @@ impl PreviewView {
                     None => Content::Nothing(Some(PreviewError::Damaged)),
                 }
             }
+            Ok(Preview::Movie(facts, first)) => {
+                let film = self.about.as_ref().and_then(|about| {
+                    let origin = Origin {
+                        source: Arc::clone(&self.source),
+                        sounds: Arc::clone(&self.sounds),
+                        path: about.path.clone(),
+                        within: self.within,
+                    };
+                    Film::new(facts, first, origin)
+                });
+                match film {
+                    Some(film) => Content::Movie(cx.new(|_| film)),
+                    None => Content::Nothing(Some(PreviewError::Damaged)),
+                }
+            }
             Err(error) => Content::Nothing(Some(error)),
         };
         self.set_content(content, cx);
     }
 
     fn set_content(&mut self, content: Content, cx: &mut Context<Self>) {
-        if let Content::Picture { image, .. } = std::mem::replace(&mut self.content, content) {
-            forget(Some(image), cx);
+        match std::mem::replace(&mut self.content, content) {
+            Content::Picture { image, .. } => forget(Some(image), cx),
+            Content::Movie(film) => film.update(cx, Film::close),
+            Content::Reading { .. } | Content::Text(_) | Content::Nothing(_) => {}
         }
         cx.notify();
     }
