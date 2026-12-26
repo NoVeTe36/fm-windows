@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use fm_engine::{Picture, PreviewError, PreviewSource, Stop};
+use fm_engine::{Movie, Picture, PreviewError, PreviewSource, Stop};
 
 use crate::Gate;
 
@@ -46,6 +46,10 @@ impl FakePreview {
 }
 
 impl PreviewSource for FakePreview {
+    fn movie(&self, _: &Path, _: (u32, u32), _: &Stop) -> Result<Movie, PreviewError> {
+        Err(PreviewError::NotSupported)
+    }
+
     fn read(&self, path: &Path, limit: u64, stop: &Stop) -> Result<Vec<u8>, PreviewError> {
         self.reads.lock().unwrap().push(path.to_owned());
         let file = self.files.lock().unwrap().get(path).cloned();

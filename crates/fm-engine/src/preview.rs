@@ -7,7 +7,7 @@ use async_channel::{Receiver, Sender};
 use fm_core::{TextFile, is_pdf, picture_kind, read_text};
 use thiserror::Error;
 
-use crate::Stop;
+use crate::{Movie, Stop};
 
 /// Why there is no preview of a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -78,6 +78,15 @@ pub trait PreviewSource: Send + Sync {
         within: (u32, u32),
         stop: &Stop,
     ) -> Result<Picture, PreviewError>;
+
+    /// Opens a movie that is no larger than `within`. Whatever is in the file, it can do no
+    /// harm. Never makes the system fetch a file that is kept online.
+    ///
+    /// # Errors
+    ///
+    /// As for a picture and for [`PreviewSource::read`]. A kind of movie that the system
+    /// cannot take apart is [`PreviewError::NotSupported`].
+    fn movie(&self, path: &Path, within: (u32, u32), stop: &Stop) -> Result<Movie, PreviewError>;
 }
 
 /// How much of a text file is read. It is also what is looked at to tell what a file is.

@@ -10,6 +10,7 @@ mod clipboard;
 mod finder;
 mod icons;
 mod lister;
+mod movie;
 pub mod ops;
 mod places;
 mod preview;
@@ -24,6 +25,7 @@ pub use clipboard::{Clip, ClipError, FileClipboard, Intent};
 pub use finder::{FindEvent, FindSummary, Finder, Finding, MOST_FOUND, Search};
 pub use icons::{IconKey, IconLoader, IconPixels, IconSource, LoadedIcon, icon_key};
 pub use lister::{Event, Lister, Listing};
+pub use movie::{Frame, Jumper, Movie, MovieFacts, MovieParts, Part, SoundFormat};
 pub use places::{Place, PlaceGroup, PlaceReader, PlaceSource};
 pub use preview::{Picture, Preview, PreviewError, PreviewSource, Previewed, Previews};
 pub use source::{

@@ -13,11 +13,15 @@ use std::thread;
 use std::time::Duration;
 
 use fm_engine::{PreviewError, Stop};
-use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
+use windows::Win32::Foundation::{
+    DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS,
+    SetHandleInformation,
+};
 use windows::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows::Win32::Security::{FreeSid, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
+use windows::Win32::Storage::FileSystem::FILE_GENERIC_READ;
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
@@ -28,13 +32,16 @@ use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
-    TerminateProcess, UpdateProcThreadAttribute,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+    UpdateProcThreadAttribute,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+
+use crate::file::File;
 
 /// Windows keeps a folder and a registry key of this name for the person.
 const NAME: PCWSTR = w!("fm.preview");
@@ -65,7 +72,7 @@ pub(crate) fn run(
     let (their_input, to_them) = pipe(End::Read).map_err(error)?;
     let (from_them, their_output) = pipe(End::Write).map_err(error)?;
     let job = Job::new().map_err(error)?;
-    start(program, arguments, &their_input, &their_output, &job).map_err(error)?;
+    start(program, arguments, &their_input, &their_output, None, &job).map_err(error)?;
     // Now only the program holds these ends, so its own end is the end of the pipes.
     drop((their_input, their_output));
     drop(starting);
@@ -115,7 +122,68 @@ pub(crate) fn run(
     }
 }
 
-fn error(error: windows::core::Error) -> PreviewError {
+/// A locked-in program that works for as long as this lives, on one open file.
+pub(crate) struct Running {
+    /// What it reads.
+    pub(crate) input: std::fs::File,
+    /// What it writes.
+    pub(crate) output: std::fs::File,
+    /// Ends it when dropped.
+    pub(crate) job: Job,
+}
+
+/// Starts `program` with the same limits as [`run`], but without an end. Besides its pipes it
+/// gets `file`, only for reading, and the number of that handle as its last argument.
+pub(crate) fn start_with(
+    program: &Path,
+    arguments: &str,
+    file: &File,
+) -> windows::core::Result<Running> {
+    let starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    let (their_input, input) = pipe(End::Read)?;
+    let (output, their_output) = pipe(End::Write)?;
+    let file = for_child(file)?;
+    let job = Job::new()?;
+    let arguments = format!("{arguments} {}", file.as_raw_handle() as usize);
+    start(
+        program,
+        &arguments,
+        &their_input,
+        &their_output,
+        Some(&file),
+        &job,
+    )?;
+    drop((their_input, their_output, file));
+    drop(starting);
+    Ok(Running {
+        input: input.into(),
+        output: output.into(),
+        job,
+    })
+}
+
+/// The same file, for a child that may only read it.
+fn for_child(file: &File) -> windows::core::Result<OwnedHandle> {
+    let mut copy = HANDLE::default();
+    // SAFETY: Both processes are this one, the file is open, and `copy` is valid during the
+    // call.
+    unsafe {
+        let this = GetCurrentProcess();
+        DuplicateHandle(
+            this,
+            file.handle(),
+            this,
+            &raw mut copy,
+            FILE_GENERIC_READ.0,
+            true,
+            DUPLICATE_HANDLE_OPTIONS(0),
+        )?;
+        // SAFETY: The handle is new, and nothing else closes it.
+        Ok(OwnedHandle::from_raw_handle(copy.0))
+    }
+}
+
+pub(crate) fn error(error: windows::core::Error) -> PreviewError {
     PreviewError::Other {
         code: error.code().0 as u32,
     }
@@ -164,7 +232,7 @@ fn pipe(theirs: End) -> windows::core::Result<(OwnedHandle, OwnedHandle)> {
 }
 
 /// Holds one process and ends it when it is closed, also when this program is killed.
-struct Job(OwnedHandle);
+pub(crate) struct Job(OwnedHandle);
 
 impl Job {
     fn new() -> windows::core::Result<Self> {
@@ -193,7 +261,7 @@ impl Job {
         HANDLE(self.0.as_raw_handle())
     }
 
-    fn end(&self) {
+    pub(crate) fn end(&self) {
         // SAFETY: The handle is open. An empty job is no error that matters.
         let _ = unsafe { TerminateJobObject(self.handle(), 1) };
     }
@@ -283,6 +351,7 @@ fn start(
     arguments: &str,
     input: &OwnedHandle,
     output: &OwnedHandle,
+    file: Option<&OwnedHandle>,
     job: &Job,
 ) -> windows::core::Result<()> {
     let identity = Identity::new()?;
@@ -294,13 +363,14 @@ fn start(
         HANDLE(input.as_raw_handle()),
         HANDLE(output.as_raw_handle()),
     );
-    let handles = [input, output];
+    let mut handles = vec![input, output];
+    handles.extend(file.map(|file| HANDLE(file.as_raw_handle())));
     let mut attributes = Attributes::new(3)?;
     // SAFETY: The types are those that Windows documents for these attributes, and all three
     // values outlive `attributes`, which is dropped before them.
     unsafe {
         attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities)?;
-        attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
+        attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles[..])?;
         attributes.set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &NO_CHILDREN)?;
     }
     let startup = STARTUPINFOEXW {

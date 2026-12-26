@@ -1,2 +1,6 @@
 # Changed line endings would damage them.
 *.pdf binary
+*.mp4 binary
+*.mkv binary
+*.avi binary
+*.wmv binary
