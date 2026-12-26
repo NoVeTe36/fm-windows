@@ -74,8 +74,8 @@ Assert 'nothing is on the desktop' (-not (Test-Path $links[1]))
 
 if ($PictureTest) {
     $env:FM_PROGRAM = (Resolve-Path "$usual/fm.exe").Path
-    try { & $PictureTest known_pictures_come_out_right } finally { Remove-Item Env:FM_PROGRAM }
-    Assert 'the installed program previews pictures' ($LASTEXITCODE -eq 0)
+    try { & $PictureTest out_right } finally { Remove-Item Env:FM_PROGRAM }
+    Assert 'the installed program previews pictures and a PDF' ($LASTEXITCODE -eq 0)
 }
 
 '--- while the program is open'
