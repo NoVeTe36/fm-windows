@@ -94,3 +94,15 @@ cargo deny check
 ```
 
 Decisions and the measurements behind them are in `docs/decisions/`.
+
+## License
+
+Copyright 2026 Nguyen Viet Tung. Licensed under the [Apache License 2.0](LICENSE).
+
+- `crates/fm-ui/src/text_input.rs` is adapted from GPUI, copyright Zed Industries, Inc., Apache-2.0.
+- `installer/Vietnamese.isl` is a translation for Inno Setup by Memecoder, under the
+  [Inno Setup License](https://github.com/jrsoftware/issrc/blob/main/license.txt).
+- The skills in `.claude/skills/` come from [BeautifulRust](https://github.com/morganlinton/BeautifulRust),
+  copyright Morgan Linton, MIT. Each folder has its license.
+
+Weaknesses are reported as [SECURITY.md](SECURITY.md) says.
