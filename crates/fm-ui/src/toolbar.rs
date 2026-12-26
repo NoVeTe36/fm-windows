@@ -172,6 +172,7 @@ impl BrowserView {
             | Command::ToggleHidden
             | Command::ToggleSecondPane
             | Command::ToggleSidebar
+            | Command::TogglePreviewPane
             | Command::Sort(_)
             | Command::Descending(_) => true,
         }
@@ -288,6 +289,11 @@ impl BrowserView {
             Entry::marked(
                 Command::ToggleSidebar,
                 Mark::Check(self.wants_sidebar()),
+                true,
+            ),
+            Entry::marked(
+                Command::TogglePreviewPane,
+                Mark::Check(self.wants_preview()),
                 true,
             ),
         ]
@@ -512,8 +518,13 @@ impl BrowserView {
             .child(self.menu_button(MenuKind::More, ICON_MORE, text::MORE, cx))
             .child(div().flex_1())
             .when(!is_narrow, |bar| {
-                let words = Command::Preview.label();
-                bar.child(self.command_button(Command::Preview, Some(words), cx))
+                let words = Command::TogglePreviewPane.label();
+                let is_on = self.wants_preview();
+                bar.child(
+                    self.command_button(Command::TogglePreviewPane, Some(words), cx)
+                        .aria_toggled(is_on.into())
+                        .when(is_on, |button| button.bg(theme.lit)),
+                )
             })
     }
 

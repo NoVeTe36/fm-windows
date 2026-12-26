@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use fm_core::{Entry, Location, TextFile};
 use fm_engine::{IconKey, IconLoader, Preview, PreviewError, Previews, icon_key};
 use gpui::{
-    Context, Entity, EntityId, EventEmitter, Pixels, RenderImage, ScrollStrategy, Task,
-    UniformListScrollHandle, Window, prelude::*, px,
+    Context, Entity, EntityId, EventEmitter, Pixels, RenderImage, ScrollStrategy, Subscription,
+    Task, UniformListScrollHandle, Window, prelude::*, px,
 };
 
 use crate::browser::{Browser, Services};
@@ -30,8 +30,28 @@ pub(crate) const PART: f32 = 0.8;
 pub(crate) const LINE_HEIGHT: f32 = 20.0;
 pub(crate) const LARGE_ICON: f32 = 96.0;
 
-/// The preview is of no use any more.
+/// The preview is of no use any more, or the person closed it.
 pub struct Over;
+
+/// Where a preview is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// On top of the list, for one look at what the keyboard is at. It ends once the person
+    /// does something else.
+    OnTop,
+    /// Beside the lists for as long as the person wants it, with the one file that is chosen.
+    Beside,
+}
+
+impl Kind {
+    fn about(self, browser: &Browser) -> Option<About> {
+        let position = match self {
+            Self::OnTop => browser.focused(),
+            Self::Beside => browser.only_chosen(),
+        };
+        About::new(browser, position?)
+    }
+}
 
 /// What the list knows about a file.
 #[derive(Clone, Debug, PartialEq)]
@@ -125,15 +145,17 @@ impl Text {
     }
 }
 
-/// The file that the keyboard is at in a list, on top of that list. The list keeps the
-/// keyboard, and the preview follows it.
+/// A file of a list. The list keeps the keyboard, and the preview follows it.
 pub struct PreviewView {
+    pub(crate) kind: Kind,
     list: Entity<BrowserView>,
-    /// Where the list was. Elsewhere, the preview is over.
+    _following: Subscription,
+    /// Where the list was. Elsewhere, a preview on top of it is over.
     place: (EntityId, Location),
     /// How often the person had chosen something.
     picks: u64,
-    pub(crate) about: About,
+    /// Nothing only beside a list where not exactly one file is chosen.
+    pub(crate) about: Option<About>,
     pub(crate) content: Content,
     /// The file is not in the list any more.
     is_gone: bool,
@@ -168,20 +190,14 @@ impl PreviewView {
         window: &mut Window,
         cx: &mut gpui::App,
     ) -> Option<Entity<Self>> {
-        let browser = list.read(cx).browser.clone();
-        let place = place(&browser, cx);
-        let shown = browser.read(cx);
-        let picks = shown.picks();
-        let about = About::new(shown, shown.focused()?)?;
+        Kind::OnTop.about(list.read(cx).browser.read(cx))?;
         let focus = list.read(cx).list_focus.clone();
         let scale = window.scale_factor();
         let most = |length: Pixels| (length.as_f32() * PART * scale) as u32;
         let size = window.viewport_size();
-        let previews = Previews::new(Arc::clone(&services.previews));
-        let icons = IconLoader::new(Arc::clone(&services.icons));
-        Some(cx.new(|cx| {
-            cx.observe(list, |this: &mut Self, _, cx| this.follow(cx))
-                .detach();
+        let within = (most(size.width), most(size.height));
+        let preview = Self::new(Kind::OnTop, within, list, services, scale, cx);
+        preview.update(cx, |_, cx| {
             // Also called when another window comes to the front.
             cx.on_focus_out(&focus.clone(), window, move |_, _, window, cx| {
                 if !focus.is_focused(window) {
@@ -189,12 +205,45 @@ impl PreviewView {
                 }
             })
             .detach();
+        });
+        Some(preview)
+    }
+
+    /// Shows the one file that is chosen in `list`, whenever there is one.
+    pub fn beside(
+        list: &Entity<BrowserView>,
+        services: &Services,
+        within: (u32, u32),
+        window: &Window,
+        cx: &mut gpui::App,
+    ) -> Entity<Self> {
+        let scale = window.scale_factor();
+        Self::new(Kind::Beside, within, list, services, scale, cx)
+    }
+
+    fn new(
+        kind: Kind,
+        within: (u32, u32),
+        list: &Entity<BrowserView>,
+        services: &Services,
+        scale: f32,
+        cx: &mut gpui::App,
+    ) -> Entity<Self> {
+        let browser = list.read(cx).browser.clone();
+        let place = place(&browser, cx);
+        let shown = browser.read(cx);
+        let picks = shown.picks();
+        let about = kind.about(shown);
+        let previews = Previews::new(Arc::clone(&services.previews));
+        let icons = IconLoader::new(Arc::clone(&services.icons));
+        cx.new(|cx| {
             let ready = previews.ready.clone();
             let loaded = icons.loaded.clone();
             let receiving = [
                 cx.spawn(async move |this, cx| {
                     while let Ok((number, preview)) = ready.recv().await {
-                        let taken = this.update(cx, |this, cx| this.take(number, preview, cx));
+                        let taken =
+                            this.update(cx, |this: &mut Self, cx| this.take(number, preview, cx));
                         if taken.is_err() {
                             return;
                         }
@@ -203,7 +252,7 @@ impl PreviewView {
                 cx.spawn(async move |this, cx| {
                     while let Ok((key, _, pixels)) = loaded.recv().await {
                         let taken = this.update(cx, |this, cx| {
-                            if key == this.about.icon
+                            if this.about.as_ref().is_some_and(|about| about.icon == key)
                                 && let Some(pixels) = pixels
                             {
                                 let image = render_image(pixels.size, pixels.size, pixels.bgra);
@@ -218,7 +267,9 @@ impl PreviewView {
                 }),
             ];
             let mut this = Self {
+                kind,
                 list: list.clone(),
+                _following: cx.observe(list, |this, _, cx| this.follow(cx)),
                 place,
                 picks,
                 about,
@@ -226,7 +277,7 @@ impl PreviewView {
                 is_gone: false,
                 previews,
                 wanted: 0,
-                within: (most(size.width), most(size.height)),
+                within,
                 icons,
                 icon: None,
                 icon_size: (LARGE_ICON * scale).round() as u32,
@@ -238,7 +289,31 @@ impl PreviewView {
             };
             this.load(cx);
             this
-        }))
+        })
+    }
+
+    /// Follows another list from now on.
+    pub fn set_list(&mut self, list: &Entity<BrowserView>, cx: &mut Context<Self>) {
+        if self.list != *list {
+            self.list = list.clone();
+            self._following = cx.observe(list, |this, _, cx| this.follow(cx));
+            self.follow(cx);
+        }
+    }
+
+    /// Has a picture made again to fit other room, in pixels, once that stays the same for a
+    /// moment. Drawn smaller than it is, a picture would lose its fine lines.
+    pub fn set_within(&mut self, within: (u32, u32), cx: &mut Context<Self>) {
+        if within == self.within {
+            return;
+        }
+        self.within = within;
+        if matches!(
+            self.content,
+            Content::Picture { .. } | Content::Reading { .. }
+        ) {
+            self.read_soon(PASSING, cx);
+        }
     }
 
     /// Ends the work and gives back the memory.
@@ -275,39 +350,48 @@ impl PreviewView {
 
     /// After something in the list changed.
     fn follow(&mut self, cx: &mut Context<Self>) {
+        let is_beside = self.kind == Kind::Beside;
         let browser = self.list.read(cx).browser.clone();
-        if place(&browser, cx) != self.place {
+        if !is_beside && place(&browser, cx) != self.place {
             cx.emit(Over);
             return;
         }
         let browser = browser.read(cx);
         let picks = browser.picks();
-        let is_led = std::mem::replace(&mut self.picks, picks) != picks;
-        let now = browser
-            .focused()
-            .and_then(|position| About::new(browser, position));
+        let is_led = std::mem::replace(&mut self.picks, picks) != picks || is_beside;
+        let now = self.kind.about(browser);
+        let Some(before) = &self.about else {
+            if now.is_some() {
+                self.about = now;
+                self.load(cx);
+            }
+            return;
+        };
         match now {
-            Some(now) if now.path == self.about.path => {
-                let is_new = now.version != self.about.version || self.is_gone;
+            Some(now) if now.path == before.path => {
+                let is_new = now.version != before.version || self.is_gone;
                 self.is_gone = false;
                 if is_new {
                     // What was there stays until the new content is.
-                    self.about = now;
+                    self.about = Some(now);
                     self.read(cx);
                 }
             }
             Some(now) if is_led => {
                 self.is_gone = false;
-                self.about = now;
+                self.about = Some(now);
+                self.load(cx);
+            }
+            None if is_beside => {
+                self.about = None;
                 self.load(cx);
             }
             None if is_led => cx.emit(Over),
             // Nobody went anywhere, so something happened to the file.
             _ if self.is_gone => {}
             _ => {
-                let folder = self.about.folder.path();
-                let is_there =
-                    folder.is_some_and(|folder| browser.has(folder, &self.about.raw_name));
+                let folder = before.folder.path();
+                let is_there = folder.is_some_and(|folder| browser.has(folder, &before.raw_name));
                 if is_there {
                     // Only the filter hides it.
                     cx.emit(Over);
@@ -326,8 +410,15 @@ impl PreviewView {
         forget(self.icon.take(), cx);
         self.set_content(Content::Reading { is_slow: false }, cx);
         self.scroll = UniformListScrollHandle::new();
+        let Some(about) = &self.about else {
+            // The next file is not one that follows on another.
+            self.opened = None;
+            self.read(cx);
+            return;
+        };
+        let is_readable = about.readable.is_ok();
         let who = cx.entity_id().as_u64();
-        let key = self.about.icon.clone();
+        let key = about.icon.clone();
         self.icons.want(who, vec![key], self.icon_size);
         self._patience = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SLOW).await;
@@ -342,24 +433,32 @@ impl PreviewView {
         let now = cx.background_executor().now();
         let before = self.opened.replace(now);
         let is_passing = before.is_some_and(|before| now.duration_since(before) < PASSING);
-        if is_passing && self.about.readable.is_ok() {
+        if is_passing && is_readable {
             self.previews.stop();
             self.wanted = 0;
-            self.resting = cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(REST).await;
-                // Fails only when the preview is gone.
-                let _ = this.update(cx, Self::read);
-            });
+            self.read_soon(REST, cx);
         } else {
             self.read(cx);
         }
     }
 
+    /// Reads after this time, unless something else is to be read until then.
+    fn read_soon(&mut self, after: Duration, cx: &mut Context<Self>) {
+        self.resting = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            // Fails only when the preview is gone.
+            let _ = this.update(cx, Self::read);
+        });
+    }
+
     fn read(&mut self, cx: &mut Context<Self>) {
         self.resting = Task::ready(());
-        match self.about.readable {
-            Ok(()) => {
-                let path = self.about.path.clone();
+        let content = match &self.about {
+            Some(about) => about.readable.map(|()| about.path.clone()),
+            None => Err(None),
+        };
+        match content {
+            Ok(path) => {
                 self.wanted = self.previews.show(path, self.within);
             }
             Err(reason) => {

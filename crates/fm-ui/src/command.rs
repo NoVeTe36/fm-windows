@@ -9,7 +9,8 @@ use crate::browser_view::{
 };
 use crate::text;
 use crate::workspace_view::{
-    CopyFiles, CutFiles, Erase, PasteFiles, Recycle, ToggleSecondPane, ToggleSidebar,
+    CopyFiles, CutFiles, Erase, PasteFiles, Recycle, TogglePreviewPane, ToggleSecondPane,
+    ToggleSidebar,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +34,7 @@ pub enum Command {
     ToggleHidden,
     ToggleSecondPane,
     ToggleSidebar,
+    TogglePreviewPane,
     Sort(SortBy),
     Descending(bool),
 }
@@ -60,6 +62,7 @@ impl Command {
             Self::ToggleHidden => Box::new(ToggleHidden),
             Self::ToggleSecondPane => Box::new(ToggleSecondPane),
             Self::ToggleSidebar => Box::new(ToggleSidebar),
+            Self::TogglePreviewPane => Box::new(TogglePreviewPane),
             Self::Sort(_) | Self::Descending(_) => return None,
         })
     }
@@ -85,6 +88,7 @@ impl Command {
             Self::ToggleHidden => "Mục ẩn",
             Self::ToggleSecondPane => "Hai khung cạnh nhau",
             Self::ToggleSidebar => "Cột bên trái",
+            Self::TogglePreviewPane => text::PREVIEW_PANE,
             Self::Sort(by) => text::column(by),
             Self::Descending(false) => "Tăng dần",
             Self::Descending(true) => "Giảm dần",
@@ -112,6 +116,7 @@ impl Command {
             Self::FindBelow => "Ctrl+Shift+F",
             Self::ToggleHidden => "Ctrl+H",
             Self::ToggleSecondPane => "Ctrl+\\",
+            Self::TogglePreviewPane => "Alt+P",
             Self::ToggleSidebar | Self::Sort(_) | Self::Descending(_) => "",
         }
     }
@@ -134,6 +139,7 @@ impl Command {
             Self::ChooseAll => "\u{E8B3}",
             Self::Refresh => "\u{E72C}",
             Self::FindBelow => "\u{E721}",
+            Self::TogglePreviewPane => "\u{E90D}",
             Self::Erase
             | Self::ToggleHidden
             | Self::ToggleSecondPane
