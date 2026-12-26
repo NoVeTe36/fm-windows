@@ -2554,6 +2554,17 @@ mod tests {
         test.disk.before("recycle", move || wait.pass());
         test.go(r"C:\a");
         test.keys("home delete");
+        // Stopped any earlier, the job ends without waiting at the gate, and the window closes.
+        let start = Instant::now();
+        while !test
+            .disk
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("recycle "))
+        {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
         assert!(!test.cx.simulate_close());
         assert_eq!(test.asked().title, "Còn 1 tác vụ đang chạy");
         test.press("enter");
