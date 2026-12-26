@@ -20,10 +20,11 @@ use windows::Win32::System::Ole::{OleFlushClipboard, OleInitialize, OleUninitial
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_DataObject, BHID_SFUIObject, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX,
-    DEFCONTEXTMENU, GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3, IShellItemArray,
-    OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO, SEE_MASK_NOASYNC, SEE_MASK_UNICODE,
-    SHCreateDefaultContextMenu, SHCreateShellItemArrayFromIDLists, SHCreateThreadRef,
+    BHID_AssociationArray, BHID_DataObject, BHID_SFUIObject, CMF_NORMAL, CMIC_MASK_PTINVOKE,
+    CMINVOKECOMMANDINFOEX, DEFCONTEXTMENU, GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3,
+    IQueryAssociations, IShellItem, IShellItemArray, OAIF_ALLOW_REGISTRATION, OAIF_EXEC,
+    OPENASINFO, SEE_MASK_NOASYNC, SEE_MASK_UNICODE, SHCreateDefaultContextMenu,
+    SHCreateItemFromIDList, SHCreateShellItemArrayFromIDLists, SHCreateThreadRef,
     SHGetDesktopFolder, SHMultiFileProperties, SHOP_FILEPATH, SHObjectProperties, SHOpenWithDialog,
     SHSetInstanceExplorer, SHSetThreadRef,
 };
@@ -391,6 +392,14 @@ fn menu_of(items: &[ShellItem]) -> Result<IContextMenu> {
     }
     // Items of several folders have no folder that could make a menu for them, but all are
     // somewhere below the desktop.
+    let first = items.first().ok_or(E_FAIL)?;
+    // Without knowing what they are, the menu would have nothing of other programs. Windows
+    // itself leaves out what does not fit the others.
+    // SAFETY: The item outlives the call, which makes an object of its own.
+    let kind: IQueryAssociations = unsafe {
+        let first: IShellItem = SHCreateItemFromIDList(first.as_ptr())?;
+        first.BindToHandler(None, &BHID_AssociationArray)?
+    };
     let items: Vec<*const ITEMIDLIST> = items.iter().map(ShellItem::as_ptr).collect();
     // SAFETY: Hands out a reference to the folder that contains all others.
     let desktop = unsafe { SHGetDesktopFolder() }?;
@@ -398,12 +407,14 @@ fn menu_of(items: &[ShellItem]) -> Result<IContextMenu> {
         psf: ManuallyDrop::new(Some(desktop)),
         cidl: items.len() as u32,
         apidl: items.as_ptr().cast_mut().cast(),
+        punkAssociationInfo: ManuallyDrop::new(Some(kind.cast()?)),
         ..Default::default()
     };
     // SAFETY: What `about` points to outlives the call.
     let menu = unsafe { SHCreateDefaultContextMenu(&raw const about) };
-    // The call takes its own reference.
+    // The call takes its own references.
     drop(ManuallyDrop::into_inner(about.psf));
+    drop(ManuallyDrop::into_inner(about.punkAssociationInfo));
     menu
 }
 
