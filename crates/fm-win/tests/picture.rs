@@ -26,7 +26,16 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::core::GUID;
 
+/// The first argument that turns this program into an application that only starts helpers.
+/// The second one is the helper.
+const START_HELPERS: &str = "--start-helpers";
+
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some(START_HELPERS) {
+        start_helpers(&WindowsPreview::new(
+            std::env::args().nth(2).unwrap().into(),
+        ));
+    }
     if std::env::args().nth(1).as_deref() == Some(DECODE_PICTURE) {
         let program = std::env::current_exe().unwrap();
         return match program.file_stem().and_then(|name| name.to_str()) {
@@ -37,7 +46,7 @@ fn main() -> ExitCode {
             _ => decode_picture(),
         };
     }
-    let tests: [(&str, fn()); 7] = [
+    let tests: [(&str, fn()); 8] = [
         (
             "known_pictures_come_out_right",
             known_pictures_come_out_right,
@@ -55,6 +64,10 @@ fn main() -> ExitCode {
         (
             "closing_the_preview_ends_the_helper",
             closing_the_preview_ends_the_helper,
+        ),
+        (
+            "a_program_that_is_killed_leaves_no_helper",
+            a_program_that_is_killed_leaves_no_helper,
         ),
         ("newer_kinds_do_no_harm", newer_kinds_do_no_harm),
     ];
@@ -535,6 +548,47 @@ fn closing_the_preview_ends_the_helper() {
     while fs::remove_file(&program).is_err() {
         assert!(start.elapsed() < Duration::from_secs(1), "it still runs");
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Starts one helper after the other, until this program is killed.
+fn start_helpers(previews: &WindowsPreview) -> ! {
+    loop {
+        let stop = Arc::new(Stop::default());
+        let ending = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2));
+            ending.stop();
+        });
+        let picture = b"\x89PNG\r\n\x1a\n and more".to_vec();
+        let _ = previews.picture(picture, (100, 100), &stop);
+    }
+}
+
+/// Most of the time of that program goes into starting a helper, so it is mostly killed in
+/// the middle of that.
+fn a_program_that_is_killed_leaves_no_helper() {
+    let folder = TempFolder::new("killed");
+    folder.helper("sleep.exe");
+    let helper = folder.0.join("sleep.exe");
+    for round in 0..40 {
+        let mut program = Command::new(std::env::current_exe().unwrap())
+            .arg(START_HELPERS)
+            .arg(&helper)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100 + round * 7 % 40));
+        program.kill().unwrap();
+        program.wait().unwrap();
+    }
+    // Windows deletes no program that runs.
+    let start = Instant::now();
+    while let Err(error) = fs::remove_file(&helper) {
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "one runs: {error}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
