@@ -239,6 +239,9 @@ fn properties_show() {
                 title.contains("Ảnh cưới") || title.contains("b.txt"),
                 "{title}"
             );
+            // Nobody closes it faster, and the helper has to see it once. Otherwise it waits
+            // for half a minute, which does no harm.
+            std::thread::sleep(Duration::from_millis(300));
             // SAFETY: Only sends a message.
             unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
         });

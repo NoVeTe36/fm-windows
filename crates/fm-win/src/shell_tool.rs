@@ -21,10 +21,11 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_DataObject, BHID_SFUIObject, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX,
-    GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3, IShellItemArray,
+    DEFCONTEXTMENU, GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3, IShellItemArray,
     OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO, SEE_MASK_NOASYNC, SEE_MASK_UNICODE,
-    SHCreateShellItemArrayFromIDLists, SHCreateThreadRef, SHMultiFileProperties, SHOP_FILEPATH,
-    SHObjectProperties, SHOpenWithDialog, SHSetInstanceExplorer, SHSetThreadRef,
+    SHCreateDefaultContextMenu, SHCreateShellItemArrayFromIDLists, SHCreateThreadRef,
+    SHGetDesktopFolder, SHMultiFileProperties, SHOP_FILEPATH, SHObjectProperties, SHOpenWithDialog,
+    SHSetInstanceExplorer, SHSetThreadRef,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DeleteMenu, DestroyMenu, DispatchMessageW,
@@ -381,9 +382,33 @@ impl Drop for Popup {
     }
 }
 
-fn show_menu(owner: HWND, shell_items: &[ShellItem], items: &[PathBuf]) -> Result<Stay> {
+/// The menu that Explorer would show for these.
+fn menu_of(items: &[ShellItem]) -> Result<IContextMenu> {
     // SAFETY: The shell accepts any array of its own.
-    let menu: IContextMenu = unsafe { array(shell_items)?.BindToHandler(None, &BHID_SFUIObject) }?;
+    let menu = unsafe { array(items)?.BindToHandler(None, &BHID_SFUIObject) };
+    if menu.is_ok() {
+        return menu;
+    }
+    // Items of several folders have no folder that could make a menu for them, but all are
+    // somewhere below the desktop.
+    let items: Vec<*const ITEMIDLIST> = items.iter().map(ShellItem::as_ptr).collect();
+    // SAFETY: Hands out a reference to the folder that contains all others.
+    let desktop = unsafe { SHGetDesktopFolder() }?;
+    let about = DEFCONTEXTMENU {
+        psf: ManuallyDrop::new(Some(desktop)),
+        cidl: items.len() as u32,
+        apidl: items.as_ptr().cast_mut().cast(),
+        ..Default::default()
+    };
+    // SAFETY: What `about` points to outlives the call.
+    let menu = unsafe { SHCreateDefaultContextMenu(&raw const about) };
+    // The call takes its own reference.
+    drop(ManuallyDrop::into_inner(about.psf));
+    menu
+}
+
+fn show_menu(owner: HWND, shell_items: &[ShellItem], items: &[PathBuf]) -> Result<Stay> {
+    let menu = menu_of(shell_items)?;
     // SAFETY: Makes an empty menu, which `Popup` destroys.
     let popup = Popup(unsafe { CreatePopupMenu() }?);
     // SAFETY: `popup` is a menu, and the numbers fit into 16 bits.
