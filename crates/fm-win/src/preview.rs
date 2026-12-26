@@ -28,7 +28,7 @@ pub struct WindowsPreview {
 }
 
 impl WindowsPreview {
-    /// `helper` is the program that is started for each picture, with [`crate::DECODE_PICTURE`] as
+    /// `helper` is the program that is started for each picture or page, with [`crate::DECODE_PICTURE`] as
     /// its first argument. It has to call [`crate::decode_picture`] then.
     pub fn new(helper: PathBuf) -> Self {
         Self { helper }

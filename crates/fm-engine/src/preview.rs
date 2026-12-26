@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
-use fm_core::{TextFile, picture_kind, read_text};
+use fm_core::{TextFile, is_pdf, picture_kind, read_text};
 use thiserror::Error;
 
 use crate::Stop;
@@ -26,6 +26,8 @@ pub enum PreviewError {
     Damaged,
     #[error("it took too long")]
     TooSlow,
+    #[error("it needs a password")]
+    Locked,
     #[error("there is no preview for this")]
     NotSupported,
     #[error("nobody wants it any more")]
@@ -43,6 +45,8 @@ pub struct Picture {
     pub height: u32,
     /// Width and height before it was made to fit.
     pub original: (u32, u32),
+    /// For the first page of a document, how many pages that has.
+    pub pages: Option<u32>,
     pub bgra: Vec<u8>,
 }
 
@@ -61,13 +65,13 @@ pub trait PreviewSource: Send + Sync {
     /// Decodes text in the code page that programs without Unicode use here.
     fn system_text(&self, bytes: &[u8]) -> Option<String>;
 
-    /// Decodes a picture from the content of its file, no larger than `within`. Whatever is
-    /// in `bytes`, it can do no harm.
+    /// Decodes a picture from the content of its file, or draws the first page of a PDF, no
+    /// larger than `within`. Whatever is in `bytes`, it can do no harm.
     ///
     /// # Errors
     ///
-    /// Fails when the picture is damaged, too large or of an unknown kind, when it takes too
-    /// long, and with [`PreviewError::Stopped`] soon after `stop`.
+    /// Fails when the file is damaged, too large, locked or of an unknown kind, when it takes
+    /// too long, and with [`PreviewError::Stopped`] soon after `stop`.
     fn picture(
         &self,
         bytes: Vec<u8>,
@@ -287,7 +291,7 @@ fn load(source: &dyn PreviewSource, request: &Request) -> Result<Preview, Previe
     // One more, to see whether that was all.
     let mut bytes = source.read(path, MOST_TEXT + 1, stop)?;
     let is_cut = bytes.len() as u64 > MOST_TEXT;
-    if picture_kind(&bytes).is_none() {
+    if picture_kind(&bytes).is_none() && !is_pdf(&bytes) {
         bytes.truncate(MOST_TEXT as usize);
         let text = read_text(&bytes, is_cut, &|bytes| source.system_text(bytes));
         return text.map(Preview::Text).ok_or(PreviewError::NotSupported);

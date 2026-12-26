@@ -1,4 +1,4 @@
-//! Which files are pictures.
+//! Which files are pictures, or have pages that can be drawn as one.
 
 /// The kinds of pictures that can be shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +42,11 @@ pub fn picture_kind(bytes: &[u8]) -> Option<PictureKind> {
     })
 }
 
+/// Whether a file is a PDF by its first bytes.
+pub fn is_pdf(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"%PDF-")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -53,6 +58,9 @@ mod tests {
         assert_eq!(picture_kind(b""), None);
         assert_eq!(picture_kind(b"\x89PNG"), None);
         assert_eq!(picture_kind(b"%PDF-1.7"), None);
+        assert!(is_pdf(b"%PDF-1.7"));
+        assert!(!is_pdf(b"%PDF is a kind of file"));
+        assert!(!is_pdf(b"%PD"));
     }
 
     #[test]

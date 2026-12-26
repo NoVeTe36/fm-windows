@@ -123,6 +123,8 @@ pub(crate) enum Content {
     Picture {
         image: Arc<RenderImage>,
         original: (u32, u32),
+        /// How many pages the document has that this is the first page of.
+        pages: Option<u32>,
     },
     /// An icon, and why there is nothing else.
     Nothing(Option<PreviewError>),
@@ -486,6 +488,7 @@ impl PreviewView {
                     Some(image) => Content::Picture {
                         image,
                         original: picture.original,
+                        pages: picture.pages,
                     },
                     None => Content::Nothing(Some(PreviewError::Damaged)),
                 }
