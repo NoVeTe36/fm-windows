@@ -6,6 +6,9 @@ numbers, so compare only what was measured on the same one.
 
 A goal that was missed is marked as missed.
 
+These numbers are from 2026-12-24, except the PDF page, which is from 2026-12-25. The new look, the preview pane,
+the right-click menu and movies came later, and nothing has been measured again since.
+
 ## A folder of 100,000 files
 
 | | Goal | Measured | |
