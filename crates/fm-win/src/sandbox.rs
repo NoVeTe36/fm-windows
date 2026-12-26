@@ -465,9 +465,7 @@ fn system_folder(ask: impl Fn(Option<&mut [u16]>) -> u32) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use windows::Win32::Foundation::GENERIC_WRITE;
-    use windows::Win32::Storage::FileSystem::{
-        FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, OPEN_EXISTING,
-    };
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
     use super::*;
 
@@ -477,8 +475,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("fm-child-{}", std::process::id()));
         std::fs::write(&path, "x").unwrap();
         let access = FILE_GENERIC_READ.0 | GENERIC_WRITE.0;
-        let flags = FILE_FLAGS_AND_ATTRIBUTES(0);
-        let file = File::open(&path, access, FILE_SHARE_READ, OPEN_EXISTING, flags).unwrap();
+        let file = File::open(&path, access, FILE_SHARE_READ).unwrap();
         let mut child = std::fs::File::from(for_child(&file).unwrap());
         let mut byte = [0];
         assert_eq!(child.read(&mut byte).unwrap(), 1);
