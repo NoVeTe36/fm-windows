@@ -57,13 +57,18 @@ impl File {
         // SAFETY: The path is null-terminated and outlives the call.
         let handle = unsafe { CreateFileW(&name, access, share, None, disposition, flags, None) };
         handle
-            .map(Self::from_handle)
+            // SAFETY: Windows just opened it for this call.
+            .map(|handle| unsafe { Self::from_handle(handle) })
             .map_err(|error| path_error(error, path))
     }
 
-    /// Takes over a handle that nothing else closes.
-    pub(crate) fn from_handle(handle: HANDLE) -> Self {
-        // SAFETY: Both callers just got this open handle from Windows and give it away.
+    /// Takes over an open handle.
+    ///
+    /// # Safety
+    ///
+    /// The handle is open, and nothing else closes it.
+    pub(crate) unsafe fn from_handle(handle: HANDLE) -> Self {
+        // SAFETY: The caller promises both.
         Self(unsafe { OwnedHandle::from_raw_handle(handle.0) })
     }
 

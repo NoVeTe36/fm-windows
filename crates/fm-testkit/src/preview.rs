@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use fm_engine::{Picture, PreviewError, PreviewSource, Stop};
+use fm_engine::{Movie, Picture, PreviewError, PreviewSource, Stop};
 
 use crate::Gate;
+use crate::movie::movie;
 
 type Content = (Vec<u8>, Option<Gate>);
 
@@ -14,6 +17,7 @@ pub struct FakePreview {
     files: Mutex<HashMap<PathBuf, Content>>,
     reads: Mutex<Vec<PathBuf>>,
     drawn: Mutex<Vec<(u32, u32)>>,
+    movies: Arc<AtomicUsize>,
 }
 
 impl FakePreview {
@@ -28,6 +32,18 @@ impl FakePreview {
         let content = (content.as_ref().to_vec(), Some(gate.clone()));
         let path = path.as_ref().to_owned();
         self.files.lock().unwrap().insert(path, content);
+    }
+
+    /// A movie of this length, with sound.
+    pub fn set_movie(&self, path: impl AsRef<Path>, length: Duration) {
+        let mut content = b"RIFF\0\0\0\0AVI ".to_vec();
+        content.extend(u32::try_from(length.as_millis()).unwrap().to_le_bytes());
+        self.set(path, content);
+    }
+
+    /// How many movies are open right now.
+    pub fn open_movies(&self) -> usize {
+        self.movies.load(Ordering::SeqCst)
     }
 
     pub fn remove(&self, path: impl AsRef<Path>) {
@@ -46,6 +62,16 @@ impl FakePreview {
 }
 
 impl PreviewSource for FakePreview {
+    /// One without a length is of a kind that nobody knows.
+    fn movie(&self, path: &Path, _: (u32, u32), _: &Stop) -> Result<Movie, PreviewError> {
+        let files = self.files.lock().unwrap();
+        let (content, _) = files.get(path).ok_or(PreviewError::NotFound)?;
+        let length = content.get(12..16).ok_or(PreviewError::NoDecoder)?;
+        let length = u32::from_le_bytes(length.try_into().unwrap());
+        let length = Duration::from_millis(length.into());
+        Ok(movie(length, &self.movies))
+    }
+
     fn read(&self, path: &Path, limit: u64, stop: &Stop) -> Result<Vec<u8>, PreviewError> {
         self.reads.lock().unwrap().push(path.to_owned());
         let file = self.files.lock().unwrap().get(path).cloned();

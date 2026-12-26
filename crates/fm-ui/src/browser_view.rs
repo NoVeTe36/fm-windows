@@ -1505,8 +1505,8 @@ mod tests {
     use fm_engine::ops::Jobs;
     use fm_engine::{Behind, Change, DateText, Finder, Lister, OpenError, Opener, Watcher};
     use fm_testkit::{
-        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSource, FakeTools,
-        FakeWatch, folder,
+        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSound, FakeSource,
+        FakeTools, FakeWatch, folder,
     };
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
 
@@ -1565,6 +1565,7 @@ mod tests {
                 jobs: Jobs::new(Arc::new(FakeDisk::new()), Arc::new(FakeDisk::new())),
                 clipboard: Arc::new(FakeClipboard::default()),
                 previews: Arc::new(FakePreview::default()),
+                sounds: Arc::new(FakeSound::default()),
                 tools: Arc::new(FakeTools::new(false)),
                 places: Arc::new(FakePlaces::default()),
             };

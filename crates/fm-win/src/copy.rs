@@ -155,7 +155,8 @@ impl Copied for WindowsCopied {
         let reopened = unsafe { ReOpenFile(self.source.handle(), access.0, share, flags) };
         match reopened {
             // The lock stays until the file is gone.
-            Ok(file) => File::from_handle(file).erase(),
+            // SAFETY: Windows just opened it, and only this has it.
+            Ok(file) => unsafe { File::from_handle(file) }.erase(),
             // Not every drive can do that. Then the file is looked at once more.
             Err(_) => {
                 drop(self.source);

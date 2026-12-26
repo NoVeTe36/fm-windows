@@ -51,10 +51,11 @@ cut a part of it can be left.
 A program that is killed while it copies can leave a file `~fm-….tmp` where it copied to. After a
 power cut during a move, look into it before you delete it: it may be the only whole copy.
 
-A preview shows the beginning of a text, a picture, or else what the list knows about a file.
-Pictures can come from anywhere, so each is decoded by a helper process, `fm.exe` started once
-more, that Windows lets reach neither files nor the network. Files that are kept online are
-never downloaded for a preview or a search.
+A preview shows the beginning of a text, a picture, the first page of a PDF, a movie, or else what
+the list knows about a file. Pictures and movies can come from anywhere, so each is decoded by a
+helper process, `fm.exe` started once more, that Windows lets reach neither the network nor any file
+but that one. A movie plays only when asked, as far as Windows can decode it. Files that are kept
+online are never downloaded for a preview or a search.
 
 ## Crates
 

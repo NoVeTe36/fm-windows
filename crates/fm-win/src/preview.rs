@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use fm_engine::ops::{Kind, OpError};
-use fm_engine::{Picture, PreviewError, PreviewSource, Stop, ui_thread};
+use fm_engine::{Movie, Picture, PreviewError, PreviewSource, Stop, ui_thread};
 use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
@@ -12,6 +12,7 @@ use windows::Win32::Storage::FileSystem::{
 use crate::disk::SHARE_ALL;
 use crate::file::{File, op_error};
 use crate::list::no_dialogs;
+use crate::movie;
 use crate::picture::decode_apart;
 
 const BLOCK: usize = 64 * 1024;
@@ -64,6 +65,14 @@ impl PreviewSource for WindowsPreview {
     ) -> Result<Picture, PreviewError> {
         ui_thread::assert_not_here();
         decode_apart(&self.helper, &bytes, within, stop)
+    }
+
+    fn movie(&self, path: &Path, within: (u32, u32), stop: &Stop) -> Result<Movie, PreviewError> {
+        ui_thread::assert_not_here();
+        no_dialogs();
+        let file = open(path)?;
+        let start = read_start(&file, 64, stop)?;
+        movie::open(&self.helper, &file, &start, within, stop)
     }
 }
 

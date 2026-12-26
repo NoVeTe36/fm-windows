@@ -15,16 +15,18 @@ use fm_engine::ops::Jobs;
 use fm_engine::{Finder, Lister, Watcher, ui_thread};
 use fm_ui::Services;
 use fm_win::{
-    DECODE_PICTURE, LocalDates, SHELL_TOOL, ShellIcons, ShellOpener, ShellRecycleBin,
-    WindowsClipboard, WindowsCollation, WindowsDisk, WindowsPlaces, WindowsPreview, WindowsSource,
-    WindowsTools, WindowsWatch, decode_picture, run_shell_tool, show_error,
+    DECODE_MOVIE, DECODE_PICTURE, LocalDates, SHELL_TOOL, ShellIcons, ShellOpener, ShellRecycleBin,
+    WindowsClipboard, WindowsCollation, WindowsDisk, WindowsPlaces, WindowsPreview, WindowsSound,
+    WindowsSource, WindowsTools, WindowsWatch, decode_movie, decode_picture, run_shell_tool,
+    show_error,
 };
 
 fn main() -> ExitCode {
-    // This program starts itself once more for each picture, and for each thing that brings
+    // This program starts itself once more for each picture and movie, and for each thing that brings
     // in parts of other programs. Then it does only that.
     match std::env::args_os().nth(1) {
         Some(arg) if arg == DECODE_PICTURE => return decode_picture(),
+        Some(arg) if arg == DECODE_MOVIE => return decode_movie(),
         Some(arg) if arg == SHELL_TOOL => return run_shell_tool(),
         _ => {}
     }
@@ -57,6 +59,7 @@ fn run() -> Result<()> {
         clipboard: Arc::new(WindowsClipboard),
         places: Arc::new(WindowsPlaces),
         previews: Arc::new(WindowsPreview::new(program.clone())),
+        sounds: Arc::new(WindowsSound),
         tools: Arc::new(WindowsTools::new(program)),
     };
 

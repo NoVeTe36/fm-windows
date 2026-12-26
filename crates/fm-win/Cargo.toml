@@ -18,6 +18,8 @@ windows = { workspace = true, features = [
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
     "Win32_NetworkManagement_WNet",
     "Win32_Security",
     "Win32_Security_Isolation",
@@ -53,6 +55,10 @@ windows-core.workspace = true
 # Is its own helper for decoding, so it needs its own `main`.
 [[test]]
 name = "picture"
+harness = false
+
+[[test]]
+name = "movie"
 harness = false
 
 # The same for the menus of other programs.

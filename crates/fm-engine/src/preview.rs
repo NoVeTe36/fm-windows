@@ -4,10 +4,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
-use fm_core::{TextFile, is_pdf, picture_kind, read_text};
+use fm_core::{TextFile, is_pdf, movie_kind, picture_kind, read_text};
 use thiserror::Error;
 
-use crate::Stop;
+use crate::{Frame, Movie, MovieFacts, Part, Stop};
 
 /// Why there is no preview of a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -30,6 +30,8 @@ pub enum PreviewError {
     Locked,
     #[error("there is no preview for this")]
     NotSupported,
+    #[error("the system cannot decode this movie")]
+    NoDecoder,
     #[error("nobody wants it any more")]
     Stopped,
     #[error("the system reported error {code}")]
@@ -78,6 +80,15 @@ pub trait PreviewSource: Send + Sync {
         within: (u32, u32),
         stop: &Stop,
     ) -> Result<Picture, PreviewError>;
+
+    /// Opens a movie that is no larger than `within`. Whatever is in the file, it can do no
+    /// harm. Never makes the system fetch a file that is kept online.
+    ///
+    /// # Errors
+    ///
+    /// As for a picture and for [`PreviewSource::read`]. A kind of movie that the system
+    /// cannot take apart is [`PreviewError::NoDecoder`].
+    fn movie(&self, path: &Path, within: (u32, u32), stop: &Stop) -> Result<Movie, PreviewError>;
 }
 
 /// How much of a text file is read. It is also what is looked at to tell what a file is.
@@ -97,6 +108,8 @@ const MOST_LOST: usize = 8;
 pub enum Preview {
     Text(TextFile),
     Picture(Picture),
+    /// Its first picture, and what is known of it. It takes a [`crate::Player`] to play.
+    Movie(MovieFacts, Frame),
 }
 
 /// The answer to the request with this number.
@@ -291,6 +304,17 @@ fn load(source: &dyn PreviewSource, request: &Request) -> Result<Preview, Previe
     // One more, to see whether that was all.
     let mut bytes = source.read(path, MOST_TEXT + 1, stop)?;
     let is_cut = bytes.len() as u64 > MOST_TEXT;
+    if picture_kind(&bytes).is_none() && movie_kind(&bytes).is_some() {
+        let mut movie = source.movie(path, *within, stop)?;
+        // Dropping the rest lets go of the file, so that it is in nobody's way.
+        return loop {
+            match movie.parts.next()? {
+                (_, Part::Frame(frame)) => break Ok(Preview::Movie(movie.facts, frame)),
+                (_, Part::Sound { .. }) => {}
+                (_, Part::End) => break Err(PreviewError::Damaged),
+            }
+        };
+    }
     if picture_kind(&bytes).is_none() && !is_pdf(&bytes) {
         bytes.truncate(MOST_TEXT as usize);
         let text = read_text(&bytes, is_cut, &|bytes| source.system_text(bytes));

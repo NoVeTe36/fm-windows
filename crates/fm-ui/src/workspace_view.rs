@@ -406,6 +406,9 @@ impl WorkspaceView {
             }
         })
         .detach();
+        if let Some(beside) = &self.beside {
+            beside.update(cx, PreviewView::pause);
+        }
         list.update(cx, |list, cx| list.set_previewing(true, cx));
         self.preview = Some(preview);
         cx.notify();
@@ -1492,8 +1495,8 @@ mod tests {
         ToolError, Watcher,
     };
     use fm_testkit::{
-        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSource, FakeTools,
-        FakeWatch, Fault, Gate, folder,
+        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSound, FakeSource,
+        FakeTools, FakeWatch, Fault, Gate, folder,
     };
     use gpui::{
         EntityInputHandler, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext,
@@ -1533,6 +1536,7 @@ mod tests {
         disk: Arc<FakeDisk>,
         clipboard: Arc<FakeClipboard>,
         previews: Arc<FakePreview>,
+        sounds: Arc<FakeSound>,
         tools: Arc<FakeTools>,
         places: Arc<FakePlaces>,
         workspace: Entity<WorkspaceView>,
@@ -1556,6 +1560,7 @@ mod tests {
             }
             let clipboard = Arc::new(FakeClipboard::default());
             let previews = Arc::new(FakePreview::default());
+            let sounds = Arc::new(FakeSound::default());
             let tools = Arc::new(FakeTools::new(true));
             let places = Arc::new(FakePlaces::default());
             places.set(
@@ -1573,6 +1578,7 @@ mod tests {
                 jobs: Jobs::new(disk.clone(), disk.clone()),
                 clipboard: clipboard.clone(),
                 previews: previews.clone(),
+                sounds: sounds.clone(),
                 tools: tools.clone(),
                 places: places.clone(),
             };
@@ -1585,6 +1591,7 @@ mod tests {
                 disk,
                 clipboard,
                 previews,
+                sounds,
                 tools,
                 places,
                 workspace,
@@ -1734,6 +1741,9 @@ mod tests {
                         pages: Some(pages), ..
                     } => text::first_page(*pages),
                     Content::Picture { original, .. } => text::pixels(*original),
+                    Content::Movie(film) => {
+                        format!("movie {}", text::clock(film.read(cx).facts.length))
+                    }
                     Content::Nothing(reason) => format!("{reason:?}"),
                 };
                 Some((preview.about.as_ref()?.name.clone(), content))
@@ -4125,6 +4135,183 @@ mod tests {
         assert!(test.is_shown("preview pane"));
         test.click("close preview pane");
         assert!(!test.is_shown("preview pane"));
+    }
+
+    impl Test<'_> {
+        /// The movie beside the lists: where it is, and whether it plays.
+        fn film(&mut self) -> (Duration, bool) {
+            self.workspace.read_with(self.cx, |workspace, cx| {
+                let beside = workspace.beside.as_ref().unwrap().read(cx);
+                let Content::Movie(film) = &beside.content else {
+                    panic!("no movie");
+                };
+                film.read(cx).now()
+            })
+        }
+
+        /// Draws the pictures of the screen until something is so.
+        fn play_until(&mut self, what: &str, condition: impl Fn(&mut Self) -> bool) {
+            let start = Instant::now();
+            while !condition(self) {
+                assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+                self.cx.update(|window, cx| window.simulate_next_frame(cx));
+                self.cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn a_movie_plays_only_when_asked(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.previews
+            .set_movie(r"C:\note", Duration::from_secs(100));
+        test.keys("end");
+        test.wait_beside("note", "movie 1:40");
+        assert_eq!(test.film(), (Duration::ZERO, false));
+        assert_eq!(test.previews.open_movies(), 0);
+        assert_eq!(test.sounds.playing(), 0);
+
+        test.click("play movie");
+        test.play_until("it plays", |test| {
+            test.film().0 > Duration::from_millis(100)
+        });
+        assert!(test.film().1);
+        test.play_until("sound", |test| test.sounds.loud() > 0);
+        // The keyboard is still at the list, and the choice too.
+        assert_eq!(test.shown().last().unwrap(), "[note]");
+        test.click("play movie");
+        test.play_until("it rests", |test| test.sounds.playing() == 0);
+        let (at, plays) = test.film();
+        assert!(!plays);
+
+        // Another place, with one press.
+        let line = test.bounds("movie line");
+        test.drag(line.center(), line.center());
+        test.play_until("the middle", |test| {
+            let at = test.film().0.as_secs();
+            (49..=51).contains(&at)
+        });
+        assert!(at < Duration::from_secs(49) && !test.film().1);
+
+        // The picture is a button too, and another file ends it all.
+        test.click("movie");
+        test.play_until("it plays on", |test| test.sounds.playing() == 1);
+        test.keys("home");
+        test.play_until("the end", |test| {
+            test.previews.open_movies() == 0 && test.sounds.playing() == 0
+        });
+    }
+
+    #[gpui::test]
+    fn the_mouse_can_hold_a_movie(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.previews
+            .set_movie(r"C:\note", Duration::from_secs(100));
+        test.keys("end");
+        test.wait_beside("note", "movie 1:40");
+        test.click("play movie");
+        test.play_until("it plays", |test| test.sounds.playing() == 1);
+        let line = test.bounds("movie line");
+        let at = |part: f32| point(line.left() + line.size.width * part, line.center().y);
+        let none = gpui::Modifiers::default();
+        test.cx
+            .simulate_mouse_down(at(0.2), MouseButton::Left, none);
+        // Far more places than there is time for, up to the very end and beyond.
+        for part in 2..15 {
+            let to = at(part as f32 / 10.0);
+            test.cx.simulate_mouse_move(to, MouseButton::Left, none);
+        }
+        test.play_until("the end", |test| test.film().0 == Duration::from_secs(100));
+        for _ in 0..5 {
+            test.cx.update(|window, cx| window.simulate_next_frame(cx));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(test.film(), (Duration::from_secs(100), false));
+        test.cx
+            .simulate_mouse_move(at(0.5), MouseButton::Left, none);
+        test.cx.simulate_mouse_up(at(0.5), MouseButton::Left, none);
+        test.play_until("it plays on in the middle", |test| {
+            let (at, plays) = test.film();
+            plays && at > Duration::from_secs(49) && test.sounds.playing() == 1
+        });
+    }
+
+    #[gpui::test]
+    fn a_movie_plays_on_when_there_is_other_room(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.previews
+            .set_movie(r"C:\note", Duration::from_secs(100));
+        test.keys("end");
+        test.wait_beside("note", "movie 1:40");
+        // Asks for a larger picture, which is still to come when the button is pressed.
+        test.resize(1500.0, 700.0);
+        test.click("play movie");
+        for _ in 0..50 {
+            test.cx.executor().advance_clock(Duration::from_millis(10));
+            test.cx.update(|window, cx| window.simulate_next_frame(cx));
+            test.cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(test.film().1);
+        test.play_until("it plays", |test| {
+            test.film().0 > Duration::from_millis(100)
+        });
+        assert_eq!(test.previews.open_movies(), 1);
+    }
+
+    #[gpui::test]
+    fn a_movie_is_closed_at_its_end(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.previews
+            .set_movie(r"C:\note", Duration::from_millis(300));
+        test.keys("end");
+        test.wait_beside("note", "movie 0:00");
+        for _ in 0..2 {
+            test.click("play movie");
+            test.play_until("the end", |test| !test.film().1);
+            assert_eq!(test.film().0, Duration::ZERO);
+            test.play_until("all is closed", |test| test.previews.open_movies() == 0);
+        }
+    }
+
+    #[gpui::test]
+    fn a_movie_rests_under_another_preview(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.previews
+            .set_movie(r"C:\note", Duration::from_secs(100));
+        test.keys("end");
+        test.wait_beside("note", "movie 1:40");
+        test.click("play movie");
+        test.play_until("it plays", |test| test.sounds.playing() == 1);
+        test.press("space");
+        test.wait_for_preview("note", "movie 1:40");
+        assert!(!test.film().1);
+        test.play_until("no sound", |test| test.sounds.playing() == 0);
+        test.press("space");
+        assert_eq!(test.preview(), None);
+    }
+
+    #[gpui::test]
+    fn the_sound_of_all_movies_can_be_off(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        for name in ["note", "a"] {
+            test.previews
+                .set_movie(format!(r"C:\{name}"), Duration::from_secs(100));
+        }
+        test.source.set(r"C:\", Answer::names(&["a", "note"]));
+        test.keys("f5 end");
+        test.wait_beside("note", "movie 1:40");
+        test.click("mute movie");
+        test.keys("home");
+        test.wait_beside("a", "movie 1:40");
+        test.click("play movie");
+        test.play_until("it plays", |test| {
+            test.film().0 > Duration::from_millis(200)
+        });
+        assert_eq!(test.sounds.loud(), 0);
+        test.click("mute movie");
+        test.play_until("sound", |test| test.sounds.loud() > 0);
     }
 
     #[gpui::test]
