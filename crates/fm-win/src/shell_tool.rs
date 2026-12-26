@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::io::{Read, Write};
+use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -15,26 +16,28 @@ use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::System::Ole::{OleFlushClipboard, OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_DataObject, BHID_SFUIObject, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX,
     GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3, IShellItemArray,
-    OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO, SEE_MASK_UNICODE,
+    OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO, SEE_MASK_NOASYNC, SEE_MASK_UNICODE,
     SHCreateShellItemArrayFromIDLists, SHCreateThreadRef, SHMultiFileProperties, SHOP_FILEPATH,
     SHObjectProperties, SHOpenWithDialog, SHSetInstanceExplorer, SHSetThreadRef,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DeleteMenu, DestroyMenu, DispatchMessageW,
-    EnumWindows, GetCursorPos, GetMenuItemCount, GetMenuItemID, GetMenuItemInfoW, GetMessageW,
-    GetWindowThreadProcessId, HMENU, IsWindowVisible, MENUITEMINFOW, MF_BYPOSITION, MFT_SEPARATOR,
-    MIIM_FTYPE, MSG, PostMessageW, RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow, SetTimer,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_DRAWITEM,
-    WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    EnumWindows, GetCursorPos, GetForegroundWindow, GetMenuItemCount, GetMenuItemID,
+    GetMenuItemInfoW, GetMessageW, GetWindowThreadProcessId, HMENU, IsWindowVisible, MENUITEMINFOW,
+    MF_BYPOSITION, MFT_SEPARATOR, MIIM_FTYPE, MSG, PostMessageW, RegisterClassW, SW_SHOWNORMAL,
+    SetForegroundWindow, SetTimer, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    TranslateMessage, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows::core::{BOOL, Error, HSTRING, IUnknown, Interface, PCSTR, PCWSTR, PSTR, Result, w};
+use windows::core::{BOOL, Error, HSTRING, Interface, PCSTR, PCWSTR, PSTR, Result, w};
 
+use crate::message::show_error;
 use crate::shell::{ShellItem, win32};
 use crate::tools::decode;
 
@@ -48,6 +51,9 @@ const LEFT_OUT: [&str; 5] = ["cut", "copy", "paste", "delete", "rename"];
 /// How long to stay for something that says neither by a window nor otherwise that it is
 /// still busy.
 const LINGER: Duration = Duration::from_secs(3);
+
+/// How long a window that is sure to come may need.
+const UNTIL_WINDOW: Duration = Duration::from_secs(30);
 
 /// The work of the helper: reads paths from its input, and writes one number once the person
 /// can see something, or when that failed. Then it stays until all is closed.
@@ -85,7 +91,7 @@ fn answer(code: u32) {
 fn run(tool: &str, items: &[PathBuf]) -> Result<()> {
     let _ole = Ole::enter()?;
     follow_dark_mode();
-    let life = Life::new()?;
+    be_counted()?;
     // Finds out what is missing or out of reach before anything shows.
     let shell_items: Vec<_> = items
         .iter()
@@ -93,29 +99,49 @@ fn run(tool: &str, items: &[PathBuf]) -> Result<()> {
         .collect::<std::result::Result<_, _>>()
         .map_err(Error::from)?;
     let owner = make_owner()?;
-    match (tool, items) {
-        ("open-with", [file]) => open_with(owner, file)?,
+    let stay = match (tool, items) {
+        ("open-with", [file]) => open_with(owner, file),
         ("properties", [item]) => {
+            come_to_front(owner);
             let path = HSTRING::from(item.as_os_str());
             // SAFETY: The path is null-terminated and outlives the call.
             let shows =
                 unsafe { SHObjectProperties(Some(owner), SHOP_FILEPATH, &path, PCWSTR::null()) };
             shows.ok()?;
             answer(0);
+            Stay::ForWindow
         }
         ("properties", _) => {
+            come_to_front(owner);
             // SAFETY: The shell accepts any array of its own.
             let data: IDataObject =
                 unsafe { array(&shell_items)?.BindToHandler(None, &BHID_DataObject) }?;
             // SAFETY: `data` is a data object of the shell.
             unsafe { SHMultiFileProperties(&data, 0) }?;
             answer(0);
+            Stay::ForWindow
         }
         ("menu", _) => show_menu(owner, &shell_items, items)?,
         _ => return Err(ERROR_INVALID_DATA.into()),
+    };
+    match stay {
+        Stay::No => {}
+        Stay::ForCommand => wait(owner, LINGER, false),
+        Stay::ForWindow => wait(owner, UNTIL_WINDOW, true),
     }
-    life.wait(owner);
+    // An entry may have promised data to the clipboard that would be gone with this process.
+    // SAFETY: OLE is there on this thread.
+    let _ = unsafe { OleFlushClipboard() };
     Ok(())
+}
+
+/// Whether something is left to do.
+enum Stay {
+    No,
+    /// Something was started that need not show a window.
+    ForCommand,
+    /// A window opens soon.
+    ForWindow,
 }
 
 /// COM with drag and drop and the clipboard, which many parts need, for this thread.
@@ -161,46 +187,44 @@ fn follow_dark_mode() {
 /// How many threads of the shell need this process, and this thread.
 static NEEDED: AtomicI32 = AtomicI32::new(0);
 
-/// Knows when nothing that was started here is left.
-struct Life {
-    _reference: IUnknown,
+/// Lets the shell count its threads that need this process.
+fn be_counted() -> Result<()> {
+    let mut reference = None;
+    // SAFETY: `NEEDED` lives as long as the process.
+    unsafe { SHCreateThreadRef(NEEDED.as_ptr(), &raw mut reference) }?;
+    // The shell does not count its own two uses, so this one is never given back.
+    let reference = ManuallyDrop::new(reference.ok_or(E_FAIL)?);
+    // SAFETY: The reference is there until the process ends.
+    unsafe {
+        SHSetInstanceExplorer(&*reference);
+        SHSetThreadRef(&*reference)
+    }
 }
 
-impl Life {
-    fn new() -> Result<Self> {
-        let mut reference = None;
-        // SAFETY: `NEEDED` lives as long as the process.
-        unsafe { SHCreateThreadRef(NEEDED.as_ptr(), &raw mut reference) }?;
-        let reference = reference.ok_or(E_FAIL)?;
-        // SAFETY: Whoever takes the reference counts it. It is there until the process ends.
-        unsafe {
-            SHSetInstanceExplorer(&reference);
-            SHSetThreadRef(&reference)?;
-        }
-        Ok(Self {
-            _reference: reference,
-        })
+/// Stays while the person can see a window or a thread needs this process, and `least` for
+/// either to show up. `for_window` says that one window is all this is about.
+fn wait(owner: HWND, least: Duration, for_window: bool) {
+    let start = Instant::now();
+    let mut had_window = false;
+    // SAFETY: The window belongs to this thread.
+    if unsafe { SetTimer(Some(owner), 1, 100, None) } == 0 {
+        return;
     }
-
-    fn wait(&self, owner: HWND) {
-        let start = Instant::now();
-        // SAFETY: The window belongs to this thread.
-        if unsafe { SetTimer(Some(owner), 1, 200, None) } == 0 {
-            return;
+    let mut message = MSG::default();
+    // SAFETY: `message` is valid during each call.
+    while unsafe { GetMessageW(&raw mut message, None, 0, 0) }.0 > 0 {
+        // SAFETY: Windows filled in `message`.
+        unsafe {
+            let _ = TranslateMessage(&raw const message);
+            DispatchMessageW(&raw const message);
         }
-        let mut message = MSG::default();
-        // SAFETY: `message` is valid during each call.
-        while unsafe { GetMessageW(&raw mut message, None, 0, 0) }.0 > 0 {
-            // SAFETY: Windows filled in `message`.
-            unsafe {
-                let _ = TranslateMessage(&raw const message);
-                DispatchMessageW(&raw const message);
-            }
-            // One is held here.
-            let is_needed = NEEDED.load(Ordering::SeqCst) > 1;
-            if start.elapsed() > LINGER && !is_needed && !has_window() {
-                return;
-            }
+        let has_window = has_window();
+        had_window |= has_window;
+        // One is held here.
+        let is_needed = NEEDED.load(Ordering::SeqCst) > 1;
+        let is_over = start.elapsed() > least || (for_window && had_window);
+        if is_over && !is_needed && !has_window {
+            return;
         }
     }
 }
@@ -305,27 +329,46 @@ fn array(items: &[ShellItem]) -> Result<IShellItemArray> {
     unsafe { SHCreateShellItemArrayFromIDLists(&items) }
 }
 
-fn open_with(owner: HWND, file: &std::path::Path) -> Result<()> {
+fn open_with(owner: HWND, file: &std::path::Path) -> Stay {
     let path = HSTRING::from(file.as_os_str());
     let info = OPENASINFO {
         pcszFile: PCWSTR(path.as_ptr()),
         pcszClass: PCWSTR::null(),
         oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC,
     };
-    come_to_front(owner);
+    let front = come_to_front(owner);
     answer(0);
     // SAFETY: `info` and the path in it outlive the call, which waits for the person.
     match unsafe { SHOpenWithDialog(Some(owner), &raw const info) } {
-        Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => Ok(()),
-        result => result,
+        Ok(()) => return Stay::ForCommand,
+        Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => {}
+        // Nobody listens any more, so it is said here.
+        Err(error) => show_error("fm", &error.message()),
+    }
+    give_back(owner, front);
+    Stay::No
+}
+
+/// Returns the window that was in front. The application that started this one has the
+/// keyboard, so Windows allows it.
+fn come_to_front(owner: HWND) -> HWND {
+    // SAFETY: The window belongs to this thread. Without the front, the menu stays open when
+    // the person clicks elsewhere, which is no harm.
+    unsafe {
+        let front = GetForegroundWindow();
+        let _ = SetForegroundWindow(owner);
+        front
     }
 }
 
-/// The application that started this one has the keyboard, so Windows allows it.
-fn come_to_front(owner: HWND) {
-    // SAFETY: The window belongs to this thread. Without the front, the menu stays open when
-    // the person clicks elsewhere, which is no harm.
-    let _ = unsafe { SetForegroundWindow(owner) };
+/// Gives the keyboard back, unless the person has gone elsewhere.
+fn give_back(owner: HWND, front: HWND) {
+    // SAFETY: Windows checks both windows itself. One that is gone is only an error.
+    unsafe {
+        if GetForegroundWindow() == owner {
+            let _ = SetForegroundWindow(front);
+        }
+    }
 }
 
 /// A menu of Windows, closed when dropped.
@@ -338,7 +381,7 @@ impl Drop for Popup {
     }
 }
 
-fn show_menu(owner: HWND, shell_items: &[ShellItem], items: &[PathBuf]) -> Result<()> {
+fn show_menu(owner: HWND, shell_items: &[ShellItem], items: &[PathBuf]) -> Result<Stay> {
     // SAFETY: The shell accepts any array of its own.
     let menu: IContextMenu = unsafe { array(shell_items)?.BindToHandler(None, &BHID_SFUIObject) }?;
     // SAFETY: Makes an empty menu, which `Popup` destroys.
@@ -349,7 +392,7 @@ fn show_menu(owner: HWND, shell_items: &[ShellItem], items: &[PathBuf]) -> Resul
     leave_out(&menu, popup.0);
 
     MENU.set(Some(menu.clone()));
-    come_to_front(owner);
+    let front = come_to_front(owner);
     answer(0);
     let at = mouse();
     let flags = (TPM_RETURNCMD | TPM_RIGHTBUTTON).0;
@@ -358,20 +401,27 @@ fn show_menu(owner: HWND, shell_items: &[ShellItem], items: &[PathBuf]) -> Resul
     // SAFETY: Documented to be needed after such a menu. The window belongs to this thread.
     let _ = unsafe { PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0)) };
     let chosen = chosen.0.cast_unsigned();
-    if (FIRST..=LAST).contains(&chosen) {
+    let is_chosen = (FIRST..=LAST).contains(&chosen);
+    if is_chosen {
+        // Still in front, so that a program it starts may come there too.
         invoke(&menu, chosen - FIRST, owner, at, items);
     }
+    give_back(owner, front);
     MENU.set(None);
-    Ok(())
+    Ok(if is_chosen {
+        Stay::ForCommand
+    } else {
+        Stay::No
+    })
 }
 
-/// What goes wrong here, the one who does it tells the person.
+/// What goes wrong here, the program behind the entry tells the person itself.
 fn invoke(menu: &IContextMenu, number: u32, owner: HWND, at: POINT, items: &[PathBuf]) {
     let folder = items.first().and_then(|item| item.parent());
     let folder = folder.map(|folder| HSTRING::from(folder.as_os_str()));
     let info = CMINVOKECOMMANDINFOEX {
         cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-        fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+        fMask: SEE_MASK_UNICODE | SEE_MASK_NOASYNC | CMIC_MASK_PTINVOKE,
         hwnd: owner,
         // A small number in place of a name means the entry with that number.
         lpVerb: PCSTR(number as usize as *const u8),

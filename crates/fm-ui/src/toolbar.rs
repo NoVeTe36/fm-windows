@@ -153,7 +153,7 @@ impl BrowserView {
     fn allows(&self, command: Command, cx: &App) -> bool {
         let browser = self.browser.read(cx);
         let only = browser.only_chosen();
-        let can_use = |tool| !browser.items_for(tool).is_empty();
+        let can_use = |tool| browser.can_use(tool);
         match command {
             Command::NewFolder | Command::Paste => browser.folder_for_new().is_ok(),
             Command::Cut | Command::Copy | Command::Recycle | Command::Erase => {
@@ -171,8 +171,8 @@ impl BrowserView {
             Command::ChooseAll => browser.len() > 0,
             Command::FindBelow => *browser.location() != Location::Drives,
             Command::OpenWith => can_use(Tool::OpenWith),
-            // Both take what they are given.
-            Command::Properties | Command::CopyPath => can_use(Tool::Properties),
+            Command::Properties => can_use(Tool::Properties),
+            Command::CopyPath => browser.has_chosen() || browser.location().path().is_some(),
             Command::MoreOptions => can_use(Tool::MoreOptions),
             Command::Terminal => can_use(Tool::Terminal),
             Command::UnpackHere | Command::UnpackToFolder => {

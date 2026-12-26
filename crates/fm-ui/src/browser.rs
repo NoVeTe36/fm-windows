@@ -448,18 +448,42 @@ impl Browser {
         if *self.location() == Location::Drives {
             return Vec::new();
         }
-        let paths = self
-            .selection
-            .positions()
-            .filter_map(|position| match self.target_of(position)? {
-                Location::Folder(path) => Some(path),
-                Location::Drives => None,
-            })
-            .collect();
+        let paths = self.chosen_rows();
         if self.search.is_some() {
             without_nested(paths)
         } else {
             paths
+        }
+    }
+
+    /// The path of every chosen row, or of the folder when none is.
+    pub fn paths_to_copy(&self) -> Vec<PathBuf> {
+        if self.has_chosen() {
+            return self.chosen_rows();
+        }
+        self.location()
+            .path()
+            .map(Path::to_owned)
+            .into_iter()
+            .collect()
+    }
+
+    fn chosen_rows(&self) -> Vec<PathBuf> {
+        let path = |position| match self.target_of(position)? {
+            Location::Folder(path) => Some(path),
+            Location::Drives => None,
+        };
+        self.selection.positions().filter_map(path).collect()
+    }
+
+    /// Whether the tool can do anything here.
+    pub fn can_use(&self, tool: Tool) -> bool {
+        match tool {
+            // Asked for each frame of a menu, so without the paths of all that is chosen.
+            Tool::Pack(_) => self.has_files_chosen() && self.search.is_none(),
+            Tool::MoreOptions => self.has_files_chosen(),
+            Tool::Properties if self.has_files_chosen() => true,
+            _ => !self.items_for(tool).is_empty(),
         }
     }
 

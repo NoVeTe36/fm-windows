@@ -31,7 +31,7 @@ fn main() -> ExitCode {
             _ => run_shell_tool(),
         };
     }
-    let tests: [(&str, fn()); 6] = [
+    let tests: [(&str, fn()); 7] = [
         ("a_helper_that_hangs_is_ended", a_helper_that_hangs_is_ended),
         (
             "a_helper_that_breaks_down_is_only_an_error",
@@ -44,6 +44,10 @@ fn main() -> ExitCode {
         ("properties_show_and_the_helper_ends", properties_show),
         ("the_menu_of_windows_opens", the_menu_of_windows_opens),
         ("winrar_packs_and_unpacks", winrar_packs_and_unpacks),
+        (
+            "winrar_packs_more_than_a_command_line_holds",
+            winrar_packs_more_than_a_command_line_holds,
+        ),
     ];
     // As the usual one does with a name to filter by.
     let filter = std::env::args().skip(1).find(|arg| !arg.starts_with('-'));
@@ -154,7 +158,8 @@ fn with_helper(tool: &str, items: &[PathBuf], then: impl FnOnce(u32)) -> Duratio
     let took = start.elapsed();
     assert_eq!(answer, [0; 4]);
     then(helper.id());
-    let start = Instant::now();
+    let closed = Instant::now();
+    let start = closed;
     while helper.try_wait().unwrap().is_none() {
         if start.elapsed() > Duration::from_secs(15) {
             helper.kill().unwrap();
@@ -162,11 +167,14 @@ fn with_helper(tool: &str, items: &[PathBuf], then: impl FnOnce(u32)) -> Duratio
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    // Whatever it was, it is closed, and the keyboard belongs to someone else.
+    let stayed = closed.elapsed();
+    assert!(stayed < Duration::from_secs(2), "stayed for {stayed:?}");
     took
 }
 
-/// The visible windows of a process: handle, class and title.
-fn windows_of(process: u32) -> Vec<(HWND, String, String)> {
+/// The visible windows of a process, or of all: handle, class and title.
+fn windows_of(process: Option<u32>) -> Vec<(HWND, String, String)> {
     unsafe extern "system" fn add(window: HWND, list: LPARAM) -> BOOL {
         // SAFETY: `list` is the address of the vector below, which outlives the search.
         unsafe { (*(list.0 as *mut Vec<HWND>)).push(window) };
@@ -187,7 +195,7 @@ fn windows_of(process: u32) -> Vec<(HWND, String, String)> {
                 GetWindowTextW(window, &mut title) as usize,
             )
         };
-        if owner == process && is_visible {
+        if process.is_none_or(|process| owner == process) && is_visible {
             let text = |units: &[u16]| String::from_utf16_lossy(units);
             found.push((window, text(&class[..class_len]), text(&title[..title_len])));
         }
@@ -198,7 +206,7 @@ fn windows_of(process: u32) -> Vec<(HWND, String, String)> {
 fn wait_for_window(process: u32, class: &str) -> (HWND, String) {
     let start = Instant::now();
     loop {
-        let windows = windows_of(process);
+        let windows = windows_of(Some(process));
         if let Some((window, _, title)) = windows.iter().find(|(_, its, _)| its == class) {
             return (*window, title.clone());
         }
@@ -217,7 +225,13 @@ fn properties_show() {
     let folder = TempFolder::new("properties");
     let one = folder.file("Ảnh cưới.txt");
     let two = folder.file("b.txt");
-    for items in [vec![one.clone()], vec![one, two]] {
+    let other = TempFolder::new("other");
+    let far = other.file("b.txt");
+    for items in [
+        vec![one.clone()],
+        vec![one.clone(), two],
+        vec![one.clone(), far],
+    ] {
         let took = with_helper("properties", &items, |process| {
             let (window, title) = wait_for_window(process, DIALOG);
             println!("properties: {title:?}");
@@ -230,6 +244,22 @@ fn properties_show() {
         });
         println!("properties of {} answered after {took:?}", items.len());
     }
+
+    // The same as the application does it.
+    let name = format!("fm-tools-{}.txt", std::process::id());
+    let tools = WindowsTools::new(std::env::current_exe().unwrap());
+    tools.run(Tool::Properties, &[folder.file(&name)]).unwrap();
+    let start = Instant::now();
+    let window = loop {
+        let mut windows = windows_of(None).into_iter();
+        if let Some((window, ..)) = windows.find(|(_, _, title)| title.contains(&name)) {
+            break window;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // SAFETY: Only sends a message.
+    unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
 }
 
 fn the_menu_of_windows_opens() {
@@ -238,7 +268,10 @@ fn the_menu_of_windows_opens() {
     }
     let folder = TempFolder::new("menu");
     let items = [folder.file("a.txt"), folder.file("b.txt")];
-    for items in [&items[..1], &items[..], std::slice::from_ref(&folder.0)] {
+    let other = TempFolder::new("other");
+    let far = [items[0].clone(), other.file("c.txt")];
+    let here = std::slice::from_ref(&folder.0);
+    for items in [&items[..1], &items[..], here, &far[..]] {
         let took = with_helper("menu", items, |process| {
             let (window, _) = wait_for_window(process, MENU);
             // SAFETY: Only sends a message, which ends the menu.
@@ -305,6 +338,34 @@ fn winrar_packs_and_unpacks() {
             fs::remove_file(&archive).is_ok()
         });
     }
+}
+
+fn winrar_packs_more_than_a_command_line_holds() {
+    let tools = WindowsTools::new(PathBuf::new());
+    if !tools.can_archive() || !may_show() {
+        println!("skipped: no WinRAR here, or no windows allowed");
+        return;
+    }
+    let folder = TempFolder::new("many");
+    let inside = folder.0.join("nhiều file");
+    fs::create_dir(&inside).unwrap();
+    let items: Vec<_> = (0..1000)
+        .map(|n| inside.join(format!("ảnh {n} {}.txt", "x".repeat(30))))
+        .collect();
+    for item in &items {
+        fs::write(item, "x").unwrap();
+    }
+    tools.run(Tool::Pack(ArchiveKind::Zip), &items).unwrap();
+    let archive = inside.join("nhiều file.zip");
+    wait_for("the archive", || is_whole(&archive));
+    tools
+        .run(Tool::Unpack(UnpackTo::OwnFolder), &[archive])
+        .unwrap();
+    let unpacked = inside.join("nhiều file");
+    wait_for("all files", || {
+        fs::read_dir(&unpacked).is_ok_and(|files| files.count() == items.len())
+    });
+    wait_for("the end of it", || fs::remove_dir_all(&unpacked).is_ok());
 }
 
 /// Whether the file is there and nobody writes to it any more.

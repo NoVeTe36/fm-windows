@@ -7,10 +7,10 @@ use fm_core::Location;
 use fm_engine::ops::{Answer, Reply, Request};
 use fm_engine::{ArchiveKind, Clip, FileClipboard, Intent, Tool, UnpackTo};
 use gpui::{
-    AccessibleAction, AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, ClipboardItem, Context,
-    Entity, KeyBinding, MouseButton, MouseMoveEvent, Render, Role, ScrollHandle, Task,
-    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowControlArea, WindowHandle,
-    WindowOptions, actions, div, prelude::*, px, rgb, size,
+    AccessibleAction, AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, Entity,
+    KeyBinding, MouseButton, MouseMoveEvent, Render, Role, ScrollHandle, Task, TitlebarOptions,
+    WeakEntity, Window, WindowBounds, WindowControlArea, WindowHandle, WindowOptions, actions, div,
+    prelude::*, px, rgb, size,
 };
 
 use crate::browser::{Browser, Notice, Services};
@@ -709,10 +709,19 @@ impl WorkspaceView {
     /// Puts the paths on the clipboard as text, each in quotes like Explorer does.
     fn copy_path(&mut self, cx: &mut Context<Self>) {
         let browser = self.active_view().read(cx).browser.read(cx);
-        let items = browser.items_for(Tool::Properties);
-        if !items.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text::quoted(&items)));
+        let items = browser.paths_to_copy();
+        if items.is_empty() {
+            return;
         }
+        self.use_clipboard(
+            cx,
+            move |clipboard| clipboard.put_text(&text::quoted(&items)),
+            |this, result, cx| {
+                if let Err(error) = result {
+                    this.notice(Notice::Clipboard(error), cx);
+                }
+            },
+        );
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
@@ -3823,9 +3832,38 @@ mod tests {
         );
         test.right_click("row 1");
         test.click("item Chép đường dẫn");
-        let copied = test.cx.read_from_clipboard().unwrap().text().unwrap();
-        assert_eq!(copied, "\"C:\\a\\d\"\r\n\"C:\\a\\x.zip\"\r\n\"C:\\a\\y\"");
+        test.cx.run_until_parked();
+        let copied = [r#""C:\a\d""#, r#""C:\a\x.zip""#, r#""C:\a\y""#].join("\r\n");
+        assert_eq!(test.clipboard.text(), Some(copied.into()));
         assert_eq!(test.notice(), None);
+    }
+
+    #[gpui::test]
+    fn paths_of_all_that_was_found_are_copied(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source.set(r"C:\a", Answer::names(&["ab\\"]));
+        test.source.set(r"C:\a\ab", Answer::names(&["ab1"]));
+        test.go(r"C:\a");
+        test.keys("ctrl-shift-f");
+        test.cx.simulate_input("ab");
+        test.keys("enter");
+        test.until("both", |workspace, cx| browser(workspace, cx).len() == 2);
+        test.keys("ctrl-a");
+        test.right_click("row 0");
+        // There is no one folder for the archive.
+        assert!(!test.is_shown("item Nén thành file ZIP"));
+        test.click("item Chép đường dẫn");
+        test.cx.run_until_parked();
+        let copied = test.clipboard.text().unwrap().into_string().unwrap();
+        let mut lines: Vec<_> = copied.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, [r#""C:\a\ab""#, r#""C:\a\ab\ab1""#]);
+
+        test.clipboard.set_busy(true);
+        test.right_click("row 0");
+        test.click("item Chép đường dẫn");
+        test.cx.run_until_parked();
+        assert_eq!(test.notice(), Some(Notice::Clipboard(ClipError::Busy)));
     }
 
     #[gpui::test]

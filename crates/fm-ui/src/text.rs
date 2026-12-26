@@ -1,5 +1,6 @@
 //! Every word a person reads in the window.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use fm_core::{DriveKind, Entry, NameError, SortBy};
@@ -357,9 +358,17 @@ pub fn notice(notice: &Notice) -> String {
 }
 
 /// The paths as text for another program, one in each line.
-pub fn quoted(paths: &[PathBuf]) -> String {
-    let lines = paths.iter().map(|path| format!("\"{}\"", path.display()));
-    lines.collect::<Vec<_>>().join("\r\n")
+pub fn quoted(paths: &[PathBuf]) -> OsString {
+    let mut text = OsString::new();
+    for path in paths {
+        if !text.is_empty() {
+            text.push("\r\n");
+        }
+        text.push("\"");
+        text.push(path);
+        text.push("\"");
+    }
+    text
 }
 
 /// The last part of a path, or all of it for a drive.

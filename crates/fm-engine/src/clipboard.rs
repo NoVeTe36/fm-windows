@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::PathBuf;
 
 /// What pasting should do with the files.
@@ -37,6 +38,13 @@ pub trait FileClipboard: Send + Sync {
     ///
     /// Fails when another program holds the clipboard for too long.
     fn put(&self, items: &[PathBuf], intent: Intent) -> Result<(), ClipError>;
+
+    /// Puts text there instead of what was there before.
+    ///
+    /// # Errors
+    ///
+    /// Fails when another program holds the clipboard for too long.
+    fn put_text(&self, text: &OsStr) -> Result<(), ClipError>;
 
     /// The files on the clipboard, or nothing when there is something else.
     ///

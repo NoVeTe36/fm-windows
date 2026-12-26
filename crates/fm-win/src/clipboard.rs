@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::mem::offset_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -14,7 +14,9 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+use windows::Win32::System::Ole::{
+    CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE,
+};
 use windows::Win32::UI::Shell::{CFSTR_PREFERREDDROPEFFECT, DROPFILES};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -43,6 +45,16 @@ impl FileClipboard for WindowsClipboard {
         clipboard.clear()?;
         clipboard.set(drop_effect(), &effect.to_ne_bytes())?;
         clipboard.set(u32::from(CF_HDROP.0), &drop_files(items)?)
+    }
+
+    fn put_text(&self, text: &OsStr) -> Result<(), ClipError> {
+        ui_thread::assert_not_here();
+        let owner = Window::new()?;
+        let clipboard = Clipboard::open(Some(owner.0))?;
+        clipboard.clear()?;
+        let units = text.encode_wide().chain([0]);
+        let data: Vec<u8> = units.flat_map(u16::to_ne_bytes).collect();
+        clipboard.set(u32::from(CF_UNICODETEXT.0), &data)
     }
 
     fn get(&self) -> Result<Option<Clip>, ClipError> {
