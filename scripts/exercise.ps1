@@ -238,6 +238,9 @@ try {
     $bitmap.Dispose()
     Open-Window "$work\find"
     Assert-Name 'the top folder' 'một, Thư mục, 1 trong 1'
+    # The preview beside the lists shows the picture too, and would stay.
+    Send-Keys '%p'
+    Assert-Count 'no preview beside the lists' 'Separator' 0
     Send-Keys '^+f'
     Assert-Name 'a field to search in' 'Tìm trong mọi thư mục con'
     Send-Keys 'bao cao'
