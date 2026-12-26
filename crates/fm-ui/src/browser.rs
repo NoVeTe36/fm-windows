@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 use async_channel::Receiver;
 use fm_core::{
     Collation, Entry, Filter, Found, History, Location, Pick, Selection, Sort, SortBy, Visible,
-    sorted_found, visible, without_nested,
+    is_archive, sorted_found, visible, without_nested,
 };
 use fm_engine::ops::{Jobs, OpError};
 use fm_engine::{
     Behind, ClipError, DateText, Event, FileClipboard, FindEvent, FindSummary, Finder, Following,
     IconSource, ListError, Lister, OpenError, Opener, PlaceSource, PreviewSource, Search, Signal,
-    Watcher,
+    Tool, ToolError, Tools, Watcher,
 };
 use gpui::{AppContext, Context, EventEmitter, Task};
 
@@ -32,6 +32,7 @@ pub struct Services {
     pub clipboard: Arc<dyn FileClipboard>,
     pub places: Arc<dyn PlaceSource>,
     pub previews: Arc<dyn PreviewSource>,
+    pub tools: Arc<dyn Tools>,
 }
 
 /// How long a read waits for the watch. Only when the watch is ready first can no change
@@ -87,6 +88,10 @@ pub enum Notice {
     /// All drives together are not searched.
     NoSearchHere,
     NothingToPaste,
+    CannotUse {
+        tool: Tool,
+        error: ToolError,
+    },
     Clipboard(ClipError),
     /// It was to get another name.
     Gone {
@@ -456,6 +461,38 @@ impl Browser {
         } else {
             paths
         }
+    }
+
+    /// What another program would get: what is chosen, or the folder when nothing is. Empty
+    /// when the tool can do nothing here.
+    pub fn items_for(&self, tool: Tool) -> Vec<PathBuf> {
+        let only = self.only_chosen().and_then(|position| {
+            let path = self.target_of(position)?.path()?.to_owned();
+            Some((path, self.entry(position)?))
+        });
+        let here = || self.location().path().map(Path::to_owned);
+        let is_in_drives = *self.location() == Location::Drives;
+        let one = match tool {
+            Tool::Properties if !self.has_chosen() => here(),
+            // A drive has properties too.
+            Tool::Properties if is_in_drives => only.map(|(path, _)| path),
+            Tool::Properties | Tool::MoreOptions => return self.chosen(),
+            Tool::Terminal => match only {
+                Some((path, entry)) if entry.is_folder() => Some(path),
+                Some((path, _)) => path.parent().map(Path::to_owned),
+                None => here(),
+            },
+            Tool::OpenWith => only
+                .filter(|(_, entry)| !entry.is_folder())
+                .map(|(path, _)| path),
+            Tool::Unpack(_) => only
+                .filter(|(_, entry)| !entry.is_folder() && is_archive(entry.name()))
+                .map(|(path, _)| path),
+            // What was found is in many folders, so there is no place for the archive.
+            Tool::Pack(_) if self.search.is_some() => None,
+            Tool::Pack(_) => return self.chosen(),
+        };
+        one.into_iter().collect()
     }
 
     pub fn sort(&self) -> Sort {
@@ -1367,8 +1404,8 @@ mod tests {
     use fm_core::{EntryTable, RawEntry};
     use fm_engine::{Change, OpenError};
     use fm_testkit::{
-        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSource, FakeWatch,
-        Gate, WatchAnswer, folder,
+        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSource, FakeTools,
+        FakeWatch, Gate, WatchAnswer, folder,
     };
     use gpui::{Entity, TestAppContext};
 
@@ -1436,6 +1473,7 @@ mod tests {
                 jobs: Jobs::new(Arc::new(FakeDisk::new()), Arc::new(FakeDisk::new())),
                 clipboard: Arc::new(FakeClipboard::default()),
                 previews: Arc::new(FakePreview::default()),
+                tools: Arc::new(FakeTools::new(false)),
                 places: Arc::new(FakePlaces::default()),
             };
             let browser = cx.new(|cx| Browser::new(services, folder(r"C:\"), cx));

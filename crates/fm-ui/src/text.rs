@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use fm_core::{DriveKind, Entry, NameError, SortBy};
 use fm_engine::ops::{Facts, Failure, Kind, OpError, Progress, Question, Reply, Request, Summary};
-use fm_engine::{ClipError, FindSummary, ListError, OpenError, PreviewError};
+use fm_engine::{ClipError, FindSummary, ListError, OpenError, PreviewError, Tool, ToolError};
 
 use crate::browser::{Notice, Searched, Status};
 
@@ -317,6 +317,34 @@ pub fn notice(notice: &Notice) -> String {
         Notice::NoFolder => "Hãy mở một ổ đĩa trước, trang này không chứa file".to_owned(),
         Notice::InResults => "Đang xem kết quả tìm. Bấm Esc để về thư mục rồi làm lại".to_owned(),
         Notice::NoSearchHere => "Hãy mở một ổ đĩa hoặc thư mục trước rồi mới tìm".to_owned(),
+        Notice::CannotUse { tool, error } => {
+            let what = match tool {
+                Tool::OpenWith => "Không mở được danh sách ứng dụng",
+                Tool::Properties => "Không xem được thuộc tính",
+                Tool::MoreOptions => "Không mở được menu của Windows",
+                Tool::Terminal => "Không mở được Terminal",
+                Tool::Unpack(_) => "Không giải nén được",
+                Tool::Pack(_) => "Không nén được",
+            };
+            let reason = match error {
+                ToolError::NotFound => "file hoặc thư mục không còn ở đó".to_owned(),
+                ToolError::PathTooLong => {
+                    "đường dẫn quá dài, ứng dụng khác không đọc được".to_owned()
+                }
+                ToolError::OddName => {
+                    "tên này kết thúc bằng dấu chấm hoặc dấu cách, ứng dụng khác sẽ mở nhầm file"
+                        .to_owned()
+                }
+                ToolError::TooMany => "chọn quá nhiều file cùng lúc".to_owned(),
+                ToolError::NotInstalled => "máy không còn WinRAR".to_owned(),
+                ToolError::NotAnswering => {
+                    "phần mở rộng của một ứng dụng khác không trả lời".to_owned()
+                }
+                ToolError::Broken => "phần mở rộng của một ứng dụng khác bị lỗi".to_owned(),
+                ToolError::Other { code } => format!("Windows báo lỗi {code}"),
+            };
+            format!("{what}: {reason}")
+        }
         Notice::NothingToPaste => "Clipboard không có file nào để dán".to_owned(),
         Notice::Clipboard(error) => match error {
             ClipError::Busy => "Ứng dụng khác đang giữ clipboard, hãy thử lại".to_owned(),
@@ -326,6 +354,12 @@ pub fn notice(notice: &Notice) -> String {
             }
         },
     }
+}
+
+/// The paths as text for another program, one in each line.
+pub fn quoted(paths: &[PathBuf]) -> String {
+    let lines = paths.iter().map(|path| format!("\"{}\"", path.display()));
+    lines.collect::<Vec<_>>().join("\r\n")
 }
 
 /// The last part of a path, or all of it for a drive.

@@ -15,6 +15,7 @@ mod places;
 mod preview;
 mod source;
 mod stop;
+mod tools;
 pub mod ui_thread;
 mod volume;
 mod watcher;
@@ -29,4 +30,5 @@ pub use source::{
     Behind, Change, DateText, DirSource, FolderWatch, ListError, OpenError, Opener, WatchError,
 };
 pub use stop::Stop;
+pub use tools::{ArchiveKind, Tool, ToolError, Tools, UnpackTo};
 pub use watcher::{Following, Pace, Signal, Watcher};

@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use fm_core::Location;
 use fm_engine::ops::{Answer, Reply, Request};
-use fm_engine::{Clip, FileClipboard, Intent};
+use fm_engine::{ArchiveKind, Clip, FileClipboard, Intent, Tool, UnpackTo};
 use gpui::{
-    AccessibleAction, AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, Entity,
-    KeyBinding, MouseButton, MouseMoveEvent, Render, Role, ScrollHandle, Task, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowControlArea, WindowHandle, WindowOptions, actions, div,
-    prelude::*, px, rgb, size,
+    AccessibleAction, AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, ClipboardItem, Context,
+    Entity, KeyBinding, MouseButton, MouseMoveEvent, Render, Role, ScrollHandle, Task,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowControlArea, WindowHandle,
+    WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
 
 use crate::browser::{Browser, Notice, Services};
@@ -83,6 +83,15 @@ actions!(
         CopyFiles,
         CutFiles,
         PasteFiles,
+        OpenWith,
+        CopyPath,
+        UnpackHere,
+        UnpackToFolder,
+        PackRar,
+        PackZip,
+        OpenTerminal,
+        ShowProperties,
+        MoreOptions,
         NextButton,
         PreviousButton,
         LeaveJobs,
@@ -118,6 +127,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-v", PasteFiles, list),
         KeyBinding::new("ctrl-shift-c", CopyAcross, list),
         KeyBinding::new("ctrl-shift-x", MoveAcross, list),
+        KeyBinding::new("alt-enter", ShowProperties, list),
         KeyBinding::new("tab", NextButton, window),
         KeyBinding::new("shift-tab", PreviousButton, window),
         KeyBinding::new("escape", LeaveJobs, Some("Jobs")),
@@ -216,6 +226,8 @@ pub struct WorkspaceView {
     preview_width: f32,
     /// What is chosen in the active list, beside the panes. Only there while it is on screen.
     beside: Option<Entity<PreviewView>>,
+    /// WinRAR is installed.
+    has_archiver: bool,
     /// Uses the clipboard, one thing after another in the order of the keys.
     clip_work: Task<()>,
     /// The cut that was pasted last. It must not be pasted again.
@@ -286,7 +298,19 @@ impl WorkspaceView {
             this.update(cx, |this, cx| this.may_close(window, cx))
                 .unwrap_or(true)
         });
+        let tools = Arc::clone(&services.tools);
+        let can_archive = cx.background_spawn(async move { tools.can_archive() });
+        cx.spawn(async move |this, cx| {
+            let can_archive = can_archive.await;
+            // Fails only when the window is gone.
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                this.has_archiver = can_archive;
+                cx.notify();
+            });
+        })
+        .detach();
         let workspace = Self {
+            has_archiver: false,
             services,
             icons,
             places,
@@ -660,6 +684,35 @@ impl WorkspaceView {
                 }
             },
         );
+    }
+
+    /// Hands what is chosen, or the folder itself, to another program.
+    fn use_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
+        let browser = self.active_view().read(cx).browser.clone();
+        let items = browser.read(cx).items_for(tool);
+        if items.is_empty() {
+            return;
+        }
+        let tools = Arc::clone(&self.services.tools);
+        let started = cx.background_spawn(async move { tools.run(tool, &items) });
+        cx.spawn(async move |_, cx| {
+            if let Err(error) = started.await {
+                // The person sees it where they asked for it.
+                browser.update(cx, |browser, cx| {
+                    browser.show_notice(Notice::CannotUse { tool, error }, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Puts the paths on the clipboard as text, each in quotes like Explorer does.
+    fn copy_path(&mut self, cx: &mut Context<Self>) {
+        let browser = self.active_view().read(cx).browser.read(cx);
+        let items = browser.items_for(Tool::Properties);
+        if !items.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text::quoted(&items)));
+        }
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
@@ -1141,6 +1194,7 @@ impl WorkspaceView {
             is_split,
             wants_sidebar: self.wants_sidebar,
             wants_preview: self.wants_preview,
+            has_archiver: self.has_archiver,
             sidebar,
         };
         let view = self.panes[ix].view().clone();
@@ -1318,6 +1372,29 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &PasteFiles, _, cx| this.paste(cx)))
             .on_action(cx.listener(|this, _: &CopyAcross, _, cx| this.across(Intent::Copy, cx)))
             .on_action(cx.listener(|this, _: &MoveAcross, _, cx| this.across(Intent::Move, cx)))
+            .on_action(cx.listener(|this, _: &OpenWith, _, cx| this.use_tool(Tool::OpenWith, cx)))
+            .on_action(cx.listener(|this, _: &ShowProperties, _, cx| {
+                this.use_tool(Tool::Properties, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MoreOptions, _, cx| {
+                this.use_tool(Tool::MoreOptions, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenTerminal, _, cx| {
+                this.use_tool(Tool::Terminal, cx);
+            }))
+            .on_action(cx.listener(|this, _: &UnpackHere, _, cx| {
+                this.use_tool(Tool::Unpack(UnpackTo::Here), cx);
+            }))
+            .on_action(cx.listener(|this, _: &UnpackToFolder, _, cx| {
+                this.use_tool(Tool::Unpack(UnpackTo::OwnFolder), cx);
+            }))
+            .on_action(cx.listener(|this, _: &PackRar, _, cx| {
+                this.use_tool(Tool::Pack(ArchiveKind::Rar), cx);
+            }))
+            .on_action(cx.listener(|this, _: &PackZip, _, cx| {
+                this.use_tool(Tool::Pack(ArchiveKind::Zip), cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyPath, _, cx| this.copy_path(cx)))
             .on_action(cx.listener(|_, _: &NextButton, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &PreviousButton, window, cx| window.focus_prev(cx)))
             .on_action(cx.listener(|this, _: &ClosePreview, _, cx| this.close_preview(cx)))
@@ -1402,11 +1479,12 @@ mod tests {
     use fm_core::{Collation, EntryTable, RawEntry};
     use fm_engine::ops::{Jobs, OpError};
     use fm_engine::{
-        Behind, Change, ClipError, DateText, Finder, Lister, OpenError, Opener, PlaceGroup, Watcher,
+        Behind, Change, ClipError, DateText, Finder, Lister, OpenError, Opener, PlaceGroup,
+        ToolError, Watcher,
     };
     use fm_testkit::{
-        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSource, FakeWatch,
-        Fault, Gate, folder,
+        Answer, FakeClipboard, FakeDisk, FakeIcons, FakePlaces, FakePreview, FakeSource, FakeTools,
+        FakeWatch, Fault, Gate, folder,
     };
     use gpui::{
         EntityInputHandler, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext,
@@ -1446,6 +1524,7 @@ mod tests {
         disk: Arc<FakeDisk>,
         clipboard: Arc<FakeClipboard>,
         previews: Arc<FakePreview>,
+        tools: Arc<FakeTools>,
         places: Arc<FakePlaces>,
         workspace: Entity<WorkspaceView>,
         cx: &'a mut VisualTestContext,
@@ -1468,6 +1547,7 @@ mod tests {
             }
             let clipboard = Arc::new(FakeClipboard::default());
             let previews = Arc::new(FakePreview::default());
+            let tools = Arc::new(FakeTools::new(true));
             let places = Arc::new(FakePlaces::default());
             places.set(
                 PlaceGroup::Drives,
@@ -1484,6 +1564,7 @@ mod tests {
                 jobs: Jobs::new(disk.clone(), disk.clone()),
                 clipboard: clipboard.clone(),
                 previews: previews.clone(),
+                tools: tools.clone(),
                 places: places.clone(),
             };
             let (workspace, cx) = cx.add_window_view(|window, cx| {
@@ -1495,6 +1576,7 @@ mod tests {
                 disk,
                 clipboard,
                 previews,
+                tools,
                 places,
                 workspace,
                 cx,
@@ -3438,6 +3520,23 @@ mod tests {
             names.map(name).collect()
         }
 
+        /// The entry of the open menu that Enter would choose.
+        fn lit(&mut self) -> String {
+            self.workspace.read_with(self.cx, |workspace, cx| {
+                let menu = workspace.active_view().read(cx).menu().unwrap();
+                menu.read(cx).lit().unwrap().to_string()
+            })
+        }
+
+        /// What other programs were given so far: the tool and the paths.
+        fn tool_runs(&mut self) -> Vec<(Tool, Vec<String>)> {
+            self.cx.run_until_parked();
+            let text = |path: PathBuf| path.display().to_string();
+            let runs = self.tools.runs().into_iter();
+            runs.map(|(tool, items)| (tool, items.into_iter().map(text).collect()))
+                .collect()
+        }
+
         /// The entries of the open menu that can be chosen, and `-` before the others.
         fn menu(&mut self) -> Vec<String> {
             self.workspace.read_with(self.cx, |workspace, cx| {
@@ -3482,6 +3581,7 @@ mod tests {
             ToggleHidden,
             ToggleSecondPane,
             TogglePreviewPane,
+            Properties,
         ] {
             let action = command.action().unwrap();
             let keys = command.keys().to_lowercase().replace('+', "-");
@@ -3583,12 +3683,19 @@ mod tests {
             [
                 "Mở",
                 "-Mở trong tab mới",
+                "Mở bằng…",
                 "Xem trước",
                 "Cắt",
                 "Chép",
+                "Chép đường dẫn",
                 "Đổi tên",
                 "Xóa vào Thùng rác",
                 "Xóa hẳn…",
+                "Nén thành file RAR",
+                "Nén thành file ZIP",
+                "Mở trong Terminal",
+                "Thuộc tính",
+                "Thêm lựa chọn…",
             ]
         );
         test.click("item Xóa vào Thùng rác");
@@ -3662,15 +3769,113 @@ mod tests {
     }
 
     #[gpui::test]
+    fn other_programs_get_what_is_chosen(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.source
+            .set(r"C:\a", Answer::names(&["d\\", "x.zip", "y"]));
+        test.go(r"C:\a");
+        let mut expected = Vec::new();
+        for (row, item, tool, items) in [
+            (0, "Mở trong Terminal", Tool::Terminal, r"C:\a\d"),
+            (1, "Mở bằng…", Tool::OpenWith, r"C:\a\x.zip"),
+            (1, "Mở trong Terminal", Tool::Terminal, r"C:\a"),
+            (
+                1,
+                "Giải nén tại đây",
+                Tool::Unpack(UnpackTo::Here),
+                r"C:\a\x.zip",
+            ),
+            (
+                1,
+                "Giải nén vào thư mục riêng",
+                Tool::Unpack(UnpackTo::OwnFolder),
+                r"C:\a\x.zip",
+            ),
+            (
+                2,
+                "Nén thành file RAR",
+                Tool::Pack(ArchiveKind::Rar),
+                r"C:\a\y",
+            ),
+            (2, "Thêm lựa chọn…", Tool::MoreOptions, r"C:\a\y"),
+        ] {
+            test.keys("home");
+            test.right_click(format!("row {row}").leak());
+            test.click(format!("item {item}").leak());
+            expected.push((tool, vec![items.to_owned()]));
+            assert_eq!(test.tool_runs(), expected);
+        }
+
+        test.keys("ctrl-a alt-enter");
+        let all = [r"C:\a\d", r"C:\a\x.zip", r"C:\a\y"].map(str::to_owned);
+        assert_eq!(
+            test.tool_runs().pop(),
+            Some((Tool::Properties, all.to_vec()))
+        );
+        test.right_click("row 1");
+        // Not for several at once.
+        assert!(!test.is_shown("item Mở bằng…"));
+        assert!(!test.is_shown("item Giải nén tại đây"));
+        test.click("item Nén thành file ZIP");
+        assert_eq!(
+            test.tool_runs().pop(),
+            Some((Tool::Pack(ArchiveKind::Zip), all.to_vec()))
+        );
+        test.right_click("row 1");
+        test.click("item Chép đường dẫn");
+        let copied = test.cx.read_from_clipboard().unwrap().text().unwrap();
+        assert_eq!(copied, "\"C:\\a\\d\"\r\n\"C:\\a\\x.zip\"\r\n\"C:\\a\\y\"");
+        assert_eq!(test.notice(), None);
+    }
+
+    #[gpui::test]
+    fn a_folder_and_a_drive_have_properties(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.go(r"C:\a");
+        // Nothing is chosen, so it is about the folder.
+        test.keys("alt-enter");
+        let last = Some((Tool::Properties, vec![r"C:\a".to_owned()]));
+        assert_eq!(test.tool_runs().pop(), last);
+        test.source.set_drives(Answer::names(&["C:\\", "D:\\"]));
+        test.go(r"C:\");
+        test.keys("alt-up end alt-enter");
+        let last = Some((Tool::Properties, vec![r"D:\".to_owned()]));
+        assert_eq!(test.tool_runs().pop(), last);
+        test.right_click("row 0");
+        assert_eq!(
+            test.menu(),
+            ["Mở", "Mở trong tab mới", "Mở trong Terminal", "Thuộc tính"]
+        );
+    }
+
+    #[gpui::test]
+    fn a_tool_that_does_not_start_says_why(cx: &mut TestAppContext) {
+        let mut test = Test::new(cx);
+        test.tools.fail(ToolError::NotAnswering);
+        test.go(r"C:\a");
+        test.keys("home");
+        test.right_click("row 0");
+        test.click("item Thêm lựa chọn…");
+        test.cx.run_until_parked();
+        let notice = Notice::CannotUse {
+            tool: Tool::MoreOptions,
+            error: ToolError::NotAnswering,
+        };
+        assert_eq!(test.notice(), Some(notice));
+    }
+
+    #[gpui::test]
     fn the_keyboard_works_a_menu(cx: &mut TestAppContext) {
         let mut test = Test::new(cx);
         test.go(r"C:\a");
         test.keys("end shift-f10");
         assert_eq!(test.menu()[0], "Mở");
-        // Up from the first one is the last one: erase. Before that, delete and rename.
-        for key in ["up", "up", "up", "enter"] {
-            test.press(key);
+        // Up from the first one is the last one.
+        test.press("up");
+        while test.lit() != "Đổi tên" {
+            test.press("up");
         }
+        test.press("enter");
         assert_eq!(test.name_field().unwrap().1, "a2");
         test.keys("escape");
         // A letter in a menu is no letter for the list below it.

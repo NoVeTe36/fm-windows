@@ -15,18 +15,18 @@ use fm_engine::ops::Jobs;
 use fm_engine::{Finder, Lister, Watcher, ui_thread};
 use fm_ui::Services;
 use fm_win::{
-    DECODE_PICTURE, LocalDates, ShellIcons, ShellOpener, ShellRecycleBin, WindowsClipboard,
-    WindowsCollation, WindowsDisk, WindowsPlaces, WindowsPreview, WindowsSource, WindowsWatch,
-    decode_picture, show_error,
+    DECODE_PICTURE, LocalDates, SHELL_TOOL, ShellIcons, ShellOpener, ShellRecycleBin,
+    WindowsClipboard, WindowsCollation, WindowsDisk, WindowsPlaces, WindowsPreview, WindowsSource,
+    WindowsTools, WindowsWatch, decode_picture, run_shell_tool, show_error,
 };
 
 fn main() -> ExitCode {
-    // This program starts itself once more for each picture. Then it does only that.
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == DECODE_PICTURE)
-    {
-        return decode_picture();
+    // This program starts itself once more for each picture, and for each thing that brings
+    // in parts of other programs. Then it does only that.
+    match std::env::args_os().nth(1) {
+        Some(arg) if arg == DECODE_PICTURE => return decode_picture(),
+        Some(arg) if arg == SHELL_TOOL => return run_shell_tool(),
+        _ => {}
     }
     ui_thread::mark();
     match run() {
@@ -56,7 +56,8 @@ fn run() -> Result<()> {
         jobs: Jobs::new(Arc::new(WindowsDisk), Arc::new(ShellRecycleBin)),
         clipboard: Arc::new(WindowsClipboard),
         places: Arc::new(WindowsPlaces),
-        previews: Arc::new(WindowsPreview::new(program)),
+        previews: Arc::new(WindowsPreview::new(program.clone())),
+        tools: Arc::new(WindowsTools::new(program)),
     };
 
     let failure = Rc::new(Cell::new(None));

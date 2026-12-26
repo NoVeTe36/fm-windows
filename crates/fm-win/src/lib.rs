@@ -20,7 +20,9 @@ mod preview;
 mod recycle;
 mod sandbox;
 mod shell;
+mod shell_tool;
 mod small;
+mod tools;
 mod watch;
 
 pub use clipboard::WindowsClipboard;
@@ -35,4 +37,6 @@ pub use places::WindowsPlaces;
 pub use preview::WindowsPreview;
 pub use recycle::ShellRecycleBin;
 pub use shell::ShellOpener;
+pub use shell_tool::run_shell_tool;
+pub use tools::{SHELL_TOOL, WindowsTools};
 pub use watch::WindowsWatch;
