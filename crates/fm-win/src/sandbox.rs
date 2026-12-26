@@ -23,21 +23,19 @@ use windows::Win32::Security::Isolation::{
 use windows::Win32::Security::{FreeSid, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
 use windows::Win32::Storage::FileSystem::FILE_GENERIC_READ;
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows::Win32::System::Threading::{
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
-    UpdateProcThreadAttribute,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -365,13 +363,16 @@ fn start(
     );
     let mut handles = vec![input, output];
     handles.extend(file.map(|file| HANDLE(file.as_raw_handle())));
-    let mut attributes = Attributes::new(3)?;
-    // SAFETY: The types are those that Windows documents for these attributes, and all three
+    // From its first moment on, so that it ends with this program whenever that ends.
+    let jobs = [job.handle()];
+    let mut attributes = Attributes::new(4)?;
+    // SAFETY: The types are those that Windows documents for these attributes, and all four
     // values outlive `attributes`, which is dropped before them.
     unsafe {
         attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities)?;
         attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles[..])?;
         attributes.set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &NO_CHILDREN)?;
+        attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs[..])?;
     }
     let startup = STARTUPINFOEXW {
         StartupInfo: STARTUPINFOW {
@@ -398,10 +399,7 @@ fn start(
     let mut environment = environment();
     let mut process = PROCESS_INFORMATION::default();
     // A console would need another process.
-    let flags = EXTENDED_STARTUPINFO_PRESENT
-        | CREATE_SUSPENDED
-        | CREATE_UNICODE_ENVIRONMENT
-        | DETACHED_PROCESS;
+    let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS;
     // SAFETY: All strings are null-terminated, `environment` ends with two nulls, and
     // `startup` says by its size that it has the attributes. Everything outlives the call.
     unsafe {
@@ -419,22 +417,12 @@ fn start(
         )
     }?;
     // SAFETY: Both handles are new, and nothing else closes them.
-    let (process, thread) = unsafe {
+    drop(unsafe {
         (
             OwnedHandle::from_raw_handle(process.hProcess.0),
             OwnedHandle::from_raw_handle(process.hThread.0),
         )
-    };
-    let handle = HANDLE(process.as_raw_handle());
-    // SAFETY: Both handles are open. The process has not run yet.
-    let held = unsafe { AssignProcessToJobObject(job.handle(), handle) };
-    if let Err(error) = held {
-        // SAFETY: The handle is open.
-        let _ = unsafe { TerminateProcess(handle, 1) };
-        return Err(error);
-    }
-    // SAFETY: The handle is open. This lets the one thread go for the first time.
-    unsafe { ResumeThread(HANDLE(thread.as_raw_handle())) };
+    });
     Ok(())
 }
 

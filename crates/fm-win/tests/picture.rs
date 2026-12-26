@@ -7,14 +7,17 @@
 
 use std::fs;
 use std::io::{Read, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use fm_engine::{Picture, PreviewError, PreviewSource, Stop};
 use fm_win::{DECODE_PICTURE, WindowsPreview, decode_picture};
+use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatGif,
     GUID_ContainerFormatJpeg, GUID_ContainerFormatPng, GUID_ContainerFormatTiff,
@@ -23,10 +26,27 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, STREAM_SEEK_SET,
 };
+use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectAssociateCompletionPortInformation,
+    JobObjectBasicAccountingInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject,
+};
+use windows::Win32::System::SystemServices::JOB_OBJECT_MSG_NEW_PROCESS;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::core::GUID;
 
+/// The first argument that turns this program into an application that starts a helper.
+/// The second one is the helper.
+const START_HELPER: &str = "--start-helper";
+
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some(START_HELPER) {
+        start_helper(&WindowsPreview::new(
+            std::env::args().nth(2).unwrap().into(),
+        ));
+    }
     if std::env::args().nth(1).as_deref() == Some(DECODE_PICTURE) {
         let program = std::env::current_exe().unwrap();
         return match program.file_stem().and_then(|name| name.to_str()) {
@@ -37,7 +57,7 @@ fn main() -> ExitCode {
             _ => decode_picture(),
         };
     }
-    let tests: [(&str, fn()); 7] = [
+    let tests: [(&str, fn()); 8] = [
         (
             "known_pictures_come_out_right",
             known_pictures_come_out_right,
@@ -55,6 +75,10 @@ fn main() -> ExitCode {
         (
             "closing_the_preview_ends_the_helper",
             closing_the_preview_ends_the_helper,
+        ),
+        (
+            "a_program_that_is_killed_leaves_no_helper",
+            a_program_that_is_killed_leaves_no_helper,
         ),
         ("newer_kinds_do_no_harm", newer_kinds_do_no_harm),
     ];
@@ -536,6 +560,136 @@ fn closing_the_preview_ends_the_helper() {
         assert!(start.elapsed() < Duration::from_secs(1), "it still runs");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Starts one helper once it is told to, and stays until this program is killed.
+fn start_helper(previews: &WindowsPreview) -> ! {
+    std::io::stdin().read_exact(&mut [0]).unwrap();
+    let picture = b"\x89PNG\r\n\x1a\n and more".to_vec();
+    let _ = previews.picture(picture, (100, 100), &Stop::default());
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Holds a program and all that it starts. Says at once when a program is started, and ends
+/// none by itself before it is dropped.
+struct Family {
+    job: OwnedHandle,
+    news: OwnedHandle,
+}
+
+impl Family {
+    fn new(program: &Child) -> Self {
+        // SAFETY: Both calls make a new handle, which nothing else owns.
+        let (job, news) = unsafe {
+            (
+                OwnedHandle::from_raw_handle(CreateJobObjectW(None, None).unwrap().0),
+                OwnedHandle::from_raw_handle(
+                    CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1)
+                        .unwrap()
+                        .0,
+                ),
+            )
+        };
+        let family = Self { job, news };
+        let port = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+            CompletionKey: null_mut(),
+            CompletionPort: HANDLE(family.news.as_raw_handle()),
+        };
+        // SAFETY: All handles are open, and the pointer and size describe `port`, which has
+        // the type that belongs to the class.
+        unsafe {
+            SetInformationJobObject(
+                family.job(),
+                JobObjectAssociateCompletionPortInformation,
+                (&raw const port).cast(),
+                size_of_val(&port) as u32,
+            )
+            .unwrap();
+            AssignProcessToJobObject(family.job(), HANDLE(program.as_raw_handle())).unwrap();
+        }
+        family
+    }
+
+    fn job(&self) -> HANDLE {
+        HANDLE(self.job.as_raw_handle())
+    }
+
+    /// Waits until `parent` has started a program.
+    fn wait_for_a_child(&self, parent: &Child) {
+        loop {
+            let (mut message, mut key, mut id) = (0, 0, null_mut());
+            // SAFETY: The handle is open, and the pointers are valid during the call. What
+            // `id` gets is a number, which nothing follows.
+            unsafe {
+                GetQueuedCompletionStatus(
+                    HANDLE(self.news.as_raw_handle()),
+                    &raw mut message,
+                    &raw mut key,
+                    &raw mut id,
+                    10_000,
+                )
+            }
+            .unwrap();
+            if message == JOB_OBJECT_MSG_NEW_PROCESS && id as usize != parent.id() as usize {
+                return;
+            }
+        }
+    }
+
+    fn running(&self) -> u32 {
+        let mut counts = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: The handle is open, and the pointer and size describe `counts`, which has
+        // the type that belongs to the class.
+        unsafe {
+            QueryInformationJobObject(
+                Some(self.job()),
+                JobObjectBasicAccountingInformation,
+                (&raw mut counts).cast(),
+                size_of_val(&counts) as u32,
+                None,
+            )
+        }
+        .unwrap();
+        counts.ActiveProcesses
+    }
+}
+
+impl Drop for Family {
+    fn drop(&mut self) {
+        // SAFETY: The handle is open. Only this test's programs are in the job.
+        let _ = unsafe { TerminateJobObject(self.job(), 1) };
+    }
+}
+
+/// The program is killed as soon as Windows says that the helper is there, or a little
+/// later, while it is still busy with starting it.
+fn a_program_that_is_killed_leaves_no_helper() {
+    let folder = TempFolder::new("killed");
+    folder.helper("sleep.exe");
+    let mut left = 0;
+    for round in 0..40 {
+        let mut program = Command::new(std::env::current_exe().unwrap())
+            .arg(START_HELPER)
+            .arg(folder.0.join("sleep.exe"))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let family = Family::new(&program);
+        program.stdin.as_mut().unwrap().write_all(&[1]).unwrap();
+        family.wait_for_a_child(&program);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_micros(50 * round) {}
+        program.kill().unwrap();
+        program.wait().unwrap();
+        let start = Instant::now();
+        while family.running() > 0 && start.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        left += family.running();
+    }
+    assert_eq!(left, 0, "helpers that stayed, of 40");
 }
 
 /// Says what this Windows can do. That is no promise, so only harm would be a failure.
