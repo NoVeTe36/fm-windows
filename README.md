@@ -2,9 +2,16 @@
 
 A native file manager for Windows 11, written in Rust. `fm` is a working name.
 
-- It opens no network connection of its own and has no telemetry or automatic update.
-- It runs with the rights of the signed-in user and never asks for elevation.
-- Third-party crates are locked in `Cargo.lock` and checked by `cargo deny check` (`deny.toml`).
+*Trình quản lý file cho Windows 11, viết bằng Rust, giao diện tiếng Việt. Không quảng cáo, không gửi dữ liệu
+đi đâu, không cần quyền Administrator.*
+
+- Lists of 100,000 files, tabs, two panes, search in all folders below, and copying on several threads.
+- Previews of texts, pictures, PDF files and movies.
+- Files on this computer, on servers and in WSL.
+- The words in the window are Vietnamese only, for now.
+
+This is an early version, 0.1.0, made by one person. There is no download yet: [build it](#build). Keep a copy of
+files that matter, as with any young program that moves and deletes files.
 
 ## What it does today
 
@@ -57,6 +64,38 @@ helper process, `fm.exe` started once more, that Windows lets reach neither the 
 but that one. A movie plays only when asked, as far as Windows can decode it. Files that are kept
 online are never downloaded for a preview or a search.
 
+## Security and privacy
+
+- It opens no network connection of its own, and has no telemetry and no automatic update. No HTTP library may
+  enter the build; `deny.toml` forbids the common ones. Folders on servers are opened by Windows.
+- It runs with the rights of the signed-in user and never asks for more.
+- Pictures, PDF pages and movies are decoded in a separate process, in an AppContainer without any rights: no
+  network, no other files, no child processes, 512 MB at most. What comes back is checked before it is shown.
+- Code that other programs add to Windows, such as entries in the right-click menu, never runs inside the window.
+  It runs in a helper process, only when you ask for it, and with your rights, since it has to work on your files.
+- `unsafe` is only in `fm-win`, apart from the measuring tool and tests, and each use says why it is sound.
+- Every dependency is locked in `Cargo.lock`, comes from crates.io, and is checked for known weaknesses and for its
+  license with `cargo deny check`. There are still several hundred of them, mostly through GPUI.
+
+Not covered: programs that run with your rights can do to this one what they can do to any other. The setup program is
+not signed yet. How to report a weakness: [SECURITY.md](SECURITY.md).
+
+## Build
+
+Windows 11, [Rust](https://rustup.rs) and the C++ build tools of Visual Studio with a Windows SDK:
+
+```
+cargo build --locked --release -p fm-app
+target/release/fm.exe
+```
+
+## Speed
+
+On a laptop with a Core i5 of the 11th generation, an NVMe SSD and a 144 Hz screen, a folder of 100,000 made-up
+files shows its first row in about 16 ms and all of them in about 0.2 seconds. The window takes about 30 MB of
+memory. Two goals are missed: the processor time while idle, and copying many small files as fast as `robocopy`.
+All numbers, and how to measure them yourself: [docs/performance.md](docs/performance.md).
+
 ## Crates
 
 | Crate | |
@@ -106,5 +145,3 @@ Copyright 2026 Nguyen Viet Tung. Licensed under the [Apache License 2.0](LICENSE
   [Inno Setup License](https://github.com/jrsoftware/issrc/blob/main/license.txt).
 - The skills in `.claude/skills/` come from [BeautifulRust](https://github.com/morganlinton/BeautifulRust),
   copyright Morgan Linton, MIT. Each folder has its license.
-
-Weaknesses are reported as [SECURITY.md](SECURITY.md) says.

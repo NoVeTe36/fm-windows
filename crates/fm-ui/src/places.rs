@@ -211,7 +211,7 @@ mod tests {
         );
         source.set(
             PlaceGroup::Drives,
-            &[("Windows (C:)", r"C:\"), ("D_WINDOWS (D:)", r"D:\")],
+            &[("Windows (C:)", r"C:\"), ("Data (D:)", r"D:\")],
         );
         source.set(PlaceGroup::Network, &[(r"docs (\\nas)", r"\\nas\docs\")]);
         source.set(
@@ -231,7 +231,7 @@ mod tests {
                 (r"C:\Users\me\Desktop2", Some((PlaceGroup::Drives, 0))),
                 (r"C:\Users", Some((PlaceGroup::Drives, 0))),
                 // Of two, the one further up.
-                (r"D:\Code", Some((PlaceGroup::Pinned, 1))),
+                (r"D:\Work", Some((PlaceGroup::Pinned, 1))),
                 (r"\\NAS\docs\a", Some((PlaceGroup::Network, 0))),
                 (r"\\nas\other", None),
                 (r"\\wsl$\Ubuntu-24.04\home", Some((PlaceGroup::Linux, 0))),
@@ -249,7 +249,7 @@ mod tests {
         places.read_with(cx, |places, _| {
             for (at, name) in [
                 (r"C:\Users\me\Desktop", "Desktop"),
-                (r"D:\", "D_WINDOWS (D:)"),
+                (r"D:\", "Data (D:)"),
                 (r"E:\", "E:"),
                 (r"\\nas\docs\", r"docs (\\nas)"),
                 (r"\\nas\other\", r"other (\\nas)"),
