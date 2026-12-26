@@ -92,7 +92,7 @@ target/release/fm.exe
 ## Speed
 
 On a laptop with a Core i5 of the 11th generation, an NVMe SSD and a 144 Hz screen, a folder of 100,000 made-up
-files shows its first row in about 16 ms and all of them in about 0.2 seconds. The window takes about 30 MB of
+files shows its first row in about 14 ms and all of them in about 0.2 seconds. The window takes about 30 MB of
 memory. Two goals are missed: the processor time while idle, and copying many small files as fast as `robocopy`.
 All numbers, and how to measure them yourself: [docs/performance.md](docs/performance.md).
 

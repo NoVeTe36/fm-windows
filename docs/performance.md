@@ -6,36 +6,39 @@ numbers, so compare only what was measured on the same one.
 
 A goal that was missed is marked as missed.
 
-These numbers are from 2026-12-24, except the PDF page, which is from 2026-12-25. The new look, the preview pane,
-the right-click menu and movies came later, and nothing has been measured again since.
+Measured on 2026-12-26 at commit `89b16c3`. Other programs kept the machine about 11 % busy meanwhile. "p95" is what
+95 of 100 runs stayed within. 1 MB is 1,000,000 bytes.
 
 ## A folder of 100,000 files
 
 | | Goal | Measured | |
 | --- | --- | --- | --- |
-| First part of the list read | | 0.5 ms | |
-| All names read | | 47 ms, 104 ms at worst | |
-| Sorting by name | | 77 ms | |
-| Filtering by name | | 8.5 ms | |
-| First row on the screen | | 15 to 17 ms | |
-| Whole list on the screen | | 208 to 243 ms | |
-| Scrolling, 99 of 100 frames | 144 Hz | 7.9 ms or less | |
-| Private memory | | 30.2 MB | |
-| Processor time while idle | 1 % of one core | 2.1 to 2.2 % | **missed** |
+| First part of the list read | | median 3.7 ms, p95 4.9 ms | |
+| All names read | | median 92 ms, p95 107 ms | |
+| Sorting by name | | median 78 ms, p95 81 ms | |
+| Filtering by name | | median 8.5 ms, p95 10.3 ms | |
+| First row on the screen, 3 runs | | 13.6 ms each | |
+| Whole list on the screen, 3 runs | | 201, 215 and 242 ms | |
+| Scrolling, 99 of 100 frames, 3 runs | 10.42 ms | 7.6 to 7.8 ms | met |
+| Longest frame while scrolling, 3 runs | 50 ms | 8.0, 12.6 and 8.7 ms | met |
+| Private memory | | median 30.1 MB, at most 30.2 MB | |
+| Processor time while idle, one minute | 1 % of one core | 1.6 % from processor cycles, 2.5 % from clock ticks | **missed** |
 
-Scrolling while 10,000 files were being copied was smooth in one of two runs. In the other a frame took 35 ms.
+The clock ticks of Windows are coarse for a window that rests, so the cycles are the better number. The idle cost
+seems to come from GPUI, which wakes up at every refresh of the screen. That is not proven.
 
-The idle cost seems to come from GPUI, which wakes up at every refresh of the screen. That is not proven.
-
-## Finding and copying
+## Finding and copying, 10 runs each
 
 | | Measured | Compared with | |
 | --- | --- | --- | --- |
-| Find by name in 100,000 files | first after 0.9 ms, all after 136 ms | `dir /s`: 1,089 ms | |
-| Copy 10,000 files of 4 KB | 3.1 s | `robocopy`: 2.1 to 2.3 s | goal of 1.2 times **missed** |
-| First page of a PDF | 321 to 366 ms | | |
+| Find by name in 100,000 files | first after 1.3 ms, all after 29 ms (p95 39 ms) | `dir /s`: 506 ms (p95 586 ms) | |
+| Copy 10,000 files of 4 KB | median 3.1 s, p95 5.9 s | `robocopy /MT:16`: median 2.4 s, p95 3.9 s | 1.31 times as long, goal of 1.2 **missed** |
 
-Not measured: memory and processor time while a movie plays.
+The two searches do not find the same: fm found 49,874 files and `dir` 27,657, most likely because fm ignores accents
+when none are typed.
+
+The first page of a PDF took 321 to 366 ms on 2026-12-25 and was not measured again. Memory and processor time
+while a movie plays have not been measured.
 
 ## Measure it yourself
 
